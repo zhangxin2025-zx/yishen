@@ -1,0 +1,12 @@
+{
+  "name": "yishen-wardrobe",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "一身 · 给自己用的电子衣橱 PWA",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node tests/logic.test.mjs",
+    "smoke": "node tests/smoke.mjs"
+  }
+}
