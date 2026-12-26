@@ -82,3 +82,9 @@ export const getAiStatus = () => apiRequest('/api/ai/status');
 export const aiRecognize = (image) => apiRequest('/api/ai/recognize', { method: 'POST', body: { image } });
 export const aiCutout = (image, name = '') => apiRequest('/api/ai/cutout', { method: 'POST', body: { image, name } });
 export const aiTryon = (person, itemIds, garments = []) => apiRequest('/api/ai/tryon', { method: 'POST', body: { person, itemIds, garments } });
+
+export const getMyAiConfig = () => apiRequest('/api/ai/config');
+export const saveMyAiConfig = (config) => apiRequest('/api/ai/config', { method: 'PUT', body: config });
+export const removeMyAiConfig = () => apiRequest('/api/ai/config', { method: 'DELETE' });
+
+export const saveAdminAi = (config) => apiRequest('/api/admin/ai', { method: 'POST', body: config });

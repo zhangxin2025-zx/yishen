@@ -78,6 +78,20 @@ DB.exec(`
     count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, day, kind)
   );
+
+  CREATE TABLE IF NOT EXISTS ai_user_models (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    base_url TEXT NOT NULL,
+    api_key TEXT NOT NULL,
+    vision_model TEXT NOT NULL,
+    image_model TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
 `);
 
 // 官方模型（所有人共用，管理员通过服务器环境变量配置，Key 不下发到浏览器）。
@@ -88,6 +102,18 @@ const AI_CONFIG = {
   imageModel: String(process.env.YISHEN_AI_IMAGE_MODEL || 'qwen-image-2.1-pro'),
   dailyLimit: Number(process.env.YISHEN_AI_DAILY_LIMIT || 30),
 };
+
+try {
+  const row = DB.prepare("SELECT value FROM app_settings WHERE key = 'official_ai'").get();
+  if (row) {
+    const c = JSON.parse(row.value);
+    if (c.baseUrl) AI_CONFIG.baseUrl = String(c.baseUrl).replace(/\/+$/, '');
+    if (c.apiKey) AI_CONFIG.apiKey = String(c.apiKey);
+    if (c.visionModel) AI_CONFIG.visionModel = String(c.visionModel);
+    if (c.imageModel) AI_CONFIG.imageModel = String(c.imageModel);
+    if (Number.isFinite(Number(c.dailyLimit))) AI_CONFIG.dailyLimit = Number(c.dailyLimit);
+  }
+} catch (err) { console.warn('load official ai config failed', err.message); }
 
 const CAT_IDS = new Set(CATS.map((c) => c.id));
 const COLOR_SET = new Set(COLORS);
@@ -136,6 +162,22 @@ function aiDayKey() {
 function aiUsed(userId) {
   return DB.prepare('SELECT COALESCE(SUM(count),0) AS c FROM ai_usage WHERE user_id = ? AND day = ?').get(userId, aiDayKey()).c || 0;
 }
+function ownAiRow(userId) {
+  return DB.prepare('SELECT base_url, api_key, vision_model, image_model, updated_at FROM ai_user_models WHERE user_id = ?').get(userId) || null;
+}
+function aiConfigFor(userId) {
+  const row = ownAiRow(userId);
+  if (row && row.api_key && row.base_url) {
+    return {
+      baseUrl: row.base_url.replace(/\/+$/, ''),
+      apiKey: row.api_key,
+      visionModel: row.vision_model || 'qwen3-vl-plus',
+      imageModel: row.image_model || 'qwen-image-2.1-pro',
+      own: true,
+    };
+  }
+  return { ...AI_CONFIG, own: false };
+}
 function aiStatus(userId) {
   const ready = Boolean(AI_CONFIG.baseUrl && AI_CONFIG.apiKey);
   const used = aiUsed(userId);
@@ -149,6 +191,7 @@ function aiStatus(userId) {
     used,
     limit,
     remaining: ready ? Math.max(0, limit - used) : 0,
+    ownConfigured: Boolean(ownAiRow(userId)),
   };
 }
 function aiQuota(userId) {
@@ -162,10 +205,10 @@ function aiCharge(userId, kind) {
   ).run(userId, aiDayKey(), kind);
 }
 
-async function aiCall(pathname, payload, timeoutMs = 180000) {
-  const res = await fetch(AI_CONFIG.baseUrl + pathname, {
+async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
+  const res = await fetch(cfg.baseUrl + pathname, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${AI_CONFIG.apiKey}`, 'Content-Type': 'application/json' },
+    headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -524,6 +567,17 @@ function readAllAudit(limit = 100) {
   ).all(limit).map(auditRow);
 }
 
+function adminAiView() {
+  return {
+    hasKey: Boolean(AI_CONFIG.apiKey),
+    keyHint: AI_CONFIG.apiKey ? AI_CONFIG.apiKey.slice(-4) : '',
+    baseUrl: AI_CONFIG.baseUrl,
+    visionModel: AI_CONFIG.visionModel,
+    imageModel: AI_CONFIG.imageModel,
+    dailyLimit: AI_CONFIG.dailyLimit,
+  };
+}
+
 function adminOverview() {
   const users = DB.prepare('SELECT id,email,name,role,disabled,created_at,last_login_at FROM users ORDER BY created_at ASC').all();
   const stateRows = DB.prepare('SELECT user_id, data FROM states').all();
@@ -548,6 +602,7 @@ function adminOverview() {
     },
     users: list,
     audits: readAllAudit(100),
+    ai: adminAiView(),
   };
 }
 
@@ -934,14 +989,51 @@ async function handleApi(req, res, url) {
     return sendJson(req, res, 200, aiStatus(auth.user.id));
   }
 
+  if (m === 'GET' && p === '/api/ai/config') {
+    const row = ownAiRow(auth.user.id);
+    return sendJson(req, res, 200, row ? {
+      configured: true,
+      baseUrl: row.base_url,
+      visionModel: row.vision_model,
+      imageModel: row.image_model,
+      keyHint: row.api_key.slice(-4),
+      updatedAt: row.updated_at,
+    } : { configured: false });
+  }
+
+  if (m === 'PUT' && p === '/api/ai/config') {
+    const body = await readBody(req);
+    const old = ownAiRow(auth.user.id);
+    const baseUrl = cleanText(body.baseUrl ?? old?.base_url ?? '', 300).replace(/\/+$/, '');
+    const apiKey = cleanText(body.apiKey ?? old?.api_key ?? '', 500);
+    const visionModel = cleanText(body.visionModel ?? old?.vision_model ?? 'qwen3-vl-plus', 80) || 'qwen3-vl-plus';
+    const imageModel = cleanText(body.imageModel ?? old?.image_model ?? 'qwen-image-2.1-pro', 80) || 'qwen-image-2.1-pro';
+    if (!/^https?:\/\//.test(baseUrl)) throw bad('Base URL 要以 https:// 开头');
+    if (!apiKey) throw bad('请填 API Key');
+    DB.prepare(`INSERT INTO ai_user_models (user_id,base_url,api_key,vision_model,image_model,updated_at)
+      VALUES (?,?,?,?,?,?)
+      ON CONFLICT(user_id) DO UPDATE SET base_url=excluded.base_url, api_key=excluded.api_key,
+        vision_model=excluded.vision_model, image_model=excluded.image_model, updated_at=excluded.updated_at`)
+      .run(auth.user.id, baseUrl, apiKey, visionModel, imageModel, now());
+    audit(auth.user.id, 'ai.config_update', visionModel + ' / ' + imageModel, req);
+    return sendJson(req, res, 200, { ok: true, configured: true, keyHint: apiKey.slice(-4), baseUrl, visionModel, imageModel });
+  }
+
+  if (m === 'DELETE' && p === '/api/ai/config') {
+    DB.prepare('DELETE FROM ai_user_models WHERE user_id = ?').run(auth.user.id);
+    audit(auth.user.id, 'ai.config_remove', '', req);
+    return sendJson(req, res, 200, { ok: true });
+  }
+
   if (m === 'POST' && p === '/api/ai/recognize') {
-    aiQuota(auth.user.id);
+    const aiCfg = aiConfigFor(auth.user.id);
+    if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
     const image = typeof body.image === 'string' ? body.image : '';
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
     if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
     const prompt = '你是一个服装识别助手。识别图中最主要的那一件衣物。只输出 JSON，不要 markdown 代码块，不要解释。格式：{"name":"简短中文名称（最多24字）","category":"top|bottom|dress|outer|shoes|accessory 之一","color":"米色|白色|黑色|灰色|棕色|蓝色|绿色|红色|粉色|黄色|紫色|花色|其他 之一","warmth":1到5的整数（1最薄，5最厚）,"occasions":["日常","通勤","约会","运动","面试"]中的若干项}';
-    const data = await aiCall('/compatible-mode/v1/chat/completions', {
+    const data = await aiCall(aiCfg, '/compatible-mode/v1/chat/completions', {
       model: AI_CONFIG.visionModel,
       messages: [{
         role: 'user',
@@ -956,13 +1048,14 @@ async function handleApi(req, res, url) {
     if (Array.isArray(txt)) txt = txt.map((x) => x.text || '').join('');
     const out = aiAnalysis(parseAiJson(txt));
     if (!out) throw bad('AI 没认出这件衣服，换一张清晰一点的照片试试', 422);
-    aiCharge(auth.user.id, 'recognize');
+    if (!aiCfg.own) aiCharge(auth.user.id, 'recognize');
     audit(auth.user.id, 'ai.recognize', `${out.name} · ${out.category} · ${out.color}`, req);
     return sendJson(req, res, 200, { ...out, remaining: aiStatus(auth.user.id).remaining });
   }
 
   if (m === 'POST' && p === '/api/ai/cutout') {
-    aiQuota(auth.user.id);
+    const aiCfg = aiConfigFor(auth.user.id);
+    if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
     const image = typeof body.image === 'string' ? body.image : '';
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
@@ -970,7 +1063,7 @@ async function handleApi(req, res, url) {
     const itemName = cleanText(body.name, 24);
     const what = itemName || '这件衣物';
     const prompt = `这是一张「${what}」的穿着照或平铺照。请只保留最外层这件「${what}」，做成一件平铺的商品图。完全移除模特、头、双手、手臂、裤子、鞋、包和所有背景。只显示这件衣物本身，不要人体，透明背景 PNG，边缘干净。不要文字，不要阴影。`;
-    const data = await aiCall('/compatible-mode/v1/images/generations', {
+    const data = await aiCall(aiCfg, '/compatible-mode/v1/images/generations', {
       model: AI_CONFIG.imageModel,
       prompt,
       image,
@@ -981,13 +1074,14 @@ async function handleApi(req, res, url) {
     });
     const b64 = data?.data?.[0]?.b64_json;
     if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
-    aiCharge(auth.user.id, 'cutout');
+    if (!aiCfg.own) aiCharge(auth.user.id, 'cutout');
     audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
     return sendJson(req, res, 200, { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining });
   }
 
   if (m === 'POST' && p === '/api/ai/tryon') {
-    aiQuota(auth.user.id);
+    const aiCfg = aiConfigFor(auth.user.id);
+    if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
     const person = typeof body.person === 'string' ? body.person : '';
     const ids = Array.isArray(body.itemIds) ? body.itemIds.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 8) : [];
@@ -1009,7 +1103,7 @@ async function handleApi(req, res, url) {
     if (!photos.length) throw bad('这套里没有可用于试穿的实物照片');
     if (photos.reduce((n, p) => n + p.length, 0) > 24_000_000) throw bad('试穿图片总大小太大了', 413);
     const prompt = '第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的这些衣服。后面的图片是要试穿的服饰，包含上衣、外套、裤子、连衣裙、鞋子和配饰，请把每一件都穿到人物身上，尤其不要漏掉鞋子。衣物要贴合身体，颜色、款式和材质细节与参考图一致。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。';
-    const data = await aiCall('/compatible-mode/v1/images/generations', {
+    const data = await aiCall(aiCfg, '/compatible-mode/v1/images/generations', {
       model: AI_CONFIG.imageModel,
       prompt,
       image: [person, ...photos],
@@ -1020,7 +1114,7 @@ async function handleApi(req, res, url) {
     });
     const b64 = data?.data?.[0]?.b64_json;
     if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
-    aiCharge(auth.user.id, 'tryon');
+    if (!aiCfg.own) aiCharge(auth.user.id, 'tryon');
     audit(auth.user.id, 'ai.tryon', `${ids.length} 件`, req);
     return sendJson(req, res, 200, { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining });
   }
@@ -1029,6 +1123,25 @@ async function handleApi(req, res, url) {
   if (m === 'GET' && p === '/api/admin/overview') {
     requireAdmin(req);
     return sendJson(req, res, 200, adminOverview());
+  }
+
+  if (m === 'POST' && p === '/api/admin/ai') {
+    requireAdmin(req);
+    const body = await readBody(req);
+    const baseUrl = cleanText(body.baseUrl ?? AI_CONFIG.baseUrl, 300).replace(/\/+$/, '');
+    const apiKey = cleanText(body.apiKey ?? AI_CONFIG.apiKey, 500);
+    const visionModel = cleanText(body.visionModel ?? AI_CONFIG.visionModel, 80) || AI_CONFIG.visionModel;
+    const imageModel = cleanText(body.imageModel ?? AI_CONFIG.imageModel, 80) || AI_CONFIG.imageModel;
+    const dailyLimit = Math.max(1, Math.min(500, Math.floor(Number(body.dailyLimit ?? AI_CONFIG.dailyLimit) || AI_CONFIG.dailyLimit)));
+    if (!/^https?:\/\//.test(baseUrl)) throw bad('Base URL 要以 https:// 开头');
+    if (!apiKey) throw bad('请填 API Key');
+    AI_CONFIG.baseUrl = baseUrl; AI_CONFIG.apiKey = apiKey; AI_CONFIG.visionModel = visionModel; AI_CONFIG.imageModel = imageModel; AI_CONFIG.dailyLimit = dailyLimit;
+    DB.prepare(`INSERT INTO app_settings (key,value) VALUES ('official_ai',?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify({
+        baseUrl, apiKey, visionModel, imageModel, dailyLimit,
+      }));
+    audit(auth.user.id, 'admin.ai_update', visionModel + ' / ' + imageModel + ' / 每日 ' + dailyLimit + ' 次', req);
+    return sendJson(req, res, 200, { ok: true, ai: adminAiView() });
   }
 
   const disableMatch = p.match(/^\/api\/admin\/users\/([^/]+)\/disable$/);

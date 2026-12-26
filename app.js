@@ -9,7 +9,7 @@ import {
   patchMeta, importData, clearData,
   updateProfile, changePassword, listSessions, revokeSession, revokeOtherSessions,
   deleteAccount, getSecurityAudit, getAdminOverview, setUserDisabled,
-  getAiStatus, aiRecognize, aiCutout, aiTryon,
+  getAiStatus, aiRecognize, aiCutout, aiTryon, getMyAiConfig, saveMyAiConfig, removeMyAiConfig, saveAdminAi,
 } from './js/store.js';
 import {
   CATS, CAT_LABEL, WARMTHS, WARMTH_LABEL, COLORS, SCENES, DEFAULT_TEMP,
@@ -41,6 +41,7 @@ const state = {
     admin: null,
     adminLoading: false,
     aiStatus: null,
+    myAiConfig: null,
     aiBusy: '',
     tryon: null,
     temp: DEFAULT_TEMP,
@@ -225,11 +226,12 @@ async function submitAuth() {
 async function loadSettingsData() {
   if (!state.auth) return;
   try {
-    const [audits, sessions, ai] = await Promise.all([getSecurityAudit(), listSessions(), getAiStatus().catch(() => null)]);
+    const [audits, sessions, ai, myAi] = await Promise.all([getSecurityAudit(), listSessions(), getAiStatus().catch(() => null), getMyAiConfig().catch(() => null)]);
     if (!state.auth) return;
     state.ui.audits = audits;
     state.ui.sessions = sessions;
     if (ai) state.ui.aiStatus = ai;
+    state.ui.myAiConfig = myAi;
     state.ui.settingsLoaded = true;
     if (state.route === 'settings') render();
   } catch (err) {
@@ -388,6 +390,9 @@ const AUDIT_LABEL = {
   'ai.recognize': 'AI 识别衣物',
   'ai.cutout': 'AI 抠图',
   'ai.tryon': 'AI 试穿',
+  'ai.config_update': '保存自己的 AI 模型',
+  'ai.config_remove': '改回官方 AI 模型',
+  'admin.ai_update': '管理员修改官方模型',
 };
 
 function fmtDateTime(ts) {
@@ -448,6 +453,22 @@ function renderSettings() {
           ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>今日还剩 <b>${state.ui.aiStatus.remaining}</b> / ${state.ui.aiStatus.limit} 次，所有账号都能用，不用自己填 Key。</p>`
           : '<p class="hint">官方模型还没配置。</p>')
         : '<p class="hint">正在加载…</p>'}
+      ${state.ui.myAiConfig && state.ui.myAiConfig.configured
+        ? `<p class="hint"><b>当前：我的模型</b>（Key …${esc(state.ui.myAiConfig.keyHint)}）</p>`
+        : '<p class="hint">当前：官方模型（不消耗自己的 Key）</p>'}
+      <details class="ai-config">
+        <summary>${state.ui.myAiConfig && state.ui.myAiConfig.configured ? '修改自己的模型' : '添加自己的模型（千问 / 百炼 API Key）'}</summary>
+        <label class="field-label">Base URL（百炼 workspace 地址）
+          <input id="aiBaseUrl" class="text-input" placeholder="https://ws-xxxx.cn-beijing.maas.aliyuncs.com" value="${esc(state.ui.myAiConfig?.baseUrl || '')}">
+        </label>
+        <label class="field-label">API Key
+          <input id="aiApiKey" class="text-input" type="password" autocomplete="off" placeholder="${state.ui.myAiConfig?.configured ? '留空表示保持原来的 Key' : 'sk-...'}">
+        </label>
+        <label class="field-label">识别模型<input id="aiVisionModel" class="text-input" value="${esc(state.ui.myAiConfig?.visionModel || 'qwen3-vl-plus')}"></label>
+        <label class="field-label">抠图 / 试穿模型<input id="aiImageModel" class="text-input" value="${esc(state.ui.myAiConfig?.imageModel || 'qwen-image-2.1-pro')}"></label>
+        <button type="button" class="btn btn-outline btn-block" data-action="save-ai-config">保存我的模型</button>
+        ${state.ui.myAiConfig?.configured ? '<button type="button" class="btn btn-ghost btn-block" data-action="remove-ai-config">不用自己的了，改回官方模型</button>' : ''}
+      </details>
     </section>
 
     <section class="card me-card">
@@ -508,6 +529,7 @@ function renderAdmin() {
     return `<header class="page-head"><p class="kicker">ADMIN</p><h1>管理后台</h1><p class="page-sub">正在加载…</p></header>`;
   }
   const s = d.stats;
+  const ai = d.ai || {};
   return `
     <header class="page-head">
       <p class="kicker">ADMIN</p>
@@ -520,6 +542,19 @@ function renderAdmin() {
       <div><strong>${s.outfits}</strong><span>套图鉴</span></div>
       <div><strong>${s.audits}</strong><span>条审计</span></div>
     </div>
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('sparkle', 15)} 官方模型</span><span class="hint">Key …${esc(ai.keyHint || '无')}</span></div>
+      <details class="ai-config">
+        <summary>官方模型设置（所有用户共用）</summary>
+        <label class="field-label">Base URL<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
+        <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key"></label>
+        <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}"></label>
+        <label class="field-label">抠图 / 试穿模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>
+        <label class="field-label">每人每日次数<input id="adminAiLimit" class="text-input" type="number" min="1" max="500" value="${Number(ai.dailyLimit) || 30}"></label>
+        <button type="button" class="btn btn-outline btn-block" data-action="save-official-ai">保存官方模型</button>
+      </details>
+      <p class="hint">所有账号共用，每人每日 ${Number(ai.dailyLimit) || 30} 次。只有管理员能改。</p>
+    </section>
     <section class="card me-card">
       <div class="card-top"><span class="kicker">${icon('users', 15)} 用户</span><a class="link-btn" href="#/settings">设置</a></div>
       ${d.users.map((u) => `<div class="admin-user-row">
@@ -1331,6 +1366,20 @@ async function handleAction(action, el) {
     case 'admin-refresh':
       await loadAdminData();
       break;
+    case 'save-official-ai': {
+      const baseUrl = (document.getElementById('adminAiBaseUrl')?.value || '').trim();
+      const apiKey = (document.getElementById('adminAiKey')?.value || '').trim();
+      const visionModel = (document.getElementById('adminAiVision')?.value || '').trim();
+      const imageModel = (document.getElementById('adminAiImage')?.value || '').trim();
+      const dailyLimit = Number(document.getElementById('adminAiLimit')?.value || 30);
+      if (!baseUrl) { toast('先填 Base URL'); break; }
+      const body = { baseUrl, visionModel, imageModel, dailyLimit };
+      if (apiKey) body.apiKey = apiKey;
+      await saveAdminAi(body);
+      toast('官方模型设置已保存');
+      await loadAdminData();
+      break;
+    }
     case 'admin-toggle-user': {
       const id = el.dataset.id || '';
       const wasDisabled = el.dataset.disabled === '1';
@@ -1380,6 +1429,28 @@ async function handleAction(action, el) {
       if (it) openEditor(it);
       break;
     }
+    case 'save-ai-config': {
+      const baseUrl = (document.getElementById('aiBaseUrl')?.value || '').trim();
+      const apiKey = (document.getElementById('aiApiKey')?.value || '').trim();
+      const visionModel = (document.getElementById('aiVisionModel')?.value || '').trim();
+      const imageModel = (document.getElementById('aiImageModel')?.value || '').trim();
+      if (!baseUrl) { toast('先填 Base URL'); break; }
+      if (!apiKey && !state.ui.myAiConfig?.configured) { toast('先填 API Key'); break; }
+      const body = { baseUrl, visionModel, imageModel };
+      if (apiKey) body.apiKey = apiKey;
+      await saveMyAiConfig(body);
+      toast('自己的模型已保存；新的 AI 调用优先使用它');
+      await loadSettingsData();
+      const fresh = await getAiStatus().catch(() => null);
+      if (fresh) state.ui.aiStatus = fresh;
+      render();
+      break;
+    }
+    case 'remove-ai-config':
+      await removeMyAiConfig();
+      toast('已改回官方模型');
+      await loadSettingsData();
+      break;
     case 'ai-recognize':
       await runAiRecognize();
       break;
@@ -1522,6 +1593,19 @@ async function handlePhotoFile(file) {
   if (!state.ui.edit) return;
   state.ui.edit.photo = data;
   render();
+  if (state.ui.aiStatus && state.ui.aiStatus.ready) await autoAiAfterPhoto();
+}
+
+// 上传后自动：先识别并填属性，再抠透明底。失败时用户仍可手动点按钮重试。
+async function autoAiAfterPhoto() {
+  try {
+    await runAiRecognize();
+    if (state.ui.screen !== 'item' || !state.ui.edit || state.ui.aiBusy) return;
+    await runAiCutout();
+  } catch (err) {
+    console.warn('auto ai', err);
+    toast(err instanceof ApiError ? err.message : 'AI 处理失败，可以手动点两个按钮再试');
+  }
 }
 
 function shrinkImage(file, maxDim = 900, quality = 0.8) {
