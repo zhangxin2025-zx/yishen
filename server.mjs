@@ -230,6 +230,9 @@ async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
   if (!res.ok) {
     const msg = String(data?.error?.message || data?.message || '').slice(0, 200);
     console.warn('[ai]', res.status, msg);
+    if (/arrearage|overdue payment|account is in good standing|access denied/i.test(msg)) {
+      throw bad('AI 模型账户当前不可用（百炼账户欠费或被限制）。请到百炼控制台检查余额后再试。', 503);
+    }
     throw bad(msg ? `AI 服务返回：${msg}` : 'AI 服务暂时不可用，请稍后再试', 502);
   }
   return data || {};

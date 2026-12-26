@@ -799,8 +799,8 @@ function renderEditor() {
         </div>
 
         ${e.photo ? `<div class="ai-tools">
-          <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : 'AI 帮我填'}</button>
-          <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : 'AI 抠透明底'}</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : state.ui.aiFilled ? '重新识别' : 'AI 帮我填'}</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : state.ui.aiFilled ? '重新抠图' : 'AI 抠透明底'}</button>
         </div>
         <p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : state.ui.aiFilled ? `AI 已自动填好，不对可以点下面的分类/颜色改 · 今日还剩 ${state.ui.aiStatus?.remaining ?? '—'} 次` : (state.ui.aiStatus && state.ui.aiStatus.ready ? `官方模型 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
         ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
@@ -1598,7 +1598,8 @@ async function handlePhotoFile(file) {
   if (!state.ui.edit) return;
   state.ui.edit.photo = data;
   render();
-  if (state.ui.aiStatus && state.ui.aiStatus.ready) await autoAiAfterPhoto();
+  if (!state.ui.aiStatus?.ready) state.ui.aiStatus = await getAiStatus().catch(() => null);
+  if (state.ui.aiStatus?.ready) await autoAiAfterPhoto();
 }
 
 // 上传后自动：先识别并填属性，再抠透明底。失败时用户仍可手动点按钮重试。
@@ -1649,7 +1650,7 @@ async function saveEdit() {
   if (!e) return;
   if (state.ui.savingEdit) return;
   if (!e.category) {
-    toast('先选一个类别');
+    toast(state.ui.aiBusy === 'recognize' ? 'AI 正在自动识别，马上就好，不用手选…' : '先选一个类别');
     return;
   }
   if (!e.warmth) {
@@ -2040,7 +2041,20 @@ onUnauthorized(() => {
 
 // PWA：只在 HTTPS / localhost 下注册。局域网 http:// 打开时不注册，但页面照常可用。
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloadingForUpdate = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloadingForUpdate) return;
+    reloadingForUpdate = true;
+    if (state.ui.edit) { toast('有新版本，保存后刷新页面即可用上新版'); return; }
+    location.reload();
+  });
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch((err) => console.warn('sw register failed', err));
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) reg.update().catch(() => {});
+      });
+    }).catch((err) => console.warn('sw register failed', err));
   });
 }
