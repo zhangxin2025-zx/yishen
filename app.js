@@ -1189,7 +1189,7 @@ function renderMe() {
         <button type="button" class="btn btn-primary btn-sm" data-action="fetch-weather" ${state.ui.loadingWeather ? 'disabled' : ''}>${state.ui.loadingWeather ? '获取中…' : '获取天气'}</button>
       </div>
       <p class="hint">${w
-        ? `当前 ${esc(w.city)}：${Math.round(w.temp)}℃，体感 ${Math.round(w.apparent)}℃ · ${weatherLabel(w.code)} · ${timeAgo(w.fetchedAt)}更新`
+        ? `实际 ${esc(w.city)}：${Math.round(w.temp)}℃，体感 ${Math.round(w.apparent)}℃ · ${weatherLabel(w.code)} · ${timeAgo(w.fetchedAt)}更新`
         : '设置城市后，可以把今天的实际气温一键带进「今天穿什么」，体感温度会单独显示。'}</p>
     </section>
 
@@ -1764,21 +1764,27 @@ async function saveResult() {
   const r = state.ui.result;
   if (!r) return;
   if (r.savedId) return r.savedId;
-  const outfit = {
-    id: newId(),
-    itemIds: [...r.itemIds],
-    temp: r.temp,
-    scene: r.scene,
-    createdAt: Date.now(),
-    wornDates: [],
-    signature: r.signature,
-  };
-  const saved = await saveOutfit(outfit);
-  state.outfits.unshift(saved);
-  r.savedId = outfit.id;
-  render();
-  toast('已存入图鉴');
-  return outfit.id;
+  if (r.saving) return null; // 防连点：同一套搭配只能保存一次
+  r.saving = true;
+  try {
+    const outfit = {
+      id: newId(),
+      itemIds: [...r.itemIds],
+      temp: r.temp,
+      scene: r.scene,
+      createdAt: Date.now(),
+      wornDates: [],
+      signature: r.signature,
+    };
+    const saved = await saveOutfit(outfit);
+    state.outfits.unshift(saved);
+    r.savedId = outfit.id;
+    render();
+    toast('已存入图鉴');
+    return outfit.id;
+  } finally {
+    r.saving = false;
+  }
 }
 
 async function wearResult() {
@@ -1876,13 +1882,16 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
     const w = await wRes.json();
     const cur = w?.current;
     if (!cur) throw new Error('no current weather');
+    const actualTemp = Number(cur.temperature_2m);
+    const apparentTemp = Number(cur.apparent_temperature);
+    if (!Number.isFinite(actualTemp) || !Number.isFinite(apparentTemp)) throw new Error('bad current temperature');
     const weather = {
       city: place.name,
       admin: place.admin1 || '',
       latitude: place.latitude,
       longitude: place.longitude,
-      temp: Math.round(Number(cur.temperature_2m)),
-      apparent: Math.round(Number(cur.apparent_temperature)),
+      temp: Math.round(actualTemp),
+      apparent: Math.round(apparentTemp),
       code: Number(cur.weather_code),
       fetchedAt: Date.now(),
     };

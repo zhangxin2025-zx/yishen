@@ -54,14 +54,15 @@ try {
   assert(names1.length >= 3, 'outfit should have at least 3 items');
   await shot('05-result-14c');
 
-  await click('[data-action="save-result"]');
+  // 回归：结果页连点保存，只能存出 1 套图鉴。
+  await c.evaluate(`(() => { const b = document.querySelector('[data-action="save-result"]'); b.click(); b.click(); b.click(); return true; })()`);
   await c.waitFor('document.body.innerText.includes("已在图鉴")');
-  await click('[data-action="wear-result"]');
+  await c.evaluate(`(() => { const b = document.querySelector('[data-action="wear-result"]'); b.click(); b.click(); return true; })()`);
   await c.waitFor('!!document.querySelector(".worn-banner")', { timeout: 15000 });
   await shot('06-today-worn');
 
   await c.evaluate('location.hash = "#/looks"');
-  await c.waitFor('document.querySelectorAll(".look-card").length >= 1');
+  await c.waitFor('document.querySelectorAll(".look-card").length === 1');
   await shot('07-looks');
 
   await c.evaluate('location.hash = "#/closet"');

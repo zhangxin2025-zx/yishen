@@ -376,6 +376,20 @@ function requireAdmin(req) {
   return auth;
 }
 
+// 用户/管理员可填第三方 Base URL：至少挡住明显的本机和内网目标，避免服务端被当成 SSRF 跳板。
+function validatedAiBaseUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '').trim()); } catch { throw bad('Base URL 格式不对'); }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw bad('Base URL 要用 https://');
+  const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const privateHost = h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')
+    || h === '0.0.0.0' || h === '::1' || h === '::'
+    || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)
+    || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^fe80:/i.test(h) || /^f[cd][0-9a-f]{2}:/i.test(h);
+  if (privateHost) throw bad('Base URL 不能用本机或内网地址');
+  return u.toString().replace(/\/+$/, '');
+}
+
 /** 所有写操作都要带上会话里的 CSRF 头。 */
 function checkWrite(req, auth) {
   if (req.method === 'GET' || req.method === 'HEAD') return;
@@ -931,8 +945,14 @@ async function handleApi(req, res, url) {
     const outfit = sanitizeOutfit(body.outfit);
     const state = readState(auth.user.id);
     const i = state.outfits.findIndex((x) => x.id === outfit.id);
-    if (i >= 0) state.outfits[i] = outfit;
-    else state.outfits.unshift(outfit);
+    if (i < 0) {
+      const sig = [...outfit.itemIds].sort().join('|');
+      const recent = state.outfits.find((x) => [...(x.itemIds || [])].sort().join('|') === sig
+        && Number(x.temp) === Number(outfit.temp) && (x.scene || '') === (outfit.scene || '')
+        && now() - Number(x.createdAt || 0) < 15000);
+      if (recent) return sendJson(req, res, 200, { outfit: recent, deduplicated: true });
+      state.outfits.unshift(outfit);
+    } else state.outfits[i] = outfit;
     writeState(auth.user.id, state);
     audit(auth.user.id, 'outfit.create', `${outfit.temp}℃ · ${outfit.itemIds.length} 件`, req);
     return sendJson(req, res, 201, { outfit });
@@ -1016,11 +1036,10 @@ async function handleApi(req, res, url) {
   if (m === 'PUT' && p === '/api/ai/config') {
     const body = await readBody(req);
     const old = ownAiRow(auth.user.id);
-    const baseUrl = cleanText(body.baseUrl ?? old?.base_url ?? '', 300).replace(/\/+$/, '');
+    const baseUrl = validatedAiBaseUrl(body.baseUrl ?? old?.base_url ?? '');
     const apiKey = cleanText(body.apiKey ?? old?.api_key ?? '', 500);
     const visionModel = cleanText(body.visionModel ?? old?.vision_model ?? 'qwen3-vl-plus', 80) || 'qwen3-vl-plus';
     const imageModel = cleanText(body.imageModel ?? old?.image_model ?? 'qwen-image-2.1-pro', 80) || 'qwen-image-2.1-pro';
-    if (!/^https?:\/\//.test(baseUrl)) throw bad('Base URL 要以 https:// 开头');
     if (!apiKey) throw bad('请填 API Key');
     DB.prepare(`INSERT INTO ai_user_models (user_id,base_url,api_key,vision_model,image_model,updated_at)
       VALUES (?,?,?,?,?,?)
@@ -1141,12 +1160,11 @@ async function handleApi(req, res, url) {
     const superAuth = requireAdmin(req);
     if (!superAuth.user.isSuper) throw bad('只有超级管理员可以修改官方模型', 403);
     const body = await readBody(req);
-    const baseUrl = cleanText(body.baseUrl ?? AI_CONFIG.baseUrl, 300).replace(/\/+$/, '');
+    const baseUrl = validatedAiBaseUrl(body.baseUrl ?? AI_CONFIG.baseUrl);
     const apiKey = cleanText(body.apiKey ?? AI_CONFIG.apiKey, 500);
     const visionModel = cleanText(body.visionModel ?? AI_CONFIG.visionModel, 80) || AI_CONFIG.visionModel;
     const imageModel = cleanText(body.imageModel ?? AI_CONFIG.imageModel, 80) || AI_CONFIG.imageModel;
     const dailyLimit = Math.max(1, Math.min(500, Math.floor(Number(body.dailyLimit ?? AI_CONFIG.dailyLimit) || AI_CONFIG.dailyLimit)));
-    if (!/^https?:\/\//.test(baseUrl)) throw bad('Base URL 要以 https:// 开头');
     if (!apiKey) throw bad('请填 API Key');
     AI_CONFIG.baseUrl = baseUrl; AI_CONFIG.apiKey = apiKey; AI_CONFIG.visionModel = visionModel; AI_CONFIG.imageModel = imageModel; AI_CONFIG.dailyLimit = dailyLimit;
     DB.prepare(`INSERT INTO app_settings (key,value) VALUES ('official_ai',?)

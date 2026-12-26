@@ -268,3 +268,29 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.ok(!ov.data.audits.some((a) => a.email === ce));
   });
 });
+
+
+test('回归：同一套搭配 15 秒内重复保存只留 1 套；自己的 Base URL 不能指向内网', async () => {
+  const R = new Client('R', '10.9.0.98');
+  const email = `reg-${Date.now()}@example.test`;
+  assert.equal((await R.register(email, 'reg-pass-12345', 'Reg')).status, 201);
+  const mk = (id, code, category) => ({ id, code, name: '回归' + category, category, color: '白色', warmth: 3, occasions: ['日常'], note: '', photo: '', createdAt: Date.now() });
+  assert.equal((await R.request('POST', '/api/items', { item: mk('reg-top', 1, 'top') })).status, 201);
+  assert.equal((await R.request('POST', '/api/items', { item: mk('reg-bottom', 2, 'bottom') })).status, 201);
+  const o1 = { id: 'reg-outfit-1', itemIds: ['reg-top', 'reg-bottom'], temp: 10, scene: '日常', createdAt: Date.now(), wornDates: [], signature: 'reg-top|reg-bottom' };
+  const o2 = { ...o1, id: 'reg-outfit-2' };
+  assert.equal((await R.request('POST', '/api/outfits', { outfit: o1 })).status, 201);
+  const dup = await R.request('POST', '/api/outfits', { outfit: o2 });
+  assert.equal(dup.status, 200);
+  assert.equal(dup.data.deduplicated, true);
+  const st = (await R.request('GET', '/api/state')).data;
+  assert.equal(st.outfits.length, 1, 'rapid duplicate outfit save must produce one outfit');
+
+  for (const bad of ['http://127.0.0.1:5173', 'http://localhost:1234', 'http://169.254.169.254', 'http://10.0.0.2']) {
+    const r = await R.request('PUT', '/api/ai/config', { baseUrl: bad, apiKey: 'sk-test', visionModel: 'qwen3-vl-plus', imageModel: 'qwen-image-2.1-pro' });
+    assert.equal(r.status, 400, 'should block ' + bad);
+  }
+  const good = await R.request('PUT', '/api/ai/config', { baseUrl: 'https://example.com', apiKey: 'sk-test', visionModel: 'qwen3-vl-plus', imageModel: 'qwen-image-2.1-pro' });
+  assert.equal(good.status, 200);
+  assert.equal((await R.request('DELETE', '/api/ai/config')).status, 200);
+});
