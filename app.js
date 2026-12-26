@@ -43,6 +43,7 @@ const state = {
     aiStatus: null,
     myAiConfig: null,
     aiBusy: '',
+    aiFilled: false,
     tryon: null,
     temp: DEFAULT_TEMP,
     scene: '日常',
@@ -801,7 +802,7 @@ function renderEditor() {
           <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : 'AI 帮我填'}</button>
           <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : 'AI 抠透明底'}</button>
         </div>
-        <p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服…' : (state.ui.aiStatus && state.ui.aiStatus.ready ? `官方模型 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
+        <p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : state.ui.aiFilled ? `AI 已自动填好，不对可以点下面的分类/颜色改 · 今日还剩 ${state.ui.aiStatus?.remaining ?? '—'} 次` : (state.ui.aiStatus && state.ui.aiStatus.ready ? `官方模型 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
         ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
 
         <label class="form-label" for="itemName">名称</label>
@@ -999,6 +1000,7 @@ async function runAiRecognize() {
     state.ui.edit.color = r.color;
     state.ui.edit.warmth = r.warmth;
     state.ui.edit.occasions = r.occasions && r.occasions.length ? r.occasions : ['日常'];
+    state.ui.aiFilled = true;
     toast('AI 识别好了，检查一下再保存');
   } finally {
     state.ui.aiBusy = '';
@@ -1585,6 +1587,7 @@ function openEditor(item) {
   state.ui.screen = 'item';
   state.ui.savingEdit = false;
   state.ui.aiBusy = '';
+  state.ui.aiFilled = false;
   render({ newScreen: true });
 }
 
