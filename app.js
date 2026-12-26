@@ -44,6 +44,7 @@ const state = {
     myAiConfig: null,
     aiBusy: '',
     aiFilled: false,
+    pendingSave: false,
     tryon: null,
     temp: DEFAULT_TEMP,
     scene: '日常',
@@ -147,6 +148,7 @@ function dropAuth() {
   state.ui.admin = null;
   state.ui.tryon = null;
   state.ui.aiBusy = '';
+  state.ui.pendingSave = false;
   state.ui.aiStatus = null;
   state.ui.authBusy = false;
   state.ui.authError = '';
@@ -1575,6 +1577,7 @@ function closeScreen() {
   state.ui.swap = null;
   state.ui.tryon = null;
   state.ui.aiBusy = '';
+  state.ui.pendingSave = false;
   render();
 }
 
@@ -1588,6 +1591,7 @@ function openEditor(item) {
   state.ui.savingEdit = false;
   state.ui.aiBusy = '';
   state.ui.aiFilled = false;
+  state.ui.pendingSave = false;
   render({ newScreen: true });
 }
 
@@ -1606,9 +1610,17 @@ async function handlePhotoFile(file) {
 async function autoAiAfterPhoto() {
   try {
     await runAiRecognize();
-    if (state.ui.screen !== 'item' || !state.ui.edit || state.ui.aiBusy) return;
+    if (state.ui.screen !== 'item' || !state.ui.edit) return;
+    if (state.ui.pendingSave) {
+      // 用户等不及识别先点了保存：识别一完成就替他保存，跳过抠图。
+      state.ui.pendingSave = false;
+      await saveEdit();
+      return;
+    }
+    if (state.ui.aiBusy) return;
     await runAiCutout();
   } catch (err) {
+    state.ui.pendingSave = false;
     console.warn('auto ai', err);
     toast(err instanceof ApiError ? err.message : 'AI 处理失败，可以手动点两个按钮再试');
   }
@@ -1650,7 +1662,12 @@ async function saveEdit() {
   if (!e) return;
   if (state.ui.savingEdit) return;
   if (!e.category) {
-    toast(state.ui.aiBusy === 'recognize' ? 'AI 正在自动识别，马上就好，不用手选…' : '先选一个类别');
+    if (state.ui.aiBusy === 'recognize') {
+      state.ui.pendingSave = true;
+      toast('AI 正在自动识别，识别完会自动帮你放进衣橱，不用再点');
+      return;
+    }
+    toast('先选一个类别');
     return;
   }
   if (!e.warmth) {
