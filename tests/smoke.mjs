@@ -77,8 +77,11 @@ try {
   await click('[data-action="pick-category"][data-value="outer"]');
   await click('[data-action="pick-color"][data-value="黑色"]');
   await click('[data-action="pick-warmth"][data-value="5"]');
-  await click('[data-action="save-edit"]');
+  // 回归：网络慢时连点 3 次，只能保存 1 件（此前会生成 3 个不同 id 的重复单品）。
+  await c.evaluate(`(() => { const b = document.querySelector('[data-action="save-edit"]'); b.click(); b.click(); b.click(); return true; })()`);
   await c.waitFor('document.querySelectorAll(".item-card").length === 27', { timeout: 15000 });
+  const added = await c.evaluate('[...document.querySelectorAll(".item-card")].filter(e => e.innerText.includes("测试 黑色羽绒马甲")).length');
+  assert(added === 1, 'rapid save clicks must add exactly one item');
   await shot('08-closet-after-add');
 
   await c.evaluate('location.hash = "#/me"');

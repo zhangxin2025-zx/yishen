@@ -48,6 +48,7 @@ const state = {
     screen: null, // result | item | saved | swap
     result: null,
     edit: null,
+    savingEdit: false,
     outfitView: null,
     swap: null,
     cityDraft: '',
@@ -373,6 +374,7 @@ const AUDIT_LABEL = {
   'data.clear': '清空衣橱',
   'admin.user_disable': '管理员停用账号',
   'admin.user_enable': '管理员恢复账号',
+  'admin.role_grant': '设置管理员角色',
 };
 
 function fmtDateTime(ts) {
@@ -1279,6 +1281,7 @@ function openEditor(item) {
     ? { ...item, occasions: [...(item.occasions || [])] }
     : { id: null, code: null, name: '', category: '', color: '', warmth: 0, occasions: ['日常'], note: '', photo: '', createdAt: null };
   state.ui.screen = 'item';
+  state.ui.savingEdit = false;
   render({ newScreen: true });
 }
 
@@ -1325,6 +1328,7 @@ function shrinkImage(file, maxDim = 900, quality = 0.8) {
 async function saveEdit() {
   const e = state.ui.edit;
   if (!e) return;
+  if (state.ui.savingEdit) return;
   if (!e.category) {
     toast('先选一个类别');
     return;
@@ -1333,10 +1337,12 @@ async function saveEdit() {
     toast('选一下厚薄');
     return;
   }
+  const isNew = !e.id;
   const name = (e.name || '').trim() || `${e.color || ''}${CAT_LABEL[e.category] || '单品'}`;
   const item = {
-    id: e.id || newId(),
-    code: e.code || nextCode(),
+    // 先固定 id 和编号：网络慢时重复点「保存」也只会 upsert 同一条，不会多出几件。
+    id: e.id || (e._draftId ||= newId()),
+    code: e.code || (e._draftCode ||= nextCode()),
     name,
     category: e.category,
     color: e.color || '其他',
@@ -1347,14 +1353,31 @@ async function saveEdit() {
     createdAt: e.createdAt || Date.now(),
     updatedAt: Date.now(),
   };
-  const saved = await saveItem(item);
-  const i = state.items.findIndex((x) => x.id === saved.id);
-  if (i >= 0) state.items[i] = saved;
-  else state.items.push(saved);
-  state.ui.screen = null;
-  state.ui.edit = null;
-  render();
-  toast(e.id ? '改好了' : '已放进衣橱');
+  state.ui.savingEdit = true;
+  const btn = document.querySelector('[data-action="save-edit"]');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = isNew ? '放进衣橱中…' : '保存中…';
+  }
+  try {
+    const saved = await saveItem(item);
+    const i = state.items.findIndex((x) => x.id === saved.id);
+    if (i >= 0) state.items[i] = saved;
+    else state.items.push(saved);
+    state.ui.savingEdit = false;
+    state.ui.screen = null;
+    state.ui.edit = null;
+    render();
+    toast(isNew ? '已放进衣橱' : '改好了');
+  } catch (err) {
+    state.ui.savingEdit = false;
+    const b = document.querySelector('[data-action="save-edit"]');
+    if (b) {
+      b.disabled = false;
+      b.textContent = isNew ? '放进衣橱' : '保存修改';
+    }
+    throw err;
+  }
 }
 
 async function deleteEditing() {
