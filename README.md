@@ -4,6 +4,20 @@
 
 ![一身 v0.1 总览](screenshots/overview.png)
 
+## 线上地址
+
+**https://zhangxin2025-zx.github.io/yishen/**
+
+公开 HTTPS 部署，手机流量也能打开。iPhone Safari 打开后「分享 → 添加到主屏幕」。
+数据仍然只在本机浏览器里，不上传。
+
+部署走 GitHub Pages 的 `gh-pages` 分支（根目录，已放 `.nojekyll`）。改完 `main` 后同步：
+
+```bash
+git push origin main
+git push origin main:gh-pages --force
+```
+
 ```
 yishen/
   index.html        入口
@@ -78,7 +92,7 @@ smoke 覆盖：空状态 → 载入示例（26 件）→ 14℃ 搭一套 → 换
 2. 用大模型生成搭配理由 / 学习灵感截图风格
 3. AI 试穿（贵、慢，且「模特上身」不是本人，放第二期）
 4. 生活模块：蛋白质计算器、今天吃什么、今晚被子/空调建议
-5. 部署到 HTTPS，真正启用 PWA 离线 + 推送；再考虑 Capacitor 包成 iOS App
+5. 自定义域名；再考虑 Capacitor 打包成 iOS App
 
 ## 上线前要记得的事
 
@@ -87,3 +101,5 @@ smoke 覆盖：空状态 → 载入示例（26 件）→ 14℃ 搭一套 → 换
 - 营养 / 健康内容要引权威来源，并写清不适用人群与就医提示
 - 应用商店 Android/iOS、支付、会员体系都需要另外的合规准备
 - 定价、会员、按次 AI 额度等盈利方式见对话里的建议
+
+已上线 GitHub Pages（HTTPS）：Service Worker 和离线缓存生效。
