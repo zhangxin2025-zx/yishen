@@ -967,7 +967,9 @@ async function handleApi(req, res, url) {
     const image = typeof body.image === 'string' ? body.image : '';
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
     if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
-    const prompt = '这是一张服装穿着照或平铺照。请只保留画面中最主要的那件衣物，把背景变为透明，并完全移除模特、人体、手、裤子和包等不属于这件衣物的东西。做成干净的商品图，只显示衣物本身，边缘干净，透明背景 PNG。不要文字，不要阴影。';
+    const itemName = cleanText(body.name, 24);
+    const what = itemName || '这件衣物';
+    const prompt = `这是一张「${what}」的穿着照或平铺照。请只保留最外层这件「${what}」，做成一件平铺的商品图。完全移除模特、头、双手、手臂、裤子、鞋、包和所有背景。只显示这件衣物本身，不要人体，透明背景 PNG，边缘干净。不要文字，不要阴影。`;
     const data = await aiCall('/compatible-mode/v1/images/generations', {
       model: AI_CONFIG.imageModel,
       prompt,

@@ -1021,7 +1021,7 @@ async function runAiCutout() {
   state.ui.aiBusy = 'cutout';
   render();
   try {
-    const r = await aiCutout(e.photo);
+    const r = await aiCutout(e.photo, e.name || '');
     state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
     const trimmed = await trimTransparent(r.image);
     if (!state.ui.edit) return;

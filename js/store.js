@@ -80,5 +80,5 @@ export const setUserDisabled = (id, disabled) =>
 // 官方 AI 模型（服务端统一调用，浏览器只传图片、拿结果）。
 export const getAiStatus = () => apiRequest('/api/ai/status');
 export const aiRecognize = (image) => apiRequest('/api/ai/recognize', { method: 'POST', body: { image } });
-export const aiCutout = (image) => apiRequest('/api/ai/cutout', { method: 'POST', body: { image } });
+export const aiCutout = (image, name = '') => apiRequest('/api/ai/cutout', { method: 'POST', body: { image, name } });
 export const aiTryon = (person, itemIds) => apiRequest('/api/ai/tryon', { method: 'POST', body: { person, itemIds } });
