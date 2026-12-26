@@ -216,7 +216,7 @@ async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
   // 百炼控制台给的是 .../compatible-mode/v1；也有人只填 workspace 根地址。两种都认。
   const base = cfg.baseUrl.replace(/\/+$/, '');
   const suffix = '/compatible-mode/v1';
-  const pathToCall = base.endsWith(suffix) && pathname.startsWith(suffix)
+  const pathToCall = pathname.startsWith(suffix) && (base.endsWith(suffix) || base.endsWith('/v1'))
     ? pathname.slice(suffix.length)
     : pathname;
   const res = await fetch(base + pathToCall, {
@@ -1267,8 +1267,9 @@ const server = http.createServer(async (req, res) => {
     }
     const status = err instanceof HttpError ? err.status : 500;
     if (status >= 500) console.error('[api]', req.method, url.pathname, err);
+    const message = err instanceof HttpError ? err.message : '服务器出了点问题，稍后再试';
     if (url.pathname.startsWith('/api/')) {
-      sendJson(req, res, status, { message: status >= 500 ? '服务器出了点问题，稍后再试' : err.message });
+      sendJson(req, res, status, { message });
     } else {
       res.writeHead(status, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
       res.end(status >= 500 ? 'server error' : err.message);
