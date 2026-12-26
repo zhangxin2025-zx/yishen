@@ -1055,6 +1055,19 @@ async function handleTryonPhoto(file) {
   render();
 }
 
+// 示例单品用 SVG 图，Qwen 图片接口不收 SVG；在浏览器里转成 PNG，鞋子等示例单品才能参与试穿。
+async function toRasterPicture(photo) {
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,/.test(photo)) return photo;
+  const img = await loadImageForCanvas(photo);
+  const w = img.naturalWidth || img.width || 512;
+  const h = img.naturalHeight || img.height || 512;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0, w, h);
+  return c.toDataURL('image/png');
+}
+
 async function runTryon() {
   const t = state.ui.tryon;
   if (!t || t.busy) return;
@@ -1062,7 +1075,16 @@ async function runTryon() {
   t.busy = true;
   render();
   try {
-    const r = await aiTryon(t.person, t.itemIds);
+    // 把这一套里的所有单品图都转换/带上，包括鞋子和配饰，避免试穿时漏掉鞋子。
+    const garments = [];
+    for (const id of t.itemIds) {
+      const it = state.items.find((x) => x.id === id);
+      if (!it || !it.photo) continue;
+      try { garments.push(await toRasterPicture(it.photo)); } catch (e) { console.warn('skip garment', e); }
+      if (garments.length >= 8) break;
+    }
+    if (!garments.length) { toast('这套里没有可以试穿的单品照片'); t.busy = false; render(); return; }
+    const r = await aiTryon(t.person, t.itemIds, garments);
     if (state.ui.tryon !== t) return;
     state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
     t.result = r.image;

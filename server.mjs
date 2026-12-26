@@ -995,12 +995,20 @@ async function handleApi(req, res, url) {
     if (person.length > 4_000_000) throw bad('人像照片太大了', 413);
     if (!ids.length) throw bad('先选一套要试穿的衣服');
     const st = readState(auth.user.id);
-    const photos = ids
-      .map((id) => st.items.find((x) => x.id === id)?.photo || '')
-      .filter((p) => /^data:image\/(jpeg|jpg|png|webp);base64,/.test(p))
-      .slice(0, 8);
-    if (!photos.length) throw bad('这套里没有可用于试穿的实物照片（示例图不支持）');
-    const prompt = '第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的这些衣服。后面的图片是要试穿的上衣、外套、下装或鞋子等单品，请让衣物贴合身体，颜色、款式和材质细节与参考图一致。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。';
+    let photos = Array.isArray(body.garments)
+      ? body.garments
+          .filter((p) => typeof p === 'string' && /^data:image\/(jpeg|jpg|png|webp);base64,/.test(p) && p.length <= 4_000_000)
+          .slice(0, 8)
+      : [];
+    if (!photos.length) {
+      photos = ids
+        .map((id) => st.items.find((x) => x.id === id)?.photo || '')
+        .filter((p) => /^data:image\/(jpeg|jpg|png|webp);base64,/.test(p))
+        .slice(0, 8);
+    }
+    if (!photos.length) throw bad('这套里没有可用于试穿的实物照片');
+    if (photos.reduce((n, p) => n + p.length, 0) > 24_000_000) throw bad('试穿图片总大小太大了', 413);
+    const prompt = '第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的这些衣服。后面的图片是要试穿的服饰，包含上衣、外套、裤子、连衣裙、鞋子和配饰，请把每一件都穿到人物身上，尤其不要漏掉鞋子。衣物要贴合身体，颜色、款式和材质细节与参考图一致。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。';
     const data = await aiCall('/compatible-mode/v1/images/generations', {
       model: AI_CONFIG.imageModel,
       prompt,
