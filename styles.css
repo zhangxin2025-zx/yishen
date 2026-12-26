@@ -763,3 +763,54 @@ img { max-width: 100%; }
 @media (prefers-reduced-motion: reduce) {
   .toast { transition: none; }
 }
+
+/* ---------- 账号 / 设置 / 管理后台 ---------- */
+
+.auth-page { padding-top: max(24px, env(safe-area-inset-top)); }
+.auth-hero h1 { font-family: var(--serif); font-size: 52px; line-height: 1.04; font-weight: 700; margin: 26px 0 10px; letter-spacing: -0.03em; }
+.auth-hero h1 em { font-style: normal; color: var(--accent); }
+.auth-hero h1 .q { color: var(--accent); }
+.auth-card { margin-top: 24px; padding: 20px 18px; }
+.auth-tabs { display: flex; background: var(--paper-2); border-radius: 999px; padding: 4px; margin-bottom: 18px; }
+.auth-tab { flex: 1; border: 0; background: transparent; padding: 10px; border-radius: 999px; color: var(--muted); font-weight: 600; font-size: 14px; cursor: pointer; }
+.auth-tab.is-active { background: var(--paper); color: var(--ink); box-shadow: 0 2px 8px rgba(82, 59, 27, 0.08); }
+.auth-form { display: flex; flex-direction: column; gap: 14px; }
+.auth-form .field-label { margin: 0; }
+.auth-note { margin-top: 14px; line-height: 1.65; }
+.field-label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; margin: 0 0 12px; }
+.field-label .text-input { font-weight: 400; color: var(--ink); font-size: 15px; }
+.form-error { background: #fbe4dc; color: #8b321c; border-radius: 12px; padding: 10px 12px; font-size: 12.5px; margin: 0; }
+.role-pill { display: inline-block; border-radius: 999px; font-size: 10px; padding: 4px 8px; background: var(--accent-soft); color: var(--accent-2); font-weight: 600; }
+.back-link { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--ink-2); text-decoration: none; font-weight: 600; }
+.page-title { font-family: var(--serif); font-size: 40px; margin: 6px 0 3px; letter-spacing: -0.02em; line-height: 1.2; }
+.block-kicker { display: flex; margin-top: 14px; }
+.link-btn { border: 0; background: none; color: var(--accent-2); font-size: 12px; font-weight: 600; cursor: pointer; padding: 0; text-decoration: none; }
+.me-card .btn-block { margin-top: 10px; }
+.session-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.session-row > div { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.session-row b { font-size: 13px; font-weight: 600; }
+.session-row .hint { display: block; }
+.mini-badge { display: inline-block; margin-left: 6px; font-size: 9.5px; background: var(--accent); color: #fff; border-radius: 999px; padding: 1px 6px; vertical-align: 1px; font-weight: 600; }
+.mini-badge.is-warn { background: #c47b5a; }
+.audit-list { list-style: none; margin: 0; padding: 0; }
+.audit-row { display: flex; gap: 9px; padding: 9px 0; border-top: 1px solid var(--line); font-size: 12px; }
+.audit-row:first-child { border-top: 0; }
+.audit-dot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+.audit-dot.is-warn { background: #9b8a7b; }
+.audit-row b { font-weight: 600; }
+.audit-detail { margin-left: 6px; color: var(--ink-2); }
+.audit-meta { display: block; font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+.admin-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin: 6px 0 14px; }
+.admin-stats div { background: var(--paper); border: 1px solid var(--line); border-radius: 16px; padding: 10px 2px; text-align: center; display: flex; flex-direction: column; }
+.admin-stats strong { font-family: var(--serif); font-size: 22px; }
+.admin-stats span { font-size: 10px; color: var(--muted); }
+.admin-user-row { display: flex; gap: 8px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
+.admin-user-row > div { flex: 1; min-width: 0; }
+.admin-user-row b { font-size: 13px; }
+.admin-user-row .hint { display: block; margin-top: 3px; }
+.btn-danger { background: #a54330; color: #fff; }
+.btn-danger:active { background: #84311f; }
+.danger-zone .btn { margin-top: 8px; }
+.account-card .account-name { font-family: var(--serif); font-size: 24px; margin: 4px 0 0; font-weight: 600; }
+.account-card .account-email { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.menu-row { text-decoration: none; }

@@ -1,105 +1,93 @@
-# 一身 · 今天穿什么（v0.1）
+# 一身 · 今天穿什么（v0.2 账号版）
 
-给自己用的电子衣橱 PWA。手机优先，纯前端，无构建步骤，数据存在手机浏览器的 IndexedDB 里。
+电子衣橱 PWA。v0.2 从「本地单机」改成了有账号、有服务端隔离的版本：
 
-![一身 v0.1 总览](screenshots/overview.png)
+- 邮箱 + 密码注册 / 登录，退出登录
+- 每个人的衣橱数据只属于自己：所有读写都按 `user_id` 过滤
+- 会话 Cookie（HttpOnly / SameSite=Lax）、CSRF 校验、scrypt 密码哈希
+- 设置页：昵称、改密码、登录设备、安全日志、数据导入导出、删除账号
+- 管理员后台：用户列表、用量统计、全站审计日志（只能追加，不能在页面改）
+- 登录失败记录 + 限流、停用/恢复账号、修改密码自动退出其他设备
 
-## 线上地址
+> ⚠️ 公网 `https://zhangxin2025-zx.github.io/yishen/` 还是 **v0.1 纯静态版**（没有账号）。
+> v0.2 需要 Node 服务端，目前只在本地跑。部署好服务端之前，不要把 v0.2 推到 `gh-pages` 分支。
 
-**https://zhangxin2025-zx.github.io/yishen/**
+![v0.2：登录 / 今天 / 设置 / 管理后台](screenshots/v0.2/overview.png)
 
-公开 HTTPS 部署，手机流量也能打开。iPhone Safari 打开后「分享 → 添加到主屏幕」。
-数据仍然只在本机浏览器里，不上传。
-
-部署走 GitHub Pages 的 `gh-pages` 分支（根目录，已放 `.nojekyll`）。改完 `main` 后同步：
-
-```bash
-git push origin main
-git push origin main:gh-pages --force
-```
-
-```
-yishen/
-  index.html        入口
-  app.js            页面 + 交互
-  styles.css        暖纸色 / 陶土色样式
-  js/logic.js       温度→厚薄→搭配的纯函数（有单测）
-  js/store.js       IndexedDB 封装
-  js/sample.js      26 件示例衣橱（SVG 画的小图）
-  js/icons.js       内联图标
-  manifest.webmanifest / sw.js / icons/    PWA
-  server.mjs        局域网静态服务器
-  tests/logic.test.mjs
-```
-
-## 启动
-
-Mac 上双击 `一身-启动.command`，或在终端里：
+## 启动 v0.2
 
 ```bash
 cd yishen
 node server.mjs
 ```
 
-终端会打印一个 `http://192.168.x.x:5173/` 地址。让 iPhone 和 Mac 连同一个 Wi-Fi，用
-Safari 打开，再点底部「分享 → 添加到主屏幕」。
+- 默认：`http://localhost:5173/`，同一 Wi-Fi 下的手机用启动日志里的地址
+- 数据文件：`data/yishen.sqlite`（已 gitignore，不会进 Git）
+- **第一个注册的账号自动成为管理员**（后面的是普通用户）
+- 环境变量：`PORT`、`HOST`、`YISHEN_DB`（数据库路径）、`YISHEN_ADMIN_EMAIL`（额外指定管理员邮箱）
 
-> 局域网用 `http://` 打开时，Safari 不会启用 Service Worker（离线缓存要 HTTPS 或 localhost 才生效）。
-> 所以现在它是一个「能加到主屏幕的网页 App」；要做到离线、推送、装到桌面像原生 App，
-> 下一步需要把它部署到 HTTPS（或打包成 iOS App）。
+## 页面
 
-第一次打开可以先点「载入 26 件示例试试」，熟悉流程后再录自己的衣服。
-在「我的 → 天气」里填城市，会调 open-meteo 的免费天气 API（无需 Key），把今天的体感温度带进「今天穿什么」。
+| 入口 | 内容 |
+|---|---|
+| 未登录 | 登录 / 创建账号 |
+| `#/today` | 温度、场景、要求 → 搭配结果 → 换／存图鉴／今天穿这套 |
+| `#/closet` | 单品、搜索、分类、添加/编辑/删除（照片压到 900px） |
+| `#/looks` | 穿搭图鉴 |
+| `#/me` | 账号卡片、天气、统计、导出/导入、示例衣橱 |
+| `#/settings` | 昵称、改密码、登录设备、安全日志、退出登录、删除账号 |
+| `#/admin` | 管理员：用户 / 用量 / 全站审计 |
 
-## v0.1 做了什么
+## 安全模型（本轮做了什么）
 
-- **今天**：温度滑块（-10～38℃）、场合 chip、自然语言要求（`想穿 12 号`、`不要裙子`）、一键搭一套
-- **衣橱**：拍照 / 相册录入（压到 900px JPEG 存本地）、名称/类别/颜色/厚薄/场合/备注、搜索、分类筛选、编辑、删除
-- **搭配结果**：换一套、逐件「换」（只允许换同类别）、存进图鉴、今天穿这套
-- **图鉴**：保存的搭配、穿过次数、今天穿这套、删除
-- **我的**：城市天气、导出/导入 JSON 备份、示例衣橱、清空数据
-- **今日生活小签**：8 条吃/睡/穿/住的小知识，给后续「生活说明书」占位
-- PWA manifest、图标、service worker（HTTPS 环境生效）
+- **密码**：`crypto.scryptSync` + 随机盐（N=16384, r=8, p=1），存 `scrypt$…` 哈希，不存明文
+- **会话**：随机 32 字节 token 只放 HttpOnly Cookie，服务端只存 SHA-256；30 天过期，活跃自动续期
+- **CSRF**：会话里有独立 CSRF token，所有写请求必须带 `X-CSRF-Token`；同时校验 `Origin`
+- **数据隔离**：`states.user_id` 主键；接口永远用会话里的 `user_id`，不接受请求里的 user id
+- **审计**：登录/失败/改密/改设备/增删改单品/图鉴/穿着/导入清空/管理员操作都写 `audit_logs`
+  - 普通用户看自己的安全日志；管理员在 `#/admin` 看全站日志
+  - 没有修改/删除审计的接口
+- **限流**：每 IP 令牌桶；同一邮箱 10 分钟内失败 10 次锁定登录；登录失败也进审计
+- **账号停用**：管理员可停用/恢复；停用会立刻删掉该用户所有会话
+- **安全头**：CSP、X-Content-Type-Options、X-Frame-Options、Referrer-Policy、Permissions-Policy；
+  HTTPS 时带 HSTS
+- **静态文件白名单**：`server.mjs`、`data/`、`.git/`、`tests/` 等通过 HTTP 拿不到
+- **请求体上限** 30 MB；照片 data URL 上限约 2 MB；每人最多 2000 件单品
 
-## 搭配逻辑（目前是规则，不是大模型）
-
-- 温度 → 目标厚薄档位 `tempPlan()`；按厚薄差、场合匹配、最近 3 天是否穿过打分
-- 上装 + 下装，或连衣裙；≤21℃ 会加外套；鞋、配饰尽量补上
-- 指定「12 号」（衣橱卡片左上角的编号）会强制选那件；「不要裙子 / 不要外套 / 不要羽绒」会排除
-- 缺上装/下装时会提示缺什么，不会硬搭
-- 单测：`node tests/logic.test.mjs`（13 条，覆盖温度档、指定单品、排除、换一套、缺件）
-
-## 自动化测试
-
-先起好 `server.mjs`，再跑：
+已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号）。
+还有浏览器冒烟 `tests/smoke.mjs`（注册 → 添加 → 设置 → 后台 → 退出登录 → 第二个账号隔离）。
 
 ```bash
-node tests/logic.test.mjs   # 纯逻辑单测，不依赖浏览器
-node tests/smoke.mjs        # 用无头 Chrome 走完整流程并截图到 /tmp/ys-smoke
+node tests/logic.test.mjs        # 13 条搭配逻辑单测
+node tests/security.test.mjs     # API/隔离/会话/审计（自己起临时 server）
+# 先起 server.mjs，再：
+BASE_URL=http://127.0.0.1:5173/ node tests/smoke.mjs
 ```
 
-smoke 覆盖：空状态 → 载入示例（26 件）→ 14℃ 搭一套 → 换一套 → 换一件 → 存图鉴 → 今天穿这套 → 图鉴 → 衣橱 → 编辑页 → 搜索 → 添加单品 → 我的。
+## 上线前还要补的（诚实清单）
 
-## 数据 & 隐私
+- 邮箱验证 / 忘记密码 / 重置密码（需要邮件服务）和 2FA、更多登录方式
+- 生产部署：v0.2 要放能跑 Node 且磁盘持久的托管；GitHub Pages 只有静态，不能做账号 API
+- HTTPS 反向代理（转发 `X-Forwarded-Proto: https`，Cookie 的 Secure 和 HSTS 才会生效）
+- 数据备份 / 恢复演练、监控与日志轮转、审计保留期
+- 隐私政策、用户协议、数据导出删除流程（部分已实现）、备案/主体等（公开运营前）
+- 前端这次仍没接大模型（下面是下一步）
 
-- 所有照片、单品、图鉴、穿着记录只在当前浏览器的 IndexedDB 中，不上传服务器
-- 换浏览器、清网站数据会丢 → 「我的 → 导出备份」存一个 JSON，可以再导入
-- 天气请求会把城市名发给 open-meteo.com（免费、无需账号）
+## 下一步：AI（v0.3 规划）
 
-## 还没做（下一步的候选）
+1. 衣物添加：拖拽/多张照片 → 通义千问 VL 等视觉模型识别名称/品类/颜色/厚薄 → 抠图（透明底）
+2. 「我的人像」+ 虚拟试穿：上传全身照一次，选衣服生成试穿图（图片生成/试衣 API，按次计费）；
+   真正 3D 人物 + 布料模拟另立项，先用 2D 试穿
+3. 模型设置：用户自己的模型供应商（千问 DashScope / OpenAI 兼容接口等）→ API Key 只存服务端密文、
+   不回传浏览器；按用途选模型（识别 / 搭配 / 生图）
+4. 同款检索：先用识别出的属性拼搜索关键词去购物平台搜，官方视觉搜索/CPS 接口再说
 
-1. 接视觉模型：拍照自动识别品类/颜色/厚薄，自动抠图（目前要手动选）
-2. 用大模型生成搭配理由 / 学习灵感截图风格
-3. AI 试穿（贵、慢，且「模特上身」不是本人，放第二期）
-4. 生活模块：蛋白质计算器、今天吃什么、今晚被子/空调建议
-5. 自定义域名；再考虑 Capacitor 打包成 iOS App
-
-## 上线前要记得的事
-
-- 公开上线不能只靠「体验版」：需要企业/个体工商户主体、ICP 备案、隐私政策，
-  含 AI 生成能力还要「深度合成」类目与算法备案材料（个人主体拿不到）
-- 营养 / 健康内容要引权威来源，并写清不适用人群与就医提示
-- 应用商店 Android/iOS、支付、会员体系都需要另外的合规准备
-- 定价、会员、按次 AI 额度等盈利方式见对话里的建议
-
-已上线 GitHub Pages（HTTPS）：Service Worker 和离线缓存生效。
+```
+yishen/
+  index.html, styles.css, app.js  前端（无构建）
+  js/logic.js                     纯搭配逻辑 + 单测
+  js/store.js                     API 客户端
+  server.mjs                     Node API + 静态（node:sqlite）
+  tests/                         logic / security / chrome smoke
+  data/                          本地 SQLite（gitignore）
+```

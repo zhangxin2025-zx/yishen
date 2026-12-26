@@ -1,5 +1,5 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
-const CACHE = 'yishen-v0.1.0';
+const CACHE = 'yishen-v0.2.0';
 const CORE = [
   './',
   './index.html',
@@ -36,6 +36,8 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // 天气 API 等跨域请求交给浏览器
+  const apiPath = new URL('./api/', self.registration.scope).pathname;
+  if (url.pathname.startsWith(apiPath)) return; // 账号 / 衣橱数据永远走网络，不缓存
 
   if (req.mode === 'navigate') {
     event.respondWith(

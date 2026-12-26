@@ -1,13 +1,454 @@
-// 一身 · 本地静态服务器：把页面开到家里 Wi-Fi 下的 iPhone。
+// 一身 v0.2 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计）。
+// 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { CATS, COLORS, SCENES } from './js/logic.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
+const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
+const VERSION = 'v0.2';
+
+const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
+const COOKIE = 'ys_session';
+const MAX_BODY = 30 * 1024 * 1024;
+const MAX_PHOTO = 2_000_000;
+const MAX_ITEMS = 2000;
+
+fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
+const DB = new DatabaseSync(DB_FILE);
+try { fs.chmodSync(DB_FILE, 0o600); } catch {}
+DB.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('user','admin')),
+    disabled INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    last_login_at INTEGER,
+    password_changed_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    csrf TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    ip TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT ''
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+  CREATE TABLE IF NOT EXISTS states (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    data TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
+`);
+
+const CAT_IDS = new Set(CATS.map((c) => c.id));
+const COLOR_SET = new Set(COLORS);
+const SCENE_SET = new Set(SCENES);
+const META_KEYS = new Set(['lastTemp', 'lastScene', 'tipOffset', 'weather']);
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const bad = (message, status = 400) => new HttpError(status, message);
+
+/* ---------- 基础工具 ---------- */
+
+const now = () => Date.now();
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+const randomId = (prefix) => `${prefix}_${crypto.randomBytes(12).toString('base64url')}`;
+
+function isHttps(req) {
+  return Boolean(req.socket.encrypted) || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+}
+
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || req.socket.remoteAddress || '';
+}
+
+function audit(userId, action, detail = '', req = null) {
+  DB.prepare('INSERT INTO audit_logs (user_id, action, detail, ip, user_agent, created_at) VALUES (?,?,?,?,?,?)').run(
+    userId || null,
+    action,
+    String(detail).slice(0, 500),
+    req ? clientIp(req) : '',
+    req ? String(req.headers['user-agent'] || '').slice(0, 300) : '',
+    now(),
+  );
+}
+
+/* ---------- 密码 / 会话 ---------- */
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('base64url');
+  const N = 16384, r = 8, p = 1;
+  const key = crypto.scryptSync(password, salt, 64, { N, r, p, maxmem: 64 * 1024 * 1024 });
+  return `scrypt$${N}$${r}$${p}$${salt}$${key.toString('base64url')}`;
+}
+
+function verifyPassword(password, stored) {
+  try {
+    const [alg, N, r, p, salt, expected] = String(stored || '').split('$');
+    if (alg !== 'scrypt') return false;
+    const actual = crypto.scryptSync(password, salt, 64, { N: Number(N), r: Number(r), p: Number(p), maxmem: 64 * 1024 * 1024 });
+    const want = Buffer.from(expected, 'base64url');
+    return actual.length === want.length && crypto.timingSafeEqual(actual, want);
+  } catch {
+    return false;
+  }
+}
+
+// 不存在的邮箱也走一次等时的 scrypt，避免用耗时判断账号是否存在。
+const DUMMY_PASSWORD_HASH = hashPassword('not-a-real-account-' + crypto.randomBytes(8).toString('hex'));
+
+function readCookie(req, name) {
+  const raw = req.headers.cookie || '';
+  for (const part of raw.split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    if (part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return '';
+}
+
+function cookieLine(req, token, maxAgeSeconds) {
+  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${isHttps(req) ? '; Secure' : ''}`;
+}
+
+function createSession(userId, req) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const id = sha256(token);
+  const csrf = crypto.randomBytes(24).toString('base64url');
+  const t = now();
+  DB.prepare(
+    'INSERT INTO sessions (id,user_id,csrf,created_at,last_seen_at,expires_at,ip,user_agent) VALUES (?,?,?,?,?,?,?,?)',
+  ).run(id, userId, csrf, t, t, t + SESSION_TTL, clientIp(req), String(req.headers['user-agent'] || '').slice(0, 300));
+  return { token, id, csrf };
+}
+
+/** 从 Cookie 找会话；过期的顺手删掉。返回 join 了 users 的会话行。 */
+function getSession(req) {
+  const token = readCookie(req, COOKIE);
+  if (!token) return null;
+  const row = DB.prepare(
+    `SELECT s.*, u.email, u.name, u.role, u.disabled, u.created_at AS user_created_at
+       FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`,
+  ).get(sha256(token));
+  if (!row) return null;
+  if (row.expires_at < now()) {
+    DB.prepare('DELETE FROM sessions WHERE id = ?').run(row.id);
+    return null;
+  }
+  if (row.disabled) return null;
+  if (now() - row.last_seen_at > 60_000) {
+    DB.prepare('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?').run(now(), now() + SESSION_TTL, row.id);
+  }
+  return row;
+}
+
+function publicUser(row) {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: row.role,
+    disabled: Boolean(row.disabled),
+    createdAt: row.created_at,
+    lastLoginAt: row.last_login_at || null,
+  };
+}
+
+function sessionAuth(req) {
+  const s = getSession(req);
+  if (!s) return null;
+  return {
+    sessionId: s.id,
+    csrf: s.csrf,
+    user: {
+      id: s.user_id,
+      email: s.email,
+      name: s.name,
+      role: s.role,
+      disabled: Boolean(s.disabled),
+      createdAt: s.user_created_at,
+    },
+  };
+}
+
+function requireAuth(req) {
+  const auth = sessionAuth(req);
+  if (!auth) throw bad('需要登录', 401);
+  return auth;
+}
+
+function requireAdmin(req) {
+  const auth = requireAuth(req);
+  if (auth.user.role !== 'admin') throw bad('没有管理员权限', 403);
+  return auth;
+}
+
+/** 所有写操作都要带上会话里的 CSRF 头。 */
+function checkWrite(req, auth) {
+  if (req.method === 'GET' || req.method === 'HEAD') return;
+  if (req.headers['x-csrf-token'] !== auth.csrf) throw bad('安全校验失败，请刷新页面再试', 403);
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      if (new URL(origin).host !== req.headers.host) throw bad('来源不被允许', 403);
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      throw bad('来源不被允许', 403);
+    }
+  }
+}
+
+/* ---------- 输入校验 ---------- */
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function cleanText(value, max = 200) {
+  return String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, max);
+}
+
+function cleanEmail(value) {
+  const email = cleanText(value, 254).toLowerCase();
+  if (!EMAIL_RE.test(email)) throw bad('邮箱格式不对');
+  return email;
+}
+
+function checkPassword(password) {
+  const s = String(password ?? '');
+  if (s.length < 8) throw bad('密码至少 8 位');
+  if (s.length > 128) throw bad('密码太长了');
+  return s;
+}
+
+function sanitizeItem(input) {
+  if (!input || typeof input !== 'object') throw bad('单品数据不对');
+  const id = cleanText(input.id, 100);
+  if (!id) throw bad('单品缺少 id');
+  const category = String(input.category || '');
+  if (!CAT_IDS.has(category)) throw bad('单品类别不对');
+  const warmth = Number(input.warmth);
+  if (!Number.isInteger(warmth) || warmth < 1 || warmth > 5) throw bad('厚薄档位不对');
+  const photo = typeof input.photo === 'string' ? input.photo : '';
+  if (photo.length > MAX_PHOTO) throw bad('这张照片太大了', 413);
+  if (photo && !/^data:image\//.test(photo)) throw bad('照片格式不对');
+  const occasions = Array.isArray(input.occasions) ? [...new Set(input.occasions.filter((x) => SCENE_SET.has(x)))] : [];
+  return {
+    id,
+    code: Number.isFinite(Number(input.code)) ? Number(input.code) : 0,
+    name: cleanText(input.name, 80) || `${input.color || ''}${CATS.find((c) => c.id === category)?.label || '单品'}`,
+    category,
+    color: COLOR_SET.has(input.color) ? input.color : '其他',
+    warmth,
+    occasions: occasions.length ? occasions : ['日常'],
+    note: cleanText(input.note, 500),
+    photo,
+    createdAt: Number(input.createdAt) || now(),
+    updatedAt: now(),
+    isSample: Boolean(input.isSample),
+  };
+}
+
+function sanitizeOutfit(input) {
+  if (!input || typeof input !== 'object') throw bad('搭配数据不对');
+  const id = cleanText(input.id, 100);
+  if (!id) throw bad('搭配缺少 id');
+  const itemIds = Array.isArray(input.itemIds) ? input.itemIds.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 30) : [];
+  return {
+    id,
+    itemIds,
+    temp: Number.isFinite(Number(input.temp)) ? Number(input.temp) : 20,
+    scene: SCENE_SET.has(input.scene) ? input.scene : '',
+    createdAt: Number(input.createdAt) || now(),
+    wornDates: Array.isArray(input.wornDates) ? [...new Set(input.wornDates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))].slice(0, 400) : [],
+    signature: cleanText(input.signature, 800),
+  };
+}
+
+function sanitizeWeather(w) {
+  if (!w || typeof w !== 'object') return null;
+  return {
+    city: cleanText(w.city, 80),
+    admin: cleanText(w.admin, 80),
+    latitude: Number(w.latitude) || 0,
+    longitude: Number(w.longitude) || 0,
+    temp: Number(w.temp) || 0,
+    apparent: Number(w.apparent) || 0,
+    code: Number(w.code) || 0,
+    fetchedAt: Number(w.fetchedAt) || now(),
+  };
+}
+
+function sanitizeMeta(input) {
+  const meta = input && typeof input === 'object' ? input : {};
+  const out = {};
+  if (Number.isFinite(Number(meta.lastTemp))) out.lastTemp = Number(meta.lastTemp);
+  if (SCENE_SET.has(meta.lastScene) || meta.lastScene === '') out.lastScene = meta.lastScene;
+  if (Number.isFinite(Number(meta.tipOffset))) out.tipOffset = Number(meta.tipOffset);
+  if (meta.weather) out.weather = sanitizeWeather(meta.weather);
+  if (Array.isArray(meta.wearLog)) {
+    out.wearLog = meta.wearLog
+      .filter((x) => x && typeof x === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(x.date))
+      .slice(0, 400)
+      .map((x) => ({
+        date: x.date,
+        outfitId: cleanText(x.outfitId, 100),
+        itemIds: Array.isArray(x.itemIds) ? x.itemIds.map((i) => cleanText(i, 100)).filter(Boolean).slice(0, 30) : [],
+      }));
+  }
+  return out;
+}
+
+function sanitizeState(input) {
+  if (!input || typeof input !== 'object') throw bad('衣橱数据不对');
+  const items = (Array.isArray(input.items) ? input.items : []).map(sanitizeItem);
+  if (items.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`, 400);
+  const outfits = (Array.isArray(input.outfits) ? input.outfits : []).map(sanitizeOutfit);
+  return { items, outfits, meta: sanitizeMeta(input.meta || {}) };
+}
+
+/* ---------- 数据读写（所有查询都按 user_id 过滤） ---------- */
+
+function emptyState() {
+  return { items: [], outfits: [], meta: {} };
+}
+
+function readState(userId) {
+  const row = DB.prepare('SELECT data FROM states WHERE user_id = ?').get(userId);
+  if (!row) return emptyState();
+  try {
+    const d = JSON.parse(row.data);
+    return { items: d.items || [], outfits: d.outfits || [], meta: d.meta || {} };
+  } catch {
+    return emptyState();
+  }
+}
+
+function writeState(userId, state) {
+  DB.prepare(
+    `INSERT INTO states (user_id, data, version, updated_at) VALUES (?,?,1,?)
+     ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, version = version + 1, updated_at = excluded.updated_at`,
+  ).run(userId, JSON.stringify(state), now());
+  return state;
+}
+
+function stateRecord(userId) {
+  return readState(userId);
+}
+
+function deleteItemFromState(state, itemId) {
+  const idx = state.items.findIndex((x) => x.id === itemId);
+  if (idx < 0) return null;
+  state.items.splice(idx, 1);
+  const removedOutfits = [];
+  state.outfits = state.outfits.filter((o) => {
+    if (!o.itemIds.includes(itemId)) return true;
+    o.itemIds = o.itemIds.filter((x) => x !== itemId);
+    if (o.itemIds.length >= 2) return true;
+    removedOutfits.push(o.id);
+    return false;
+  });
+  if (Array.isArray(state.meta.wearLog)) {
+    state.meta.wearLog = state.meta.wearLog
+      .map((w) => ({ ...w, itemIds: (w.itemIds || []).filter((x) => x !== itemId) }))
+      .filter((w) => !removedOutfits.includes(w.outfitId));
+  }
+  return { removedOutfits };
+}
+
+/* ---------- 审计 / 读接口 ---------- */
+
+function auditRow(row) {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    email: row.email || '',
+    action: row.action,
+    detail: row.detail,
+    ip: row.ip,
+    userAgent: row.user_agent,
+    createdAt: row.created_at,
+  };
+}
+
+function readAudit(userId, limit = 80) {
+  return DB.prepare(
+    `SELECT a.*, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+      WHERE a.user_id = ? ORDER BY a.id DESC LIMIT ?`,
+  ).all(userId, limit).map(auditRow);
+}
+
+function readAllAudit(limit = 100) {
+  return DB.prepare(
+    `SELECT a.*, u.email FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+      ORDER BY a.id DESC LIMIT ?`,
+  ).all(limit).map(auditRow);
+}
+
+function adminOverview() {
+  const users = DB.prepare('SELECT id,email,name,role,disabled,created_at,last_login_at FROM users ORDER BY created_at ASC').all();
+  const stateRows = DB.prepare('SELECT user_id, data FROM states').all();
+  const stateMap = new Map(stateRows.map((r) => [r.user_id, r]));
+  const list = users.map((u) => {
+    let st = emptyState();
+    try { st = JSON.parse(stateMap.get(u.id)?.data || '{}'); } catch {}
+    return {
+      ...publicUser(u),
+      itemCount: (st.items || []).length,
+      outfitCount: (st.outfits || []).length,
+    };
+  });
+  return {
+    stats: {
+      users: users.length,
+      disabledUsers: users.filter((u) => u.disabled).length,
+      admins: users.filter((u) => u.role === 'admin').length,
+      items: list.reduce((n, u) => n + u.itemCount, 0),
+      outfits: list.reduce((n, u) => n + u.outfitCount, 0),
+      audits: DB.prepare('SELECT COUNT(*) AS c FROM audit_logs').get().c,
+    },
+    users: list,
+    audits: readAllAudit(100),
+  };
+}
+
+/* ---------- HTTP ---------- */
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -23,32 +464,465 @@ const MIME = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
-const server = http.createServer((req, res) => {
-  try {
-    const url = new URL(req.url, 'http://localhost');
-    let rel = decodeURIComponent(url.pathname);
-    if (rel.endsWith('/')) rel += 'index.html';
-    const file = path.normalize(path.join(ROOT, rel));
-    if (!file.startsWith(ROOT + path.sep)) {
-      res.writeHead(403);
-      res.end('forbidden');
-      return;
-    }
-    fs.readFile(file, (err, data) => {
-      if (err) {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('404 not found');
+function commonHeaders(req) {
+  const h = {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
+    'Content-Security-Policy':
+      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https://api.open-meteo.com https://geocoding-api.open-meteo.com; font-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+  };
+  if (isHttps(req)) h['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
+  return h;
+}
+
+function sendJson(req, res, status, value, headers = {}) {
+  const body = Buffer.from(JSON.stringify(value));
+  res.writeHead(status, {
+    ...commonHeaders(req),
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': body.length,
+    ...headers,
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+async function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let failed = false;
+    const chunks = [];
+    req.on('data', (c) => {
+      if (failed) return;
+      size += c.length;
+      if (size > MAX_BODY) {
+        failed = true;
+        reject(bad('请求数据太大了', 413));
         return;
       }
-      res.writeHead(200, {
-        'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
-        'Cache-Control': 'no-cache',
-      });
-      res.end(req.method === 'HEAD' ? undefined : data);
+      chunks.push(c);
     });
+    req.on('end', () => {
+      if (failed) return;
+      if (!chunks.length) return resolve({});
+      try {
+        const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('not object');
+        resolve(value);
+      } catch {
+        reject(bad('请求格式不对'));
+      }
+    });
+    req.on('error', () => reject(bad('请求中断了')));
+  });
+}
+
+const rateBuckets = new Map();
+function rateLimit(key, limit, windowMs) {
+  const t = now();
+  let b = rateBuckets.get(key);
+  if (!b || t > b.reset) {
+    b = { n: 0, reset: t + windowMs };
+    rateBuckets.set(key, b);
+  }
+  b.n += 1;
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) if (v.reset < t) rateBuckets.delete(k);
+  }
+  return b.n <= limit;
+}
+
+const WRITE_ACTIONS = {
+  'item.create': '添加单品',
+  'item.update': '修改单品',
+  'item.delete': '删除单品',
+  'items.sample_add': '加入示例衣橱',
+  'outfit.create': '保存搭配',
+  'outfit.delete': '删除搭配',
+  'outfit.wear': '记录今天穿什么',
+  'data.import': '导入备份',
+  'data.clear': '清空衣橱',
+};
+void WRITE_ACTIONS;
+
+/* ---------- API 路由 ---------- */
+
+async function handleApi(req, res, url) {
+  const m = req.method;
+  const p = url.pathname;
+  const ip = clientIp(req);
+
+  if (!rateLimit('api:' + ip, 900, 60_000)) throw bad('请求太频繁了，稍后再试', 429);
+
+  /* ===== 不需要登录的接口 ===== */
+  if (m === 'GET' && p === '/api/health') {
+    return sendJson(req, res, 200, { ok: true, version: VERSION, time: now() });
+  }
+
+  if (m === 'POST' && p === '/api/auth/register') {
+    if (!rateLimit('auth:' + ip, 30, 10 * 60_000)) throw bad('操作太频繁了，稍后再试', 429);
+    const body = await readBody(req);
+    const email = cleanEmail(body.email);
+    const password = checkPassword(body.password);
+    const name = cleanText(body.name, 30) || email.split('@')[0];
+    if (DB.prepare('SELECT id FROM users WHERE email = ?').get(email)) throw bad('这个邮箱已经注册过了，直接登录吧', 409);
+    const isFirst = DB.prepare('SELECT COUNT(*) AS c FROM users').get().c === 0;
+    const adminEmail = String(process.env.YISHEN_ADMIN_EMAIL || '').toLowerCase();
+    const role = isFirst || (adminEmail && email === adminEmail) ? 'admin' : 'user';
+    const id = randomId('usr');
+    const t = now();
+    DB.exec('BEGIN IMMEDIATE');
+    try {
+      DB.prepare('INSERT INTO users (id,email,name,password_hash,role,created_at,password_changed_at) VALUES (?,?,?,?,?,?,?)').run(
+        id, email, name, hashPassword(password), role, t, t,
+      );
+      DB.prepare('INSERT INTO states (user_id,data,version,updated_at) VALUES (?,?,1,?)').run(id, JSON.stringify(emptyState()), t);
+      DB.exec('COMMIT');
+    } catch (e) {
+      DB.exec('ROLLBACK');
+      throw e;
+    }
+    const s = createSession(id, req);
+    audit(id, 'auth.register', role === 'admin' ? '首个账号 · 管理员' : '', req);
+    audit(id, 'auth.login', '', req);
+    const user = DB.prepare('SELECT * FROM users WHERE id = ?').get(id);
+    res.setHeader('Set-Cookie', cookieLine(req, s.token, Math.floor(SESSION_TTL / 1000)));
+    return sendJson(req, res, 201, { user: publicUser(user), csrfToken: s.csrf });
+  }
+
+  if (m === 'POST' && p === '/api/auth/login') {
+    if (!rateLimit('auth:' + ip, 30, 10 * 60_000)) throw bad('操作太频繁了，稍后再试', 429);
+    const body = await readBody(req);
+    const email = cleanText(body.email, 254).toLowerCase();
+    const password = String(body.password || '');
+    const since = now() - 10 * 60_000;
+    const fails = DB.prepare(
+      "SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'auth.login_failed' AND detail = ? AND created_at > ?",
+    ).get(email, since).c;
+    if (fails >= 10) throw bad('密码错太多次了，10 分钟后再试', 429);
+    const user = DB.prepare('SELECT * FROM users WHERE email = ?').get(email);
+    const ok = user ? verifyPassword(password, user.password_hash) : (verifyPassword(password, DUMMY_PASSWORD_HASH), false);
+    if (!ok) {
+      audit(user?.id || null, 'auth.login_failed', email, req);
+      throw bad('邮箱或密码不对', 401);
+    }
+    if (user.disabled) throw bad('这个账号已被停用，请联系管理员', 403);
+    DB.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now(), user.id);
+    const s = createSession(user.id, req);
+    audit(user.id, 'auth.login', '', req);
+    res.setHeader('Set-Cookie', cookieLine(req, s.token, Math.floor(SESSION_TTL / 1000)));
+    const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    return sendJson(req, res, 200, { user: publicUser(fresh), csrfToken: s.csrf });
+  }
+
+  if (m === 'GET' && p === '/api/auth/me') {
+    const auth = requireAuth(req);
+    const u = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
+    return sendJson(req, res, 200, { user: publicUser(u), csrfToken: auth.csrf });
+  }
+
+  /* ===== 以下都要登录 ===== */
+  const auth = requireAuth(req);
+  if (m !== 'GET' && m !== 'HEAD') checkWrite(req, auth);
+
+  if (m === 'POST' && p === '/api/auth/logout') {
+    DB.prepare('DELETE FROM sessions WHERE id = ?').run(auth.sessionId);
+    audit(auth.user.id, 'auth.logout', '', req);
+    res.setHeader('Set-Cookie', cookieLine(req, '', 0));
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  if (m === 'POST' && p === '/api/auth/password') {
+    const body = await readBody(req);
+    const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
+    if (!verifyPassword(String(body.currentPassword || ''), fresh.password_hash)) throw bad('当前密码不对', 401);
+    const next = checkPassword(body.newPassword);
+    DB.prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?').run(hashPassword(next), now(), fresh.id);
+    const r = DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id <> ?').run(fresh.id, auth.sessionId);
+    audit(fresh.id, 'auth.password_change', `已退出其他 ${r.changes || 0} 个登录会话`, req);
+    return sendJson(req, res, 200, { ok: true, revokedSessions: r.changes || 0 });
+  }
+
+  if (m === 'GET' && p === '/api/auth/sessions') {
+    const rows = DB.prepare(
+      'SELECT id,created_at,last_seen_at,expires_at,ip,user_agent FROM sessions WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC',
+    ).all(auth.user.id, now());
+    return sendJson(req, res, 200, {
+      sessions: rows.map((r) => ({
+        id: r.id,
+        current: r.id === auth.sessionId,
+        createdAt: r.created_at,
+        lastSeenAt: r.last_seen_at,
+        expiresAt: r.expires_at,
+        ip: r.ip,
+        userAgent: r.user_agent,
+      })),
+    });
+  }
+
+  if (m === 'POST' && p === '/api/auth/sessions/revoke-others') {
+    const r = DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id <> ?').run(auth.user.id, auth.sessionId);
+    audit(auth.user.id, 'auth.logout_others', `退出其他 ${r.changes || 0} 个会话`, req);
+    return sendJson(req, res, 200, { ok: true, revokedSessions: r.changes || 0 });
+  }
+
+  const sessionMatch = p.match(/^\/api\/auth\/sessions\/([^/]+)$/);
+  if (m === 'DELETE' && sessionMatch) {
+    const sid = decodeURIComponent(sessionMatch[1]);
+    const row = DB.prepare('SELECT id FROM sessions WHERE id = ? AND user_id = ?').get(sid, auth.user.id);
+    if (!row) throw bad('找不到这个会话', 404);
+    DB.prepare('DELETE FROM sessions WHERE id = ?').run(sid);
+    audit(auth.user.id, 'auth.session_revoke', sid === auth.sessionId ? '退出当前会话' : '退出一个登录设备', req);
+    if (sid === auth.sessionId) res.setHeader('Set-Cookie', cookieLine(req, '', 0));
+    return sendJson(req, res, 200, { ok: true, self: sid === auth.sessionId });
+  }
+
+  if (m === 'POST' && p === '/api/auth/delete-account') {
+    const body = await readBody(req);
+    const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
+    if (!verifyPassword(String(body.password || ''), fresh.password_hash)) throw bad('密码不对', 401);
+    DB.exec('BEGIN IMMEDIATE');
+    try {
+      DB.prepare('DELETE FROM audit_logs WHERE user_id = ?').run(fresh.id);
+      DB.prepare('DELETE FROM users WHERE id = ?').run(fresh.id);
+      DB.exec('COMMIT');
+    } catch (e) {
+      DB.exec('ROLLBACK');
+      throw e;
+    }
+    res.setHeader('Set-Cookie', cookieLine(req, '', 0));
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  if (m === 'PATCH' && p === '/api/me') {
+    const body = await readBody(req);
+    const name = cleanText(body.name, 30);
+    if (!name) throw bad('昵称不能为空');
+    DB.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, auth.user.id);
+    audit(auth.user.id, 'account.profile_update', '', req);
+    const u = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
+    return sendJson(req, res, 200, { user: publicUser(u) });
+  }
+
+  if (m === 'GET' && p === '/api/state') {
+    return sendJson(req, res, 200, stateRecord(auth.user.id));
+  }
+
+  if (m === 'GET' && p === '/api/security/audit') {
+    return sendJson(req, res, 200, { audits: readAudit(auth.user.id, 80) });
+  }
+
+  if (m === 'POST' && p === '/api/items') {
+    const body = await readBody(req);
+    const item = sanitizeItem(body.item);
+    const state = readState(auth.user.id);
+    const i = state.items.findIndex((x) => x.id === item.id);
+    if (i >= 0) state.items[i] = { ...state.items[i], ...item, createdAt: state.items[i].createdAt || item.createdAt };
+    else {
+      if (state.items.length >= MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
+      state.items.push(item);
+    }
+    writeState(auth.user.id, state);
+    audit(auth.user.id, i >= 0 ? 'item.update' : 'item.create', item.name || item.id, req);
+    return sendJson(req, res, i >= 0 ? 200 : 201, { item });
+  }
+
+  if (m === 'POST' && p === '/api/items/sample') {
+    const body = await readBody(req);
+    if (!Array.isArray(body.items)) throw bad('示例数据不对');
+    const state = readState(auth.user.id);
+    const incoming = body.items.slice(0, 100).map(sanitizeItem);
+    const have = new Set(state.items.map((x) => x.id));
+    const added = incoming.filter((x) => !have.has(x.id));
+    if (state.items.length + added.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
+    state.items.push(...added);
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'items.sample_add', `${added.length} 件示例单品`, req);
+    return sendJson(req, res, 200, { state, added: added.length });
+  }
+
+  const itemMatch = p.match(/^\/api\/items\/([^/]+)$/);
+  if (m === 'DELETE' && itemMatch) {
+    const id = decodeURIComponent(itemMatch[1]);
+    const state = readState(auth.user.id);
+    const item = state.items.find((x) => x.id === id);
+    if (!item) throw bad('找不到这件单品', 404);
+    const r = deleteItemFromState(state, id);
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'item.delete', item.name || id, req);
+    void r;
+    return sendJson(req, res, 200, { state });
+  }
+
+  if (m === 'POST' && p === '/api/outfits') {
+    const body = await readBody(req);
+    const outfit = sanitizeOutfit(body.outfit);
+    const state = readState(auth.user.id);
+    const i = state.outfits.findIndex((x) => x.id === outfit.id);
+    if (i >= 0) state.outfits[i] = outfit;
+    else state.outfits.unshift(outfit);
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'outfit.create', `${outfit.temp}℃ · ${outfit.itemIds.length} 件`, req);
+    return sendJson(req, res, 201, { outfit });
+  }
+
+  const wearMatch = p.match(/^\/api\/outfits\/([^/]+)\/wear$/);
+  if (m === 'POST' && wearMatch) {
+    const id = decodeURIComponent(wearMatch[1]);
+    const body = await readBody(req);
+    const date = String(body.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw bad('日期格式不对');
+    const state = readState(auth.user.id);
+    const outfit = state.outfits.find((o) => o.id === id);
+    if (!outfit) throw bad('找不到这套搭配', 404);
+    outfit.wornDates = [...new Set([...(outfit.wornDates || []), date])];
+    const log = Array.isArray(state.meta.wearLog) ? state.meta.wearLog.filter((x) => x.date !== date) : [];
+    log.push({ date, outfitId: id, itemIds: [...outfit.itemIds] });
+    state.meta.wearLog = log;
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'outfit.wear', `${date} · ${outfit.itemIds.length} 件`, req);
+    return sendJson(req, res, 200, { outfit, meta: state.meta });
+  }
+
+  const outfitMatch = p.match(/^\/api\/outfits\/([^/]+)$/);
+  if (m === 'DELETE' && outfitMatch) {
+    const id = decodeURIComponent(outfitMatch[1]);
+    const state = readState(auth.user.id);
+    if (!state.outfits.some((o) => o.id === id)) throw bad('找不到这套搭配', 404);
+    state.outfits = state.outfits.filter((o) => o.id !== id);
+    if (Array.isArray(state.meta.wearLog)) state.meta.wearLog = state.meta.wearLog.filter((x) => x.outfitId !== id);
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'outfit.delete', id, req);
+    return sendJson(req, res, 200, { state });
+  }
+
+  if (m === 'PATCH' && p === '/api/meta') {
+    const body = await readBody(req);
+    const key = String(body.key || '');
+    if (!META_KEYS.has(key)) throw bad('不支持这个设置项');
+    const state = readState(auth.user.id);
+    if (key === 'weather') state.meta.weather = sanitizeWeather(body.value);
+    else if (key === 'lastTemp') state.meta.lastTemp = Number(body.value);
+    else if (key === 'lastScene') state.meta.lastScene = SCENE_SET.has(body.value) || body.value === '' ? body.value : '';
+    else if (key === 'tipOffset') state.meta.tipOffset = Number(body.value) || 0;
+    writeState(auth.user.id, state);
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  if (m === 'POST' && p === '/api/import') {
+    const body = await readBody(req);
+    const state = sanitizeState(body);
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'data.import', `${state.items.length} 件单品 / ${state.outfits.length} 套图鉴`, req);
+    return sendJson(req, res, 200, { state });
+  }
+
+  if (m === 'POST' && p === '/api/data/clear') {
+    const state = emptyState();
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'data.clear', '清空衣橱、图鉴和穿着记录', req);
+    return sendJson(req, res, 200, { state });
+  }
+
+  /* ===== 管理员后台 ===== */
+  if (m === 'GET' && p === '/api/admin/overview') {
+    requireAdmin(req);
+    return sendJson(req, res, 200, adminOverview());
+  }
+
+  const disableMatch = p.match(/^\/api\/admin\/users\/([^/]+)\/disable$/);
+  if (m === 'POST' && disableMatch) {
+    requireAdmin(req);
+    const id = decodeURIComponent(disableMatch[1]);
+    const body = await readBody(req);
+    if (id === auth.user.id) throw bad('不能停用自己的账号');
+    const target = DB.prepare('SELECT id,email,name,role,disabled FROM users WHERE id = ?').get(id);
+    if (!target) throw bad('找不到这个用户', 404);
+    const disabled = Boolean(body.disabled);
+    DB.prepare('UPDATE users SET disabled = ? WHERE id = ?').run(disabled ? 1 : 0, id);
+    if (disabled) DB.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+    audit(auth.user.id, disabled ? 'admin.user_disable' : 'admin.user_enable', target.email, req);
+    return sendJson(req, res, 200, { ok: true });
+  }
+
+  throw bad('接口不存在', 404);
+}
+
+/* ---------- 静态文件 ---------- */
+
+function isAllowedStatic(rel) {
+  if (rel === '/index.html' || rel === '/app.js' || rel === '/styles.css' || rel === '/manifest.webmanifest' || rel === '/sw.js' || rel === '/.nojekyll') return true;
+  return rel.startsWith('/js/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/');
+}
+
+function serveStatic(req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('method not allowed');
+    return;
+  }
+  let rel = decodeURIComponent(url.pathname);
+  if (rel.endsWith('/')) rel += 'index.html';
+  if (!isAllowedStatic(rel)) {
+    res.writeHead(404, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 not found');
+    return;
+  }
+  const file = path.normalize(path.join(ROOT, rel));
+  if (!file.startsWith(ROOT + path.sep)) {
+    res.writeHead(403, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('forbidden');
+    return;
+  }
+  fs.readFile(file, (err, data) => {
+    if (err) {
+      res.writeHead(404, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('404 not found');
+      return;
+    }
+    res.writeHead(200, {
+      ...commonHeaders(req),
+      'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+      'Content-Length': data.length,
+    });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const started = now();
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    res.writeHead(400);
+    res.end('bad request');
+    return;
+  }
+  try {
+    if (url.pathname.startsWith('/api/')) {
+      await handleApi(req, res, url);
+    } else {
+      serveStatic(req, res, url);
+    }
   } catch (err) {
-    res.writeHead(500);
-    res.end('server error');
+    if (res.headersSent) {
+      try { res.end(); } catch {}
+      return;
+    }
+    const status = err instanceof HttpError ? err.status : 500;
+    if (status >= 500) console.error('[api]', req.method, url.pathname, err);
+    if (url.pathname.startsWith('/api/')) {
+      sendJson(req, res, status, { message: status >= 500 ? '服务器出了点问题，稍后再试' : err.message });
+    } else {
+      res.writeHead(status, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(status >= 500 ? 'server error' : err.message);
+    }
+  } finally {
+    if (process.env.YISHEN_LOG_REQUESTS === '1') console.log(`${req.method} ${url.pathname} ${res.statusCode} ${now() - started}ms`);
   }
 });
 
@@ -74,17 +948,13 @@ function lanAddresses() {
 
 server.listen(PORT, HOST, () => {
   console.log('');
-  console.log('  一身 · 今天穿什么   v0.1');
+  console.log(`  一身 · 今天穿什么   ${VERSION}（账号版）`);
   console.log('  ---------------------------------------');
   console.log(`  本机打开：      http://localhost:${PORT}/`);
-  const lans = lanAddresses();
-  if (lans.length) {
-    for (const x of lans) console.log(`  iPhone（同一 Wi-Fi）打开： http://${x.address}:${PORT}/   (${x.name})`);
-  } else {
-    console.log('  没有找到局域网地址：确认 Mac 连着 Wi-Fi。');
-  }
+  for (const x of lanAddresses()) console.log(`  iPhone 同 Wi-Fi： http://${x.address}:${PORT}/   (${x.name})`);
   console.log('');
-  console.log('  iPhone Safari 打开后：分享 → 添加到主屏幕');
+  console.log(`  数据文件：${DB_FILE}`);
+  console.log('  第一个注册的账号会自动成为管理员。');
   console.log('  按 Ctrl+C 停止。');
   console.log('');
 });

@@ -1,7 +1,15 @@
-// 一身 · 个人电子衣橱 PWA —— v0.1
-// 纯前端、无构建步骤。数据存在这台设备的 IndexedDB 里。
+// 一身 · 电子衣橱 PWA —— v0.2 账号版
+// 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
-import { openDb, getAll, putOne, delOne, clearOne, getMetaAll, setMeta } from './js/store.js';
+import {
+  ApiError, setCsrfToken, onUnauthorized,
+  getMe, login, register, logout,
+  getState, saveItem, addSampleItems, deleteItem as deleteItemApi,
+  saveOutfit, wearOutfit as wearOutfitApi, deleteOutfit as deleteOutfitApi,
+  patchMeta, importData, clearData,
+  updateProfile, changePassword, listSessions, revokeSession, revokeOtherSessions,
+  deleteAccount, getSecurityAudit, getAdminOverview, setUserDisabled,
+} from './js/store.js';
 import {
   CATS, CAT_LABEL, WARMTHS, WARMTH_LABEL, COLORS, SCENES, DEFAULT_TEMP,
   clamp, tempPlan, weatherLabel, recommend, outfitSignature, describeOutfit,
@@ -11,15 +19,26 @@ import { makeSampleItems } from './js/sample.js';
 import { icon } from './js/icons.js';
 
 const app = document.getElementById('app');
-const ROUTES = ['today', 'closet', 'looks', 'me'];
+const ROUTES = ['today', 'closet', 'looks', 'me', 'settings', 'admin'];
 
 const state = {
   ready: false,
+  auth: null,
   route: 'today',
   items: [],
   outfits: [],
   meta: {},
   ui: {
+    authMode: 'login',
+    authBusy: false,
+    authLoginEmail: '',
+    authError: '',
+    bootError: '',
+    settingsLoaded: false,
+    sessions: [],
+    audits: [],
+    admin: null,
+    adminLoading: false,
     temp: DEFAULT_TEMP,
     scene: '日常',
     requirement: '',
@@ -103,10 +122,143 @@ function routeFromHash() {
   return ROUTES.includes(h) ? h : 'today';
 }
 
+/* ---------- 账号状态 ---------- */
+
+function dropAuth() {
+  state.auth = null;
+  state.items = [];
+  state.outfits = [];
+  state.meta = {};
+  state.ui.screen = null;
+  state.ui.result = null;
+  state.ui.edit = null;
+  state.ui.outfitView = null;
+  state.ui.swap = null;
+  state.ui.settingsLoaded = false;
+  state.ui.sessions = [];
+  state.ui.audits = [];
+  state.ui.admin = null;
+  state.ui.authBusy = false;
+  state.ui.authError = '';
+  state.ui.bootError = '';
+  setCsrfToken('');
+}
+
+function useServerState(st) {
+  state.items = Array.isArray(st.items) ? st.items : [];
+  state.outfits = Array.isArray(st.outfits) ? st.outfits : [];
+  state.meta = st.meta && typeof st.meta === 'object' ? st.meta : {};
+}
+
+async function loadAccountState() {
+  const st = await getState();
+  useServerState(st);
+  const w = state.meta.weather;
+  state.ui.temp = w && Number.isFinite(Number(w.apparent))
+    ? Math.round(w.apparent)
+    : Number.isFinite(Number(state.meta.lastTemp))
+      ? Number(state.meta.lastTemp)
+      : DEFAULT_TEMP;
+  state.ui.scene = state.meta.lastScene ?? '日常';
+  state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
+  state.ui.cityDraft = w?.city || '';
+  state.ui.search = '';
+  state.ui.catFilter = 'all';
+  state.ui.requirement = '';
+  state.ui.screen = null;
+}
+
+function maybeRefreshWeather() {
+  const w = state.meta.weather;
+  if (w?.city && Date.now() - (w.fetchedAt || 0) > 60 * 60 * 1000) {
+    void refreshWeather(w.city, { silent: true, apply: true });
+  }
+}
+
+async function submitAuth() {
+  if (state.ui.authBusy) return;
+  const email = (document.getElementById('authEmail')?.value || '').trim();
+  const password = document.getElementById('authPassword')?.value || '';
+  const name = (document.getElementById('authName')?.value || '').trim();
+  state.ui.authLoginEmail = email;
+  if (!email || !password) {
+    state.ui.authError = '请填邮箱和密码';
+    render();
+    return;
+  }
+  state.ui.authBusy = true;
+  state.ui.authError = '';
+  const btn = document.querySelector('#authForm button[type="submit"]');
+  if (btn) { btn.disabled = true; btn.textContent = '请稍等…'; }
+  try {
+    const result = state.ui.authMode === 'register'
+      ? await register(email, password, name)
+      : await login(email, password);
+    setCsrfToken(result.csrfToken);
+    state.auth = result.user;
+    state.ui.authBusy = false;
+    state.ui.authMode = 'login';
+    state.ui.authLoginEmail = '';
+    await loadAccountState();
+    state.ui.settingsLoaded = false;
+    state.route = routeFromHash();
+    render({ resetScroll: true });
+    toast(`欢迎，${state.auth.name}`);
+    afterRouteEnter();
+    maybeRefreshWeather();
+  } catch (err) {
+    state.ui.authBusy = false;
+    state.ui.authError = err instanceof ApiError ? err.message : '出了点小问题，再试一次？';
+    render();
+  }
+}
+
+async function loadSettingsData() {
+  if (!state.auth) return;
+  try {
+    const [audits, sessions] = await Promise.all([getSecurityAudit(), listSessions()]);
+    if (!state.auth) return;
+    state.ui.audits = audits;
+    state.ui.sessions = sessions;
+    state.ui.settingsLoaded = true;
+    if (state.route === 'settings') render();
+  } catch (err) {
+    console.warn('settings', err);
+    if (err.status !== 401) toast(err.message || '安全信息加载失败');
+  }
+}
+
+async function loadAdminData() {
+  if (!state.auth || state.auth.role !== 'admin') return;
+  state.ui.adminLoading = true;
+  if (state.route === 'admin' && state.ui.admin === null) render();
+  try {
+    state.ui.admin = await getAdminOverview();
+  } catch (err) {
+    console.warn('admin', err);
+    if (err.status !== 401) toast(err.message || '管理后台加载失败');
+  } finally {
+    state.ui.adminLoading = false;
+    if (state.route === 'admin') render();
+  }
+}
+
+function afterRouteEnter() {
+  if (!state.auth) return;
+  if (state.route === 'settings') void loadSettingsData();
+  else if (state.route === 'admin') void loadAdminData();
+}
+
 /* ---------- 页面渲染 ---------- */
 
 function render(opts = {}) {
   if (!state.ready) return;
+  if (!state.auth) {
+    document.documentElement.classList.remove('locked');
+    app.innerHTML = state.ui.bootError ? renderBootError() : renderAuth();
+    window.scrollTo(0, 0);
+    return;
+  }
   const winY = window.scrollY;
   const oldScreen = document.querySelector('.screen');
   const oldScreenTop = oldScreen ? oldScreen.scrollTop : 0;
@@ -117,6 +269,8 @@ function render(opts = {}) {
   if (state.route === 'today') html = renderToday();
   else if (state.route === 'closet') html = renderCloset();
   else if (state.route === 'looks') html = renderLooks();
+  else if (state.route === 'settings') html = renderSettings();
+  else if (state.route === 'admin') html = renderAdmin();
   else html = renderMe();
 
   const screenHtml = state.ui.screen ? renderScreen() : '';
@@ -148,6 +302,216 @@ function renderScreen() {
   if (state.ui.screen === 'saved') return renderSavedOutfit();
   if (state.ui.screen === 'swap') return renderSwap();
   return '';
+}
+
+/* ---------- 登录 / 启动 ---------- */
+
+function renderAuth() {
+  const mode = state.ui.authMode === 'register' ? 'register' : 'login';
+  const busy = state.ui.authBusy;
+  return `
+    <main class="page auth-page">
+      <header class="auth-hero">
+        <span class="brand-mark"><span class="brand-glyph">${icon('hanger', 16)}</span>一身</span>
+        <h1>今天<br><em>穿什么</em><span class="q">？</span></h1>
+        <p class="hero-sub">你的衣橱，只有你的账号能看见。</p>
+      </header>
+      <section class="card auth-card">
+        <div class="auth-tabs" role="tablist">
+          <button type="button" class="auth-tab ${mode === 'login' ? 'is-active' : ''}" data-action="auth-mode" data-mode="login">登录</button>
+          <button type="button" class="auth-tab ${mode === 'register' ? 'is-active' : ''}" data-action="auth-mode" data-mode="register">创建账号</button>
+        </div>
+        <form id="authForm" class="auth-form" novalidate>
+          ${mode === 'register'
+            ? `<label class="field-label">昵称（可选）<input id="authName" class="text-input" maxlength="30" autocomplete="nickname" placeholder="怎么称呼你"></label>`
+            : ''}
+          <label class="field-label">邮箱
+            <input id="authEmail" class="text-input" type="email" inputmode="email" autocomplete="email" value="${esc(state.ui.authLoginEmail)}" placeholder="you@example.com">
+          </label>
+          <label class="field-label">密码
+            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}" placeholder="${mode === 'register' ? '至少 8 位' : '输入密码'}">
+          </label>
+          ${mode === 'register' ? '<p class="hint">第一个注册的账号会成为管理员。</p>' : ''}
+          ${state.ui.authError ? `<p class="form-error" role="alert">${esc(state.ui.authError)}</p>` : ''}
+          <button type="submit" class="btn btn-primary btn-block btn-lg" ${busy ? 'disabled' : ''}>${busy ? '请稍等…' : mode === 'register' ? '创建账号' : '登录'}</button>
+        </form>
+        <p class="hint auth-note">衣服和照片保存在你的账号里，别的账号看不到。退出后要重新登录。</p>
+      </section>
+    </main>`;
+}
+
+function renderBootError() {
+  return `
+    <main class="page auth-page">
+      <div class="empty">
+        <div class="empty-icon">${icon('hanger', 40)}</div>
+        <h3>连不上服务器</h3>
+        <p>${esc(state.ui.bootError)}<br>数据没有丢，网络好了再试一次。</p>
+        <button type="button" class="btn btn-primary" data-action="retry-boot">重试</button>
+      </div>
+    </main>`;
+}
+
+const AUDIT_LABEL = {
+  'auth.register': '注册账号',
+  'auth.login': '登录',
+  'auth.login_failed': '登录失败',
+  'auth.logout': '退出登录',
+  'auth.password_change': '修改密码',
+  'auth.logout_others': '退出其他设备',
+  'auth.session_revoke': '退出一个设备',
+  'auth.account_delete': '删除账号',
+  'account.profile_update': '修改昵称',
+  'item.create': '添加单品',
+  'item.update': '修改单品',
+  'item.delete': '删除单品',
+  'items.sample_add': '加入示例衣橱',
+  'outfit.create': '保存搭配',
+  'outfit.delete': '删除搭配',
+  'outfit.wear': '记录今天穿什么',
+  'data.import': '导入备份',
+  'data.clear': '清空衣橱',
+  'admin.user_disable': '管理员停用账号',
+  'admin.user_enable': '管理员恢复账号',
+};
+
+function fmtDateTime(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function deviceLabel(ua = '') {
+  if (/iPhone/i.test(ua)) return 'iPhone';
+  if (/Android/i.test(ua)) return 'Android 设备';
+  if (/iPad/i.test(ua)) return 'iPad';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'Mac';
+  if (/Windows/i.test(ua)) return 'Windows';
+  return '未知设备';
+}
+
+function auditList(audits, { showEmail = false, limit = 30 } = {}) {
+  if (!audits.length) return '<p class="hint">还没有操作记录。</p>';
+  return `<ul class="audit-list">${audits.slice(0, limit).map((a) => `
+    <li class="audit-row">
+      <span class="audit-dot ${String(a.action).includes('delete') || String(a.action).includes('failed') ? 'is-warn' : ''}"></span>
+      <div>
+        <b>${esc(AUDIT_LABEL[a.action] || a.action)}</b>${a.detail ? `<span class="audit-detail">${esc(a.detail)}</span>` : ''}
+        ${showEmail && a.email ? `<span class="audit-meta">${esc(a.email)}</span>` : ''}
+        <span class="audit-meta">${fmtDateTime(a.createdAt)}${a.ip ? ` · ${esc(a.ip)}` : ''}</span>
+      </div>
+    </li>`).join('')}</ul>`;
+}
+
+/* ---------- 设置 / 安全中心 ---------- */
+
+function renderSettings() {
+  const u = state.auth;
+  const sessions = state.ui.sessions || [];
+  const audits = state.ui.audits || [];
+  return `
+    <header class="page-head">
+      <a class="back-link" href="#/me">${icon('arrow-left', 16)} 我的</a>
+      <p class="kicker block-kicker">SETTINGS</p>
+    </header>
+    <h1 class="page-title">设置</h1>
+    <p class="page-sub">账号、安全与登录设备。</p>
+
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('user', 15)} 账号</span><span class="role-pill">${u.role === 'admin' ? '管理员' : '普通用户'}</span></div>
+      <label class="field-label">昵称
+        <input id="settingsName" class="text-input" maxlength="30" value="${esc(u.name)}">
+      </label>
+      <p class="hint">${esc(u.email)}${state.auth.createdAt ? ` · ${shortDate(state.auth.createdAt)} 加入` : ''}</p>
+      <button type="button" class="btn btn-outline btn-block" data-action="save-profile">保存昵称</button>
+    </section>
+
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('lock', 15)} 修改密码</span></div>
+      <label class="field-label">当前密码<input id="pwCurrent" class="text-input" type="password" autocomplete="current-password"></label>
+      <label class="field-label">新密码<input id="pwNew" class="text-input" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
+      <label class="field-label">再输一次<input id="pwConfirm" class="text-input" type="password" autocomplete="new-password"></label>
+      <button type="button" class="btn btn-outline btn-block" data-action="change-password">更新密码</button>
+      <p class="hint">改完会自动退出其他设备上的登录。</p>
+    </section>
+
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('shield', 15)} 登录设备</span><span class="hint">${sessions.length} 个</span></div>
+      ${state.ui.settingsLoaded
+        ? (sessions.length
+          ? sessions.map((s) => `<div class="session-row">
+              <div><b>${s.current ? '这台设备' : deviceLabel(s.userAgent)}${s.current ? '<span class="mini-badge">当前</span>' : ''}</b>
+                <span class="hint">${s.ip ? esc(s.ip) : '未知地址'} · ${timeAgo(s.lastSeenAt)}活动</span></div>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="revoke-session" data-id="${esc(s.id)}">退出</button>
+            </div>`).join('')
+          : '<p class="hint">没有其他登录设备。</p>')
+        : '<p class="hint">正在加载…</p>'}
+      <button type="button" class="btn btn-outline btn-block" data-action="revoke-others">退出其他设备</button>
+    </section>
+
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('shield', 15)} 安全日志</span><span class="hint">最近 ${Math.min(audits.length, 12)} 条</span></div>
+      ${state.ui.settingsLoaded ? auditList(audits, { limit: 12 }) : '<p class="hint">正在加载…</p>'}
+    </section>
+
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('compass', 15)} 更多</span></div>
+      <div class="me-actions">
+        ${u.role === 'admin' ? `<a class="menu-row" href="#/admin">${icon('shield', 18)}<span>管理后台</span>${icon('chevron-right', 16)}</a>` : ''}
+        <button type="button" class="menu-row" data-action="export-data">${icon('download', 18)}<span>导出备份</span>${icon('chevron-right', 16)}</button>
+        <button type="button" class="menu-row" data-action="import-data">${icon('upload', 18)}<span>导入备份</span>${icon('chevron-right', 16)}</button>
+      </div>
+      <input id="importFile" type="file" accept=".json,application/json" hidden>
+    </section>
+
+    <section class="card me-card danger-zone">
+      <div class="card-top"><span class="kicker">危险操作</span></div>
+      <button type="button" class="btn btn-outline btn-block" data-action="logout">${icon('logout', 16)} 退出登录</button>
+      <button type="button" class="btn btn-block btn-danger" data-action="delete-account">删除我的账号和全部数据</button>
+    </section>
+
+    <p class="page-foot">账号里的衣服，只属于你。</p>`;
+}
+
+/* ---------- 管理员后台 ---------- */
+
+function renderAdmin() {
+  if (state.auth.role !== 'admin') {
+    return `<main class="page"><div class="empty"><div class="empty-icon">${icon('lock', 40)}</div><h3>没有权限</h3><p>这个页面只对管理员开放。</p><a class="btn btn-primary" href="#/me">回我的</a></div></main>`;
+  }
+  const d = state.ui.admin;
+  if (!d) {
+    return `<header class="page-head"><p class="kicker">ADMIN</p><h1>管理后台</h1><p class="page-sub">正在加载…</p></header>`;
+  }
+  const s = d.stats;
+  return `
+    <header class="page-head">
+      <p class="kicker">ADMIN</p>
+      <h1>管理后台</h1>
+      <p class="page-sub">只看该看的：账号、用量和审计记录。</p>
+    </header>
+    <div class="admin-stats">
+      <div><strong>${s.users}</strong><span>用户</span></div>
+      <div><strong>${s.items}</strong><span>件单品</span></div>
+      <div><strong>${s.outfits}</strong><span>套图鉴</span></div>
+      <div><strong>${s.audits}</strong><span>条审计</span></div>
+    </div>
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('users', 15)} 用户</span><a class="link-btn" href="#/settings">设置</a></div>
+      ${d.users.map((u) => `<div class="admin-user-row">
+        <div>
+          <b>${esc(u.email)}</b>${u.role === 'admin' ? '<span class="mini-badge">管理员</span>' : ''}${u.disabled ? '<span class="mini-badge is-warn">已停用</span>' : ''}
+          <span class="hint">${esc(u.name)} · ${u.itemCount} 件 · ${u.outfitCount} 套 · ${shortDate(u.createdAt)} 加入${u.lastLoginAt ? ` · 最近登录 ${timeAgo(u.lastLoginAt)}` : ''}</span>
+        </div>
+        ${u.id === state.auth.id ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-action="admin-toggle-user" data-id="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? '恢复' : '停用'}</button>`}
+      </div>`).join('')}
+    </section>
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('shield', 15)} 全站审计</span><button type="button" class="link-btn" data-action="admin-refresh">刷新</button></div>
+      ${auditList(d.audits, { showEmail: true, limit: 40 })}
+      <p class="hint">审计日志只能追加，不能在这里修改。共有 ${s.audits} 条记录。</p>
+    </section>
+    <p class="page-foot"><a class="back-link" href="#/settings">${icon('arrow-left', 14)} 返回设置</a></p>`;
 }
 
 /* ---------- 今天 ---------- */
@@ -559,8 +923,14 @@ function renderMe() {
     <header class="page-head">
       <p class="kicker">JUST FOR ME</p>
       <h1>我的</h1>
-      <p class="page-sub">只给自己用的小衣橱。</p>
+      <p class="page-sub">只属于你的小衣橱。</p>
     </header>
+
+    <section class="card me-card account-card">
+      <div class="card-top"><span class="kicker">${icon('user', 15)} 已登录</span><a class="link-btn" href="#/settings">设置 →</a></div>
+      <p class="account-name">${esc(state.auth.name)}</p>
+      <p class="account-email">${esc(state.auth.email)}${state.auth.role === 'admin' ? ' · 管理员' : ''}</p>
+    </section>
 
     <section class="card me-card">
       <div class="card-top"><span class="kicker">${icon('cloud', 15)} 天气</span></div>
@@ -590,8 +960,8 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.1</span></p>
-      <p class="hint">现在这版是本地规则搭配：按温度、厚薄、场合，从你的衣橱里挑一套。还没接大模型，所以录入要手动选一下类别。<br><br>照片和数据只在这台手机的这个浏览器里。换浏览器、清缓存可能会丢，记得偶尔「导出备份」。</p>
+      <p class="about-title">一身 <span>v0.2</span></p>
+      <p class="hint">现在这版是规则搭配：按温度、厚薄、场合，从你的衣橱里挑一套。还没接大模型，所以录入要手动选一下类别。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。记得保管好密码，偶尔「导出备份」。</p>
       <p class="tiny-note">下一步：今天吃什么 · 今晚怎么睡 · 生活小百科</p>
     </section>
 
@@ -607,7 +977,18 @@ document.addEventListener('click', (e) => {
   if (action === 'swap-back' || action === 'close-screen') e.preventDefault();
   Promise.resolve(handleAction(action, el)).catch((err) => {
     console.error(err);
-    toast('出了点小问题，再试一次？');
+    toast(err instanceof ApiError ? err.message : '出了点小问题，再试一次？');
+  });
+});
+
+document.addEventListener('submit', (e) => {
+  if (e.target.id !== 'authForm') return;
+  e.preventDefault();
+  submitAuth().catch((err) => {
+    console.error(err);
+    state.ui.authBusy = false;
+    state.ui.authError = err instanceof ApiError ? err.message : '出了点小问题，再试一次？';
+    render();
   });
 });
 
@@ -634,7 +1015,7 @@ document.addEventListener('input', (e) => {
 document.addEventListener('change', (e) => {
   const t = e.target;
   if (t.id === 'tempSlider') {
-    void setMeta('lastTemp', state.ui.temp);
+    void patchMeta('lastTemp', state.ui.temp).catch(() => {});
   } else if (t.id === 'photoCamera' || t.id === 'photoLibrary') {
     const file = t.files && t.files[0];
     t.value = '';
@@ -654,26 +1035,112 @@ window.addEventListener('hashchange', () => {
   state.ui.outfitView = null;
   state.ui.swap = null;
   render({ resetScroll: true });
+  if (state.auth) afterRouteEnter();
 });
 
 async function handleAction(action, el) {
   switch (action) {
+    case 'auth-mode': {
+      const emailEl = document.getElementById('authEmail');
+      if (emailEl) state.ui.authLoginEmail = emailEl.value.trim();
+      state.ui.authMode = el.dataset.mode === 'register' ? 'register' : 'login';
+      state.ui.authError = '';
+      render();
+      break;
+    }
+    case 'retry-boot':
+      await boot();
+      break;
+    case 'save-profile': {
+      const name = (document.getElementById('settingsName')?.value || '').trim();
+      if (!name) { toast('昵称不能为空'); break; }
+      const user = await updateProfile(name);
+      state.auth = { ...state.auth, ...user };
+      toast('昵称已更新');
+      await loadSettingsData();
+      break;
+    }
+    case 'change-password': {
+      const cur = document.getElementById('pwCurrent')?.value || '';
+      const next = document.getElementById('pwNew')?.value || '';
+      const again = document.getElementById('pwConfirm')?.value || '';
+      if (next.length < 8) { toast('新密码至少 8 位'); break; }
+      if (next !== again) { toast('两次输入的新密码不一样'); break; }
+      const r = await changePassword(cur, next);
+      toast(r.revokedSessions ? `密码已更新，已退出其他 ${r.revokedSessions} 个设备` : '密码已更新');
+      await loadSettingsData();
+      break;
+    }
+    case 'revoke-session': {
+      const r = await revokeSession(el.dataset.id || '');
+      if (r.self) {
+        dropAuth();
+        toast('已退出当前账号');
+        location.hash = '#/today';
+        state.route = 'today';
+        render({ resetScroll: true });
+      } else {
+        toast('已退出这个设备');
+        await loadSettingsData();
+      }
+      break;
+    }
+    case 'revoke-others': {
+      const r = await revokeOtherSessions();
+      toast(r.revokedSessions ? `已退出其他 ${r.revokedSessions} 个设备` : '没有其他登录设备');
+      await loadSettingsData();
+      break;
+    }
+    case 'logout':
+      await logout();
+      dropAuth();
+      toast('已退出登录');
+      location.hash = '#/today';
+      state.route = 'today';
+      render({ resetScroll: true });
+      break;
+    case 'delete-account': {
+      const pw = prompt('删除账号会清掉所有衣服、图鉴和登录记录。输入密码确认：');
+      if (!pw) break;
+      if (!confirm('最后确认：删除后不能恢复。')) break;
+      await deleteAccount(pw);
+      dropAuth();
+      toast('账号已删除');
+      location.hash = '#/today';
+      state.route = 'today';
+      render({ resetScroll: true });
+      break;
+    }
+    case 'admin-refresh':
+      await loadAdminData();
+      break;
+    case 'admin-toggle-user': {
+      const id = el.dataset.id || '';
+      const wasDisabled = el.dataset.disabled === '1';
+      const u = state.ui.admin?.users.find((x) => x.id === id);
+      if (!u) break;
+      if (!confirm(`${wasDisabled ? '恢复' : '停用'} ${u.email} 的账号？`)) break;
+      await setUserDisabled(id, !wasDisabled);
+      toast(wasDisabled ? '已恢复这个账号' : '已停用这个账号');
+      await loadAdminData();
+      break;
+    }
     case 'scene':
       state.ui.scene = el.dataset.scene || '';
-      void setMeta('lastScene', state.ui.scene);
+      void patchMeta('lastScene', state.ui.scene).catch(() => {});
       render();
       break;
     case 'temp-step':
       state.ui.temp = clamp(state.ui.temp + Number(el.dataset.step || 0), -10, 38);
       updateTempDisplay();
-      void setMeta('lastTemp', state.ui.temp);
+      void patchMeta('lastTemp', state.ui.temp).catch(() => {});
       break;
     case 'use-weather': {
       const w = state.meta.weather;
       if (!w) break;
       state.ui.temp = Math.round(w.apparent);
       updateTempDisplay();
-      void setMeta('lastTemp', state.ui.temp);
+      void patchMeta('lastTemp', state.ui.temp).catch(() => {});
       toast(`已用 ${w.city} 的体感 ${state.ui.temp}℃`);
       break;
     }
@@ -682,7 +1149,7 @@ async function handleAction(action, el) {
       break;
     case 'next-tip':
       state.ui.tipOffset = (state.ui.tipOffset + 1) % LIFE_TIPS.length;
-      void setMeta('tipOffset', state.ui.tipOffset);
+      void patchMeta('tipOffset', state.ui.tipOffset).catch(() => {});
       render();
       break;
     case 'load-sample':
@@ -880,10 +1347,10 @@ async function saveEdit() {
     createdAt: e.createdAt || Date.now(),
     updatedAt: Date.now(),
   };
-  await putOne('items', item);
-  const i = state.items.findIndex((x) => x.id === item.id);
-  if (i >= 0) state.items[i] = item;
-  else state.items.push(item);
+  const saved = await saveItem(item);
+  const i = state.items.findIndex((x) => x.id === saved.id);
+  if (i >= 0) state.items[i] = saved;
+  else state.items.push(saved);
   state.ui.screen = null;
   state.ui.edit = null;
   render();
@@ -902,19 +1369,8 @@ async function deleteEditing() {
 }
 
 async function deleteItem(id) {
-  await delOne('items', id);
-  state.items = state.items.filter((x) => x.id !== id);
-  for (const o of [...state.outfits]) {
-    if (!o.itemIds.includes(id)) continue;
-    const ids = o.itemIds.filter((x) => x !== id);
-    if (ids.length >= 2) {
-      o.itemIds = ids;
-      await putOne('outfits', o);
-    } else {
-      await delOne('outfits', o.id);
-      state.outfits = state.outfits.filter((x) => x.id !== o.id);
-    }
-  }
+  const st = await deleteItemApi(id);
+  useServerState(st);
 }
 
 /* ---------- 推荐 / 图鉴 ---------- */
@@ -975,8 +1431,8 @@ async function saveResult() {
     wornDates: [],
     signature: r.signature,
   };
-  state.outfits.unshift(outfit);
-  await putOne('outfits', outfit);
+  const saved = await saveOutfit(outfit);
+  state.outfits.unshift(saved);
   r.savedId = outfit.id;
   render();
   toast('已存入图鉴');
@@ -992,13 +1448,10 @@ async function wearResult() {
 async function markWorn(outfitId) {
   const outfit = state.outfits.find((o) => o.id === outfitId);
   if (!outfit) return;
-  const d = dateKey();
-  const next = wearLog().filter((x) => x.date !== d);
-  next.push({ date: d, outfitId, itemIds: [...outfit.itemIds] });
-  state.meta.wearLog = next;
-  await setMeta('wearLog', next);
-  outfit.wornDates = [...new Set([...(outfit.wornDates || []), d])];
-  await putOne('outfits', outfit);
+  const r = await wearOutfitApi(outfitId, dateKey());
+  const i = state.outfits.findIndex((o) => o.id === outfitId);
+  if (i >= 0) state.outfits[i] = r.outfit;
+  if (r.meta) state.meta = r.meta;
   state.ui.screen = null;
   state.ui.result = null;
   closeScreen();
@@ -1023,11 +1476,8 @@ async function removeOutfit(id) {
   const o = state.outfits.find((x) => x.id === id);
   if (!o) return;
   if (!confirm('从图鉴里删除这套搭配？')) return;
-  await delOne('outfits', id);
-  state.outfits = state.outfits.filter((x) => x.id !== id);
-  const filteredLog = wearLog().filter((x) => x.outfitId !== id);
-  state.meta.wearLog = filteredLog;
-  await setMeta('wearLog', filteredLog);
+  const st = await deleteOutfitApi(id);
+  useServerState(st);
   state.ui.screen = null;
   state.ui.outfitView = null;
   render();
@@ -1094,12 +1544,12 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
       code: Number(cur.weather_code),
       fetchedAt: Date.now(),
     };
+    await patchMeta('weather', weather);
     state.meta.weather = weather;
-    await setMeta('weather', weather);
     state.ui.cityDraft = weather.city;
     if (apply) {
       state.ui.temp = weather.apparent;
-      await setMeta('lastTemp', weather.apparent);
+      await patchMeta('lastTemp', weather.apparent);
     }
     if (!silent) toast(`已用 ${weather.city} 的体感 ${weather.apparent}℃`);
     if (silent && state.ready) render();
@@ -1118,11 +1568,11 @@ async function addSample() {
   if (state.items.length && !confirm('把 26 件示例单品加进衣橱？之后可以逐个删。')) return;
   let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
   const items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
-  for (const it of items) await putOne('items', it);
-  state.items = [...state.items, ...items];
+  const r = await addSampleItems(items);
+  useServerState(r.state);
   state.ui.catFilter = 'all';
   render();
-  toast(`已加入 ${items.length} 件示例单品`);
+  toast(r.added ? `已加入 ${r.added} 件示例单品` : '这 26 件示例已经在衣橱里了');
 }
 
 function exportBackup() {
@@ -1151,18 +1601,8 @@ async function importBackupFile(file) {
     return;
   }
   if (!confirm(`用备份替换现在的数据？（${data.items.length} 件单品 / ${data.outfits.length} 套图鉴）`)) return;
-
-  await clearOne('items');
-  await clearOne('outfits');
-  await clearOne('meta');
-  for (const it of data.items) await putOne('items', it);
-  for (const o of data.outfits) await putOne('outfits', o);
-  const meta = data.meta && typeof data.meta === 'object' ? data.meta : {};
-  for (const [k, v] of Object.entries(meta)) await setMeta(k, v);
-
-  state.items = data.items;
-  state.outfits = data.outfits;
-  state.meta = meta;
+  const st = await importData(data);
+  useServerState(st);
   state.ui.temp = state.meta.weather?.apparent ?? state.meta.lastTemp ?? DEFAULT_TEMP;
   state.ui.cityDraft = state.meta.weather?.city || '';
   state.ui.scene = state.meta.lastScene ?? '日常';
@@ -1180,12 +1620,8 @@ async function importBackupFile(file) {
 
 async function clearAllData() {
   if (!confirm('清空所有单品、图鉴和穿着记录？这一步不能恢复。')) return;
-  await clearOne('items');
-  await clearOne('outfits');
-  await clearOne('meta');
-  state.items = [];
-  state.outfits = [];
-  state.meta = {};
+  const st = await clearData();
+  useServerState(st);
   state.ui.temp = DEFAULT_TEMP;
   state.ui.scene = '日常';
   state.ui.requirement = '';
@@ -1205,32 +1641,50 @@ async function clearAllData() {
 /* ---------- 启动 ---------- */
 
 async function boot() {
-  await openDb();
-  const [items, outfits, meta] = await Promise.all([getAll('items'), getAll('outfits'), getMetaAll()]);
-  state.items = items || [];
-  state.outfits = outfits || [];
-  state.meta = meta || {};
+  state.ready = false;
+  state.ui.bootError = '';
+  app.innerHTML = `<main class="page"><div class="empty"><div class="empty-icon">${icon('hanger', 40)}</div><h3>正在打开你的衣橱…</h3></div></main>`;
+  try {
+    const me = await getMe();
+    if (me) {
+      setCsrfToken(me.csrfToken);
+      state.auth = me.user;
+      await loadAccountState();
+    } else {
+      state.auth = null;
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      state.auth = null;
+      setCsrfToken('');
+    } else {
+      state.ui.bootError = err.message || '请检查网络后再试';
+    }
+  }
 
-  const w = state.meta.weather;
-  state.ui.temp = w && Number.isFinite(Number(w.apparent)) ? Math.round(w.apparent) : Number.isFinite(Number(state.meta.lastTemp)) ? Number(state.meta.lastTemp) : DEFAULT_TEMP;
-  state.ui.scene = state.meta.lastScene ?? '日常';
-  state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
-  state.ui.cityDraft = w?.city || '';
-
-  if (!/^#\/(today|closet|looks|me)$/.test(location.hash)) history.replaceState(null, '', '#/today');
+  if (!/^#\/(today|closet|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
   state.route = routeFromHash();
   state.ready = true;
   render({ resetScroll: true });
-
-  // 有城市的话，天气超过 1 小时就在后台刷新一次
-  if (w?.city && Date.now() - (w.fetchedAt || 0) > 60 * 60 * 1000) {
-    void refreshWeather(w.city, { silent: true, apply: true });
+  if (state.auth) {
+    afterRouteEnter();
+    maybeRefreshWeather();
   }
 }
 
 boot().catch((err) => {
   console.error(err);
-  app.innerHTML = `<main class="page"><div class="empty"><div class="empty-icon">${icon('hanger', 40)}</div><h3>打不开数据</h3><p>这个浏览器可能禁止了本地存储（IndexedDB）。<br>换一个浏览器，或在「设置」里确认没有开无痕/隐私模式。</p></div></main>`;
+  state.ready = true;
+  state.ui.bootError = err.message || '启动失败，请稍后再试';
+  render();
+});
+
+onUnauthorized(() => {
+  if (!state.auth) return;
+  dropAuth();
+  state.route = routeFromHash();
+  render({ resetScroll: true });
+  toast('登录已过期，请重新登录');
 });
 
 // PWA：只在 HTTPS / localhost 下注册。局域网 http:// 打开时不注册，但页面照常可用。
