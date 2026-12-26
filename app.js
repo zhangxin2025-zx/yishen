@@ -989,9 +989,12 @@ async function trimTransparent(dataUrl, maxDim = 900) {
   ctx.drawImage(img, 0, 0);
   const pixels = ctx.getImageData(0, 0, w, h).data;
   let minX = w, minY = h, maxX = -1, maxY = -1;
+  let seeThrough = 0;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      if (pixels[(y * w + x) * 4 + 3] > 16) {
+      const a = pixels[(y * w + x) * 4 + 3];
+      if (a < 250) seeThrough++;
+      if (a > 16) {
         if (x < minX) minX = x;
         if (x > maxX) maxX = x;
         if (y < minY) minY = y;
@@ -1000,6 +1003,7 @@ async function trimTransparent(dataUrl, maxDim = 900) {
     }
   }
   if (maxX < 0) throw new Error('抠图没有留下内容，换一张照片试试');
+  if (seeThrough < w * h * 0.05) throw new Error('AI 这次没抠出透明底，点「AI 抠透明底」再试一次，或换一张背景更简单的照片');
   const pad = Math.round(Math.max(w, h) * 0.01);
   minX = Math.max(0, minX - pad); minY = Math.max(0, minY - pad);
   maxX = Math.min(w - 1, maxX + pad); maxY = Math.min(h - 1, maxY + pad);
