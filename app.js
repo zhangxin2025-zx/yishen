@@ -461,7 +461,7 @@ function renderSettings() {
         : '<p class="hint">当前：官方模型（不消耗自己的 Key）</p>'}
       <details class="ai-config">
         <summary>${state.ui.myAiConfig && state.ui.myAiConfig.configured ? '修改自己的模型' : '添加自己的模型（千问 / 百炼 API Key）'}</summary>
-        <label class="field-label">Base URL（百炼 workspace 地址）
+        <label class="field-label">Base URL（可填 workspace 根地址，也可填完整的 .../compatible-mode/v1）
           <input id="aiBaseUrl" class="text-input" placeholder="https://ws-xxxx.cn-beijing.maas.aliyuncs.com" value="${esc(state.ui.myAiConfig?.baseUrl || '')}">
         </label>
         <label class="field-label">API Key
@@ -549,7 +549,7 @@ function renderAdmin() {
       <div class="card-top"><span class="kicker">${icon('sparkle', 15)} 官方模型</span><span class="hint">Key …${esc(ai.keyHint || '无')}</span></div>
       <details class="ai-config">
         <summary>官方模型设置（所有用户共用）</summary>
-        <label class="field-label">Base URL<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
+        <label class="field-label">Base URL（workspace 根地址或完整的 .../compatible-mode/v1）<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
         <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key"></label>
         <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}"></label>
         <label class="field-label">抠图 / 试穿模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>

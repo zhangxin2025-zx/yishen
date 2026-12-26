@@ -213,7 +213,13 @@ function aiCharge(userId, kind) {
 }
 
 async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
-  const res = await fetch(cfg.baseUrl + pathname, {
+  // 百炼控制台给的是 .../compatible-mode/v1；也有人只填 workspace 根地址。两种都认。
+  const base = cfg.baseUrl.replace(/\/+$/, '');
+  const suffix = '/compatible-mode/v1';
+  const pathToCall = base.endsWith(suffix) && pathname.startsWith(suffix)
+    ? pathname.slice(suffix.length)
+    : pathname;
+  const res = await fetch(base + pathToCall, {
     method: 'POST',
     headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
