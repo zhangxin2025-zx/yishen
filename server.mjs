@@ -94,6 +94,13 @@ DB.exec(`
   );
 `);
 
+{
+  const userCols = DB.prepare('PRAGMA table_info(users)').all();
+  if (!userCols.some((c) => c.name === 'is_super')) {
+    DB.exec('ALTER TABLE users ADD COLUMN is_super INTEGER NOT NULL DEFAULT 0');
+  }
+}
+
 // 官方模型（所有人共用，管理员通过服务器环境变量配置，Key 不下发到浏览器）。
 const AI_CONFIG = {
   baseUrl: String(process.env.YISHEN_AI_BASE_URL || '').replace(/\/+$/, ''),
@@ -311,7 +318,7 @@ function getSession(req) {
   const token = readCookie(req, COOKIE);
   if (!token) return null;
   const row = DB.prepare(
-    `SELECT s.*, u.email, u.name, u.role, u.disabled, u.created_at AS user_created_at
+    `SELECT s.*, u.email, u.name, u.role, u.is_super, u.disabled, u.created_at AS user_created_at
        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ?`,
   ).get(sha256(token));
   if (!row) return null;
@@ -332,6 +339,7 @@ function publicUser(row) {
     email: row.email,
     name: row.name,
     role: row.role,
+    isSuper: Boolean(row.is_super),
     disabled: Boolean(row.disabled),
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at || null,
@@ -349,6 +357,7 @@ function sessionAuth(req) {
       email: s.email,
       name: s.name,
       role: s.role,
+      isSuper: Boolean(s.is_super),
       disabled: Boolean(s.disabled),
       createdAt: s.user_created_at,
     },
@@ -877,11 +886,14 @@ async function handleApi(req, res, url) {
     const item = sanitizeItem(body.item);
     const state = readState(auth.user.id);
     const i = state.items.findIndex((x) => x.id === item.id);
-    if (i >= 0) state.items[i] = { ...state.items[i], ...item, createdAt: state.items[i].createdAt || item.createdAt };
-    else {
+    if (i < 0) {
+      // 同一件照片在 12 秒内被重复提交（重复点击/页面重渲染后重点）：只保留第一次那条。
+      const recent = state.items.find((x) => x.category === item.category && x.name === item.name
+        && x.photo === item.photo && now() - Number(x.createdAt || 0) < 12000);
+      if (recent) return sendJson(req, res, 200, { item: recent, deduplicated: true });
       if (state.items.length >= MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
       state.items.push(item);
-    }
+    } else state.items[i] = { ...state.items[i], ...item, createdAt: state.items[i].createdAt || item.createdAt };
     writeState(auth.user.id, state);
     audit(auth.user.id, i >= 0 ? 'item.update' : 'item.create', item.name || item.id, req);
     return sendJson(req, res, i >= 0 ? 200 : 201, { item });
@@ -1126,7 +1138,8 @@ async function handleApi(req, res, url) {
   }
 
   if (m === 'POST' && p === '/api/admin/ai') {
-    requireAdmin(req);
+    const superAuth = requireAdmin(req);
+    if (!superAuth.user.isSuper) throw bad('只有超级管理员可以修改官方模型', 403);
     const body = await readBody(req);
     const baseUrl = cleanText(body.baseUrl ?? AI_CONFIG.baseUrl, 300).replace(/\/+$/, '');
     const apiKey = cleanText(body.apiKey ?? AI_CONFIG.apiKey, 500);
@@ -1140,7 +1153,7 @@ async function handleApi(req, res, url) {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify({
         baseUrl, apiKey, visionModel, imageModel, dailyLimit,
       }));
-    audit(auth.user.id, 'admin.ai_update', visionModel + ' / ' + imageModel + ' / 每日 ' + dailyLimit + ' 次', req);
+    audit(superAuth.user.id, 'admin.ai_update', visionModel + ' / ' + imageModel + ' / 每日 ' + dailyLimit + ' 次', req);
     return sendJson(req, res, 200, { ok: true, ai: adminAiView() });
   }
 

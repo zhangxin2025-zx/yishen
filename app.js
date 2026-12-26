@@ -393,6 +393,8 @@ const AUDIT_LABEL = {
   'ai.config_update': '保存自己的 AI 模型',
   'ai.config_remove': '改回官方 AI 模型',
   'admin.ai_update': '管理员修改官方模型',
+  'admin.superadmin_grant': '设置超级管理员',
+  'item.dedupe': '合并重复单品',
 };
 
 function fmtDateTime(ts) {
@@ -438,7 +440,7 @@ function renderSettings() {
     <p class="page-sub">账号、安全与登录设备。</p>
 
     <section class="card me-card">
-      <div class="card-top"><span class="kicker">${icon('user', 15)} 账号</span><span class="role-pill">${u.role === 'admin' ? '管理员' : '普通用户'}</span></div>
+      <div class="card-top"><span class="kicker">${icon('user', 15)} 账号</span><span class="role-pill">${u.isSuper ? '超级管理员' : u.role === 'admin' ? '管理员' : '普通用户'}</span></div>
       <label class="field-label">昵称
         <input id="settingsName" class="text-input" maxlength="30" value="${esc(u.name)}">
       </label>
@@ -559,7 +561,7 @@ function renderAdmin() {
       <div class="card-top"><span class="kicker">${icon('users', 15)} 用户</span><a class="link-btn" href="#/settings">设置</a></div>
       ${d.users.map((u) => `<div class="admin-user-row">
         <div>
-          <b>${esc(u.email)}</b>${u.role === 'admin' ? '<span class="mini-badge">管理员</span>' : ''}${u.disabled ? '<span class="mini-badge is-warn">已停用</span>' : ''}
+          <b>${esc(u.email)}</b>${u.isSuper ? '<span class="mini-badge">超级管理员</span>' : u.role === 'admin' ? '<span class="mini-badge">管理员</span>' : ''}${u.disabled ? '<span class="mini-badge is-warn">已停用</span>' : ''}
           <span class="hint">${esc(u.name)} · ${u.itemCount} 件 · ${u.outfitCount} 套 · ${shortDate(u.createdAt)} 加入${u.lastLoginAt ? ` · 最近登录 ${timeAgo(u.lastLoginAt)}` : ''}</span>
         </div>
         ${u.id === state.auth.id ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-action="admin-toggle-user" data-id="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? '恢复' : '停用'}</button>`}
@@ -796,8 +798,8 @@ function renderEditor() {
         </div>
 
         ${e.photo ? `<div class="ai-tools">
-          <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${state.ui.aiBusy ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : 'AI 帮我填'}</button>
-          <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${state.ui.aiBusy ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : 'AI 抠透明底'}</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : 'AI 帮我填'}</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : 'AI 抠透明底'}</button>
         </div>
         <p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服…' : (state.ui.aiStatus && state.ui.aiStatus.ready ? `官方模型 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
         ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
@@ -830,7 +832,7 @@ function renderEditor() {
 
         <div class="edit-actions">
           ${e.id ? `<button type="button" class="btn btn-ghost danger" data-action="delete-edit">删除</button>` : ''}
-          <button type="button" class="btn btn-primary btn-lg grow" data-action="save-edit">${e.id ? '保存修改' : '放进衣橱'}</button>
+          <button type="button" class="btn btn-primary btn-lg grow" data-action="save-edit" ${state.ui.savingEdit ? 'disabled' : ''}>${state.ui.savingEdit ? (e.id ? '保存中…' : '放进衣橱中…') : (e.id ? '保存修改' : '放进衣橱')}</button>
         </div>
       </div>
     </section>`;
@@ -1175,7 +1177,7 @@ function renderMe() {
     <section class="card me-card account-card">
       <div class="card-top"><span class="kicker">${icon('user', 15)} 已登录</span><a class="link-btn" href="#/settings">设置 →</a></div>
       <p class="account-name">${esc(state.auth.name)}</p>
-      <p class="account-email">${esc(state.auth.email)}${state.auth.role === 'admin' ? ' · 管理员' : ''}</p>
+      <p class="account-email">${esc(state.auth.email)}${state.auth.isSuper ? ' · 超级管理员' : state.auth.role === 'admin' ? ' · 管理员' : ''}</p>
     </section>
 
     <section class="card me-card">
