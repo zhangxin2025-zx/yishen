@@ -192,7 +192,10 @@ img { max-width: 100%; }
   align-items: center;
   gap: 4px;
   font-family: inherit;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.25;
+  max-width: 72%;
 }
 .weather-chip.plain { background: transparent; color: var(--accent); text-decoration: underline; padding: 0; }
 

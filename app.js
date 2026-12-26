@@ -165,8 +165,8 @@ async function loadAccountState() {
   useServerState(st);
   if (ai) state.ui.aiStatus = ai;
   const w = state.meta.weather;
-  state.ui.temp = w && Number.isFinite(Number(w.apparent))
-    ? Math.round(w.apparent)
+  state.ui.temp = w && w.temp != null && Number.isFinite(Number(w.temp))
+    ? Math.round(w.temp)
     : Number.isFinite(Number(state.meta.lastTemp))
       ? Number(state.meta.lastTemp)
       : DEFAULT_TEMP;
@@ -615,7 +615,7 @@ function todayWornBanner() {
 function renderTempCard() {
   const w = state.meta.weather;
   const chip = w
-    ? `<button type="button" class="weather-chip" data-action="use-weather" title="点一下用天气的体感温度">${icon('cloud', 15)} ${esc(w.city)} ${Math.round(w.apparent)}℃ · ${weatherLabel(w.code)}</button>`
+    ? `<button type="button" class="weather-chip" data-action="use-weather" title="点一下用实际气温 · ${weatherLabel(w.code)}">${icon('cloud', 15)} ${esc(w.city)} 实际 ${Math.round(w.temp)}℃ · 体感 ${Math.round(w.apparent)}℃</button>`
     : `<a class="weather-chip plain" href="#/me">去「我的」设城市 →</a>`;
   return `
     <section class="card temp-card">
@@ -1190,7 +1190,7 @@ function renderMe() {
       </div>
       <p class="hint">${w
         ? `当前 ${esc(w.city)}：${Math.round(w.temp)}℃，体感 ${Math.round(w.apparent)}℃ · ${weatherLabel(w.code)} · ${timeAgo(w.fetchedAt)}更新`
-        : '设置城市后，可以把今天的体感温度一键带进「今天穿什么」。'}</p>
+        : '设置城市后，可以把今天的实际气温一键带进「今天穿什么」，体感温度会单独显示。'}</p>
     </section>
 
     <section class="card me-card">
@@ -1408,10 +1408,10 @@ async function handleAction(action, el) {
     case 'use-weather': {
       const w = state.meta.weather;
       if (!w) break;
-      state.ui.temp = Math.round(w.apparent);
+      state.ui.temp = Math.round(w.temp);
       updateTempDisplay();
       void patchMeta('lastTemp', state.ui.temp).catch(() => {});
-      toast(`已用 ${w.city} 的体感 ${state.ui.temp}℃`);
+      toast(`已用 ${w.city} 的实际气温 ${state.ui.temp}℃（体感 ${Math.round(w.apparent)}℃）`);
       break;
     }
     case 'recommend':
@@ -1890,10 +1890,10 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
     state.meta.weather = weather;
     state.ui.cityDraft = weather.city;
     if (apply) {
-      state.ui.temp = weather.apparent;
-      await patchMeta('lastTemp', weather.apparent);
+      state.ui.temp = weather.temp;
+      await patchMeta('lastTemp', weather.temp);
     }
-    if (!silent) toast(`已用 ${weather.city} 的体感 ${weather.apparent}℃`);
+    if (!silent) toast(`已用 ${weather.city} 的实际气温 ${weather.temp}℃（体感 ${weather.apparent}℃）`);
     if (silent && state.ready) render();
   } catch (err) {
     console.warn('weather', err);
@@ -1945,7 +1945,7 @@ async function importBackupFile(file) {
   if (!confirm(`用备份替换现在的数据？（${data.items.length} 件单品 / ${data.outfits.length} 套图鉴）`)) return;
   const st = await importData(data);
   useServerState(st);
-  state.ui.temp = state.meta.weather?.apparent ?? state.meta.lastTemp ?? DEFAULT_TEMP;
+  state.ui.temp = state.meta.weather?.temp ?? state.meta.lastTemp ?? DEFAULT_TEMP;
   state.ui.cityDraft = state.meta.weather?.city || '';
   state.ui.scene = state.meta.lastScene ?? '日常';
   state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
