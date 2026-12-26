@@ -9,6 +9,7 @@ import {
   patchMeta, importData, clearData,
   updateProfile, changePassword, listSessions, revokeSession, revokeOtherSessions,
   deleteAccount, getSecurityAudit, getAdminOverview, setUserDisabled,
+  getAiStatus, aiRecognize, aiCutout, aiTryon,
 } from './js/store.js';
 import {
   CATS, CAT_LABEL, WARMTHS, WARMTH_LABEL, COLORS, SCENES, DEFAULT_TEMP,
@@ -39,6 +40,9 @@ const state = {
     audits: [],
     admin: null,
     adminLoading: false,
+    aiStatus: null,
+    aiBusy: '',
+    tryon: null,
     temp: DEFAULT_TEMP,
     scene: '日常',
     requirement: '',
@@ -139,6 +143,9 @@ function dropAuth() {
   state.ui.sessions = [];
   state.ui.audits = [];
   state.ui.admin = null;
+  state.ui.tryon = null;
+  state.ui.aiBusy = '';
+  state.ui.aiStatus = null;
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.bootError = '';
@@ -152,8 +159,9 @@ function useServerState(st) {
 }
 
 async function loadAccountState() {
-  const st = await getState();
+  const [st, ai] = await Promise.all([getState(), getAiStatus().catch(() => null)]);
   useServerState(st);
+  if (ai) state.ui.aiStatus = ai;
   const w = state.meta.weather;
   state.ui.temp = w && Number.isFinite(Number(w.apparent))
     ? Math.round(w.apparent)
@@ -217,10 +225,11 @@ async function submitAuth() {
 async function loadSettingsData() {
   if (!state.auth) return;
   try {
-    const [audits, sessions] = await Promise.all([getSecurityAudit(), listSessions()]);
+    const [audits, sessions, ai] = await Promise.all([getSecurityAudit(), listSessions(), getAiStatus().catch(() => null)]);
     if (!state.auth) return;
     state.ui.audits = audits;
     state.ui.sessions = sessions;
+    if (ai) state.ui.aiStatus = ai;
     state.ui.settingsLoaded = true;
     if (state.route === 'settings') render();
   } catch (err) {
@@ -302,6 +311,7 @@ function renderScreen() {
   if (state.ui.screen === 'result') return renderResult();
   if (state.ui.screen === 'saved') return renderSavedOutfit();
   if (state.ui.screen === 'swap') return renderSwap();
+  if (state.ui.screen === 'tryon') return renderTryon();
   return '';
 }
 
@@ -375,6 +385,9 @@ const AUDIT_LABEL = {
   'admin.user_disable': '管理员停用账号',
   'admin.user_enable': '管理员恢复账号',
   'admin.role_grant': '设置管理员角色',
+  'ai.recognize': 'AI 识别衣物',
+  'ai.cutout': 'AI 抠图',
+  'ai.tryon': 'AI 试穿',
 };
 
 function fmtDateTime(ts) {
@@ -426,6 +439,15 @@ function renderSettings() {
       </label>
       <p class="hint">${esc(u.email)}${state.auth.createdAt ? ` · ${shortDate(state.auth.createdAt)} 加入` : ''}</p>
       <button type="button" class="btn btn-outline btn-block" data-action="save-profile">保存昵称</button>
+    </section>
+
+    <section class="card me-card">
+      <div class="card-top"><span class="kicker">${icon('sparkle', 15)} AI 模型</span><span class="role-pill">官方</span></div>
+      ${state.ui.aiStatus
+        ? (state.ui.aiStatus.ready
+          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>今日还剩 <b>${state.ui.aiStatus.remaining}</b> / ${state.ui.aiStatus.limit} 次，所有账号都能用，不用自己填 Key。</p>`
+          : '<p class="hint">官方模型还没配置。</p>')
+        : '<p class="hint">正在加载…</p>'}
     </section>
 
     <section class="card me-card">
@@ -738,6 +760,13 @@ function renderEditor() {
           </div>
         </div>
 
+        ${e.photo ? `<div class="ai-tools">
+          <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${state.ui.aiBusy ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : 'AI 帮我填'}</button>
+          <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${state.ui.aiBusy ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : 'AI 抠透明底'}</button>
+        </div>
+        <p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服…' : (state.ui.aiStatus && state.ui.aiStatus.ready ? `官方模型 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
+        ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
+
         <label class="form-label" for="itemName">名称</label>
         <input id="itemName" class="text-input" maxlength="24" placeholder="比如：燕麦色圆领毛衣" value="${esc(e.name || '')}">
 
@@ -819,6 +848,7 @@ function renderResult() {
           <button type="button" class="btn btn-outline ${saved ? 'is-done' : ''}" data-action="save-result">${icon(saved ? 'check' : 'book', 18)} ${saved ? '已在图鉴' : '存进图鉴'}</button>
         </div>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-result">${icon('check', 18)} 今天就穿这套</button>
+        <button type="button" class="btn btn-outline btn-block" data-action="open-tryon">${icon('sparkle', 18)} AI 试穿这套</button>
         <p class="tiny-note center">不喜欢某一件？点图片上的「换」。</p>
       </div>
     </section>`;
@@ -884,6 +914,159 @@ function renderSwap() {
           : `<div class="empty small"><p>这个类别还没有别的单品，去衣橱再加一件吧。</p></div>`}
       </div>
     </section>`;
+}
+
+/* ---------- AI 试穿 ---------- */
+
+function renderTryon() {
+  const t = state.ui.tryon;
+  if (!t) return '';
+  const items = itemsByIds(t.itemIds);
+  return `
+    <section class="screen" role="dialog" aria-modal="true" aria-label="AI 试穿">
+      <header class="screen-top">
+        <button type="button" class="icon-btn" data-action="close-screen" aria-label="返回">${icon('arrow-left', 24)}</button>
+        <span class="screen-title">AI 试穿</span>
+        <span class="icon-btn invisible"></span>
+      </header>
+      <div class="screen-body">
+        <p class="hint">上传一张你的全身照，AI 会把这一套试到你身上。这是生成的示意图，不一定完全准确。</p>
+        <div class="tryon-set">${items.map((it) => `<div class="tryon-item"><span>${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 22)}</span><b>${esc(it.name)}</b></div>`).join('')}</div>
+        ${t.person
+          ? `<div class="tryon-person"><img src="${esc(t.person)}" alt="你的人像"><label class="btn btn-outline btn-sm">换一张照片<input id="tryonPhoto" type="file" accept="image/*" hidden></label></div>`
+          : `<label class="photo-empty tryon-upload">${icon('user', 30)}<span>点这里选一张你的全身照</span><input id="tryonPhoto" type="file" accept="image/*" hidden></label>`}
+        ${t.result
+          ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 试穿结果"></div>
+             <a class="btn btn-primary btn-block" href="${esc(t.result)}" download="yishen-tryon.png">保存试穿图</a>
+             <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" ${t.busy ? 'disabled' : ''}>${t.busy ? 'AI 正在试穿…' : '再试一次'}</button>`
+          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || !t.person ? 'disabled' : ''}>${t.busy ? 'AI 正在试穿，可能要几十秒…' : '开始 AI 试穿'}</button>`}
+        ${t.busy ? '<p class="hint center">正在生成，别离开这个页面…</p>' : ''}
+        <p class="tiny-note center">今日官方额度还剩 ${state.ui.aiStatus?.remaining ?? '—'} 次</p>
+      </div>
+    </section>`;
+}
+
+async function runAiRecognize() {
+  if (state.ui.aiBusy) return;
+  const e = state.ui.edit;
+  if (!e) return;
+  if (!e.photo) { toast('先选一张衣服照片'); return; }
+  state.ui.aiBusy = 'recognize';
+  render();
+  try {
+    const r = await aiRecognize(e.photo);
+    state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
+    if (!state.ui.edit) return;
+    state.ui.edit.name = r.name || state.ui.edit.name;
+    state.ui.edit.category = r.category;
+    state.ui.edit.color = r.color;
+    state.ui.edit.warmth = r.warmth;
+    state.ui.edit.occasions = r.occasions && r.occasions.length ? r.occasions : ['日常'];
+    toast('AI 识别好了，检查一下再保存');
+  } finally {
+    state.ui.aiBusy = '';
+    if (state.ui.screen === 'item') render();
+  }
+}
+
+function loadImageForCanvas(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('图片加载失败'));
+    img.src = src;
+  });
+}
+
+// 把 AI 给的透明底大图裁到内容边界 + 缩到最长边 900，并转成 WebP（带透明通道）。
+async function trimTransparent(dataUrl, maxDim = 900) {
+  const img = await loadImageForCanvas(dataUrl);
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const pixels = ctx.getImageData(0, 0, w, h).data;
+  let minX = w, minY = h, maxX = -1, maxY = -1;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (pixels[(y * w + x) * 4 + 3] > 16) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (maxX < 0) throw new Error('抠图没有留下内容，换一张照片试试');
+  const pad = Math.round(Math.max(w, h) * 0.01);
+  minX = Math.max(0, minX - pad); minY = Math.max(0, minY - pad);
+  maxX = Math.min(w - 1, maxX + pad); maxY = Math.min(h - 1, maxY + pad);
+  const sw = maxX - minX + 1, sh = maxY - minY + 1;
+  const scale = Math.min(1, maxDim / Math.max(sw, sh));
+  const out = document.createElement('canvas');
+  out.width = Math.max(1, Math.round(sw * scale));
+  out.height = Math.max(1, Math.round(sh * scale));
+  out.getContext('2d').drawImage(c, minX, minY, sw, sh, 0, 0, out.width, out.height);
+  const webp = out.toDataURL('image/webp', 0.88);
+  return webp.startsWith('data:image/webp') ? webp : out.toDataURL('image/png');
+}
+
+async function runAiCutout() {
+  if (state.ui.aiBusy) return;
+  const e = state.ui.edit;
+  if (!e) return;
+  if (!e.photo) { toast('先选一张衣服照片'); return; }
+  state.ui.aiBusy = 'cutout';
+  render();
+  try {
+    const r = await aiCutout(e.photo);
+    state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
+    const trimmed = await trimTransparent(r.image);
+    if (!state.ui.edit) return;
+    state.ui.edit.photo = trimmed;
+    toast('抠好了，底已经变透明');
+  } finally {
+    state.ui.aiBusy = '';
+    if (state.ui.screen === 'item') render();
+  }
+}
+
+function openTryon() {
+  const r = state.ui.result;
+  if (!r) return;
+  state.ui.tryon = { itemIds: [...r.itemIds], person: '', result: '', busy: false };
+  state.ui.screen = 'tryon';
+  render({ newScreen: true });
+}
+
+async function handleTryonPhoto(file) {
+  if (!state.ui.tryon) return;
+  toast('正在读照片…');
+  const data = await shrinkImage(file, 1200, 0.85);
+  if (!state.ui.tryon) return;
+  state.ui.tryon.person = data;
+  state.ui.tryon.result = '';
+  render();
+}
+
+async function runTryon() {
+  const t = state.ui.tryon;
+  if (!t || t.busy) return;
+  if (!t.person) { toast('先上传一张你的全身照'); return; }
+  t.busy = true;
+  render();
+  try {
+    const r = await aiTryon(t.person, t.itemIds);
+    if (state.ui.tryon !== t) return;
+    state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
+    t.result = r.image;
+    toast('试穿图好了');
+  } finally {
+    t.busy = false;
+    if (state.ui.screen === 'tryon') render();
+  }
 }
 
 /* ---------- 图鉴 ---------- */
@@ -1022,6 +1205,10 @@ document.addEventListener('change', (e) => {
     const file = t.files && t.files[0];
     t.value = '';
     if (file) handlePhotoFile(file).catch((err) => { console.error(err); toast('这张图片读不出来，换一张试试'); });
+  } else if (t.id === 'tryonPhoto') {
+    const file = t.files && t.files[0];
+    t.value = '';
+    if (file) handleTryonPhoto(file).catch((err) => { console.error(err); toast('这张照片读不出来，换一张试试'); });
   } else if (t.id === 'importFile') {
     const file = t.files && t.files[0];
     t.value = '';
@@ -1036,6 +1223,8 @@ window.addEventListener('hashchange', () => {
   state.ui.edit = null;
   state.ui.outfitView = null;
   state.ui.swap = null;
+  state.ui.tryon = null;
+  state.ui.aiBusy = '';
   render({ resetScroll: true });
   if (state.auth) afterRouteEnter();
 });
@@ -1165,6 +1354,18 @@ async function handleAction(action, el) {
       if (it) openEditor(it);
       break;
     }
+    case 'ai-recognize':
+      await runAiRecognize();
+      break;
+    case 'ai-cutout':
+      await runAiCutout();
+      break;
+    case 'open-tryon':
+      openTryon();
+      break;
+    case 'tryon-run':
+      await runTryon();
+      break;
     case 'close-screen':
       closeScreen();
       break;
@@ -1271,6 +1472,8 @@ function closeScreen() {
   state.ui.edit = null;
   state.ui.outfitView = null;
   state.ui.swap = null;
+  state.ui.tryon = null;
+  state.ui.aiBusy = '';
   render();
 }
 
@@ -1282,6 +1485,7 @@ function openEditor(item) {
     : { id: null, code: null, name: '', category: '', color: '', warmth: 0, occasions: ['日常'], note: '', photo: '', createdAt: null };
   state.ui.screen = 'item';
   state.ui.savingEdit = false;
+  state.ui.aiBusy = '';
   render({ newScreen: true });
 }
 

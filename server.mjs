@@ -70,7 +70,24 @@ DB.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id, created_at);
   CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
+
+  CREATE TABLE IF NOT EXISTS ai_usage (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (user_id, day, kind)
+  );
 `);
+
+// 官方模型（所有人共用，管理员通过服务器环境变量配置，Key 不下发到浏览器）。
+const AI_CONFIG = {
+  baseUrl: String(process.env.YISHEN_AI_BASE_URL || '').replace(/\/+$/, ''),
+  apiKey: String(process.env.YISHEN_AI_KEY || ''),
+  visionModel: String(process.env.YISHEN_AI_VISION_MODEL || 'qwen3-vl-plus'),
+  imageModel: String(process.env.YISHEN_AI_IMAGE_MODEL || 'qwen-image-2.1-pro'),
+  dailyLimit: Number(process.env.YISHEN_AI_DAILY_LIMIT || 30),
+};
 
 const CAT_IDS = new Set(CATS.map((c) => c.id));
 const COLOR_SET = new Set(COLORS);
@@ -109,6 +126,92 @@ function audit(userId, action, detail = '', req = null) {
     req ? String(req.headers['user-agent'] || '').slice(0, 300) : '',
     now(),
   );
+}
+
+/* ---------- 官方 AI 模型 ---------- */
+
+function aiDayKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+function aiUsed(userId) {
+  return DB.prepare('SELECT COALESCE(SUM(count),0) AS c FROM ai_usage WHERE user_id = ? AND day = ?').get(userId, aiDayKey()).c || 0;
+}
+function aiStatus(userId) {
+  const ready = Boolean(AI_CONFIG.baseUrl && AI_CONFIG.apiKey);
+  const used = aiUsed(userId);
+  const limit = AI_CONFIG.dailyLimit;
+  return {
+    ready,
+    official: true,
+    label: '官方模型 · 通义千问',
+    visionModel: AI_CONFIG.visionModel,
+    imageModel: AI_CONFIG.imageModel,
+    used,
+    limit,
+    remaining: ready ? Math.max(0, limit - used) : 0,
+  };
+}
+function aiQuota(userId) {
+  if (!AI_CONFIG.baseUrl || !AI_CONFIG.apiKey) throw bad('官方 AI 模型还没有配置好', 503);
+  if (aiUsed(userId) >= AI_CONFIG.dailyLimit) throw bad('今天的官方 AI 额度用完了，明天再来', 429);
+}
+function aiCharge(userId, kind) {
+  DB.prepare(
+    `INSERT INTO ai_usage (user_id, day, kind, count) VALUES (?,?,?,1)
+     ON CONFLICT(user_id, day, kind) DO UPDATE SET count = count + 1`,
+  ).run(userId, aiDayKey(), kind);
+}
+
+async function aiCall(pathname, payload, timeoutMs = 180000) {
+  const res = await fetch(AI_CONFIG.baseUrl + pathname, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${AI_CONFIG.apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok) {
+    const msg = String(data?.error?.message || data?.message || '').slice(0, 200);
+    console.warn('[ai]', res.status, msg);
+    throw bad(msg ? `AI 服务返回：${msg}` : 'AI 服务暂时不可用，请稍后再试', 502);
+  }
+  return data || {};
+}
+
+function parseAiJson(text) {
+  let s = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  const a = s.indexOf('{'), b = s.lastIndexOf('}');
+  if (a >= 0 && b > a) s = s.slice(a, b + 1);
+  try { return JSON.parse(s); } catch { return null; }
+}
+
+const AI_COLOR_ALIASES = {
+  米白: '米色', 米黄: '米色', 杏色: '米色', 卡其: '米色', 卡其色: '米色', 驼色: '棕色', 咖啡色: '棕色',
+  深蓝: '蓝色', 浅蓝: '蓝色', 藏青: '蓝色', 牛仔蓝: '蓝色', 酒红: '红色', 深红: '红色', 墨绿: '绿色',
+  深绿: '绿色', 浅绿: '绿色', 浅灰: '灰色', 深灰: '灰色', 咖色: '棕色', 肉色: '粉色',
+};
+function aiColor(value) {
+  const s = String(value || '').trim();
+  if (COLOR_SET.has(s)) return s;
+  if (AI_COLOR_ALIASES[s]) return AI_COLOR_ALIASES[s];
+  for (const c of Object.keys(AI_COLOR_ALIASES)) if (s.includes(c)) return AI_COLOR_ALIASES[c];
+  for (const c of COLORS) if (s.includes(c)) return c;
+  return '其他';
+}
+function aiAnalysis(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const category = String(raw.category || '').trim();
+  if (!CAT_IDS.has(category)) return null;
+  const warmth = Number(raw.warmth);
+  if (!Number.isInteger(warmth) || warmth < 1 || warmth > 5) return null;
+  return {
+    name: cleanText(raw.name, 24) || '',
+    category,
+    color: aiColor(raw.color),
+    warmth,
+    occasions: Array.isArray(raw.occasions) ? [...new Set(raw.occasions.filter((x) => SCENE_SET.has(x)))].slice(0, 5) : ['日常'],
+  };
 }
 
 /* ---------- 密码 / 会话 ---------- */
@@ -824,6 +927,92 @@ async function handleApi(req, res, url) {
     writeState(auth.user.id, state);
     audit(auth.user.id, 'data.clear', '清空衣橱、图鉴和穿着记录', req);
     return sendJson(req, res, 200, { state });
+  }
+
+  /* ===== 官方 AI 模型（所有用户共用；每日额度） ===== */
+  if (m === 'GET' && p === '/api/ai/status') {
+    return sendJson(req, res, 200, aiStatus(auth.user.id));
+  }
+
+  if (m === 'POST' && p === '/api/ai/recognize') {
+    aiQuota(auth.user.id);
+    const body = await readBody(req);
+    const image = typeof body.image === 'string' ? body.image : '';
+    if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
+    if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
+    const prompt = '你是一个服装识别助手。识别图中最主要的那一件衣物。只输出 JSON，不要 markdown 代码块，不要解释。格式：{"name":"简短中文名称（最多24字）","category":"top|bottom|dress|outer|shoes|accessory 之一","color":"米色|白色|黑色|灰色|棕色|蓝色|绿色|红色|粉色|黄色|紫色|花色|其他 之一","warmth":1到5的整数（1最薄，5最厚）,"occasions":["日常","通勤","约会","运动","面试"]中的若干项}';
+    const data = await aiCall('/compatible-mode/v1/chat/completions', {
+      model: AI_CONFIG.visionModel,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'image_url', image_url: { url: image } },
+          { type: 'text', text: prompt },
+        ],
+      }],
+      temperature: 0.1,
+    });
+    let txt = data?.choices?.[0]?.message?.content;
+    if (Array.isArray(txt)) txt = txt.map((x) => x.text || '').join('');
+    const out = aiAnalysis(parseAiJson(txt));
+    if (!out) throw bad('AI 没认出这件衣服，换一张清晰一点的照片试试', 422);
+    aiCharge(auth.user.id, 'recognize');
+    audit(auth.user.id, 'ai.recognize', `${out.name} · ${out.category} · ${out.color}`, req);
+    return sendJson(req, res, 200, { ...out, remaining: aiStatus(auth.user.id).remaining });
+  }
+
+  if (m === 'POST' && p === '/api/ai/cutout') {
+    aiQuota(auth.user.id);
+    const body = await readBody(req);
+    const image = typeof body.image === 'string' ? body.image : '';
+    if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
+    if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
+    const prompt = '这是一张服装穿着照或平铺照。请只保留画面中最主要的那件衣物，把背景变为透明，并完全移除模特、人体、手、裤子和包等不属于这件衣物的东西。做成干净的商品图，只显示衣物本身，边缘干净，透明背景 PNG。不要文字，不要阴影。';
+    const data = await aiCall('/compatible-mode/v1/images/generations', {
+      model: AI_CONFIG.imageModel,
+      prompt,
+      image,
+      n: 1,
+      watermark: false,
+      prompt_extend: false,
+      response_format: 'b64_json',
+    });
+    const b64 = data?.data?.[0]?.b64_json;
+    if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
+    aiCharge(auth.user.id, 'cutout');
+    audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
+    return sendJson(req, res, 200, { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining });
+  }
+
+  if (m === 'POST' && p === '/api/ai/tryon') {
+    aiQuota(auth.user.id);
+    const body = await readBody(req);
+    const person = typeof body.person === 'string' ? body.person : '';
+    const ids = Array.isArray(body.itemIds) ? body.itemIds.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 8) : [];
+    if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(person)) throw bad('先上传一张你的全身照');
+    if (person.length > 4_000_000) throw bad('人像照片太大了', 413);
+    if (!ids.length) throw bad('先选一套要试穿的衣服');
+    const st = readState(auth.user.id);
+    const photos = ids
+      .map((id) => st.items.find((x) => x.id === id)?.photo || '')
+      .filter((p) => /^data:image\/(jpeg|jpg|png|webp);base64,/.test(p))
+      .slice(0, 8);
+    if (!photos.length) throw bad('这套里没有可用于试穿的实物照片（示例图不支持）');
+    const prompt = '第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的这些衣服。后面的图片是要试穿的上衣、外套、下装或鞋子等单品，请让衣物贴合身体，颜色、款式和材质细节与参考图一致。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。';
+    const data = await aiCall('/compatible-mode/v1/images/generations', {
+      model: AI_CONFIG.imageModel,
+      prompt,
+      image: [person, ...photos],
+      n: 1,
+      watermark: false,
+      prompt_extend: false,
+      response_format: 'b64_json',
+    });
+    const b64 = data?.data?.[0]?.b64_json;
+    if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
+    aiCharge(auth.user.id, 'tryon');
+    audit(auth.user.id, 'ai.tryon', `${ids.length} 件`, req);
+    return sendJson(req, res, 200, { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining });
   }
 
   /* ===== 管理员后台 ===== */

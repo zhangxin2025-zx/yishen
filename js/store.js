@@ -76,3 +76,9 @@ export const getSecurityAudit = async () => (await apiRequest('/api/security/aud
 export const getAdminOverview = () => apiRequest('/api/admin/overview');
 export const setUserDisabled = (id, disabled) =>
   apiRequest(`/api/admin/users/${encodeURIComponent(id)}/disable`, { method: 'POST', body: { disabled } });
+
+// 官方 AI 模型（服务端统一调用，浏览器只传图片、拿结果）。
+export const getAiStatus = () => apiRequest('/api/ai/status');
+export const aiRecognize = (image) => apiRequest('/api/ai/recognize', { method: 'POST', body: { image } });
+export const aiCutout = (image) => apiRequest('/api/ai/cutout', { method: 'POST', body: { image } });
+export const aiTryon = (person, itemIds) => apiRequest('/api/ai/tryon', { method: 'POST', body: { person, itemIds } });
