@@ -1062,6 +1062,23 @@ async function trimTransparent(dataUrl, maxDim = 900) {
   return webp.startsWith('data:image/webp') ? webp : out.toDataURL('image/png');
 }
 
+async function cutoutAndTrim(photo, name) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await aiCutout(photo, name);
+    if (r.remaining != null) state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
+    try {
+      return await trimTransparent(r.image);
+    } catch (err) {
+      lastErr = err;
+      // AI 偶尔会返回带背景的图；自动再试一次，通常第二次就能拿到透明底。
+      if (attempt === 0 && /没抠出透明底|没有留下内容/.test(String(err?.message || ''))) continue;
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 async function runAiCutout() {
   if (state.ui.aiBusy) return;
   const e = state.ui.edit;
@@ -1070,9 +1087,7 @@ async function runAiCutout() {
   state.ui.aiBusy = 'cutout';
   render();
   try {
-    const r = await aiCutout(e.photo, e.name || '');
-    state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
-    const trimmed = await trimTransparent(r.image);
+    const trimmed = await cutoutAndTrim(e.photo, e.name || '');
     if (!state.ui.edit) return;
     state.ui.edit.photo = trimmed;
     toast('抠好了，底已经变透明');
@@ -1647,9 +1662,7 @@ function kickAiEnrichment(itemId) {
         cur = saved;
       }
       if (cur.aiPending !== 'cutout') return;
-      const c = await aiCutout(cur.photo, cur.name || '');
-      state.ui.aiStatus = state.ui.aiStatus ? { ...state.ui.aiStatus, remaining: c.remaining } : state.ui.aiStatus;
-      const trimmed = await trimTransparent(c.image);
+      const trimmed = await cutoutAndTrim(cur.photo, cur.name || '');
       const target = state.items.find((x) => x.id === itemId);
       if (!target || !target.aiPending) return;
       target.photo = trimmed;
