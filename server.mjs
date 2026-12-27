@@ -461,7 +461,9 @@ function sanitizeItem(input) {
   const id = cleanText(input.id, 100);
   if (!id) throw bad('单品缺少 id');
   const category = String(input.category || '');
-  if (!CAT_IDS.has(category)) throw bad('单品类别不对');
+  // 新上传的照片可以先存成「识别中」：类别留空，aiPending='recognize'，后台识别后再补。
+  if (category && !CAT_IDS.has(category)) throw bad('单品类别不对');
+  const aiPending = ['recognize', 'cutout'].includes(input.aiPending) ? input.aiPending : '';
   const warmth = Number(input.warmth);
   if (!Number.isInteger(warmth) || warmth < 1 || warmth > 5) throw bad('厚薄档位不对');
   const photo = typeof input.photo === 'string' ? input.photo : '';
@@ -481,6 +483,7 @@ function sanitizeItem(input) {
     createdAt: Number(input.createdAt) || now(),
     updatedAt: now(),
     isSample: Boolean(input.isSample),
+    aiPending,
   };
 }
 

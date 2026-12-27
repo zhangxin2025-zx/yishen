@@ -822,6 +822,12 @@ img { max-width: 100%; }
 .ai-tools { display: flex; gap: 8px; margin-top: 10px; }
 .ai-tools .btn { flex: 1; }
 .ai-hint { margin: 6px 0 8px; min-height: 1em; }
+.ai-manual { margin: 2px 0 8px; }
+.ai-manual summary { cursor: pointer; font-size: 11px; color: var(--muted); padding: 4px 0; }
+.ai-manual .ai-tools { margin-top: 4px; }
+.item-card.is-ai-pending .item-photo { border-color: rgba(128, 111, 88, 0.35); }
+.item-card.is-ai-pending .item-code { color: var(--accent-2); }
+.item-card.is-ai-pending .item-name { color: var(--ink-2); }
 .ai-search { margin: 0 0 6px; }
 .ai-search a { color: var(--accent-2); text-decoration: underline; }
 .ai-name { font-family: var(--serif); font-size: 20px; margin: 4px 0 0; }

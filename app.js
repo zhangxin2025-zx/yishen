@@ -44,7 +44,6 @@ const state = {
     myAiConfig: null,
     aiBusy: '',
     aiFilled: false,
-    pendingSave: false,
     tryon: null,
     temp: DEFAULT_TEMP,
     scene: '日常',
@@ -62,6 +61,7 @@ const state = {
     loadingWeather: false,
   },
 };
+const aiEnriching = new Set();
 
 /* ---------- 小工具 ---------- */
 
@@ -148,11 +148,11 @@ function dropAuth() {
   state.ui.admin = null;
   state.ui.tryon = null;
   state.ui.aiBusy = '';
-  state.ui.pendingSave = false;
   state.ui.aiStatus = null;
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.bootError = '';
+  aiEnriching.clear();
   setCsrfToken('');
 }
 
@@ -179,6 +179,7 @@ async function loadAccountState() {
   state.ui.catFilter = 'all';
   state.ui.requirement = '';
   state.ui.screen = null;
+  queuePendingAi();
 }
 
 function maybeRefreshWeather() {
@@ -754,13 +755,13 @@ function renderClosetList() {
   }
   return `<div class="item-grid">${list
     .map(
-      (it) => `<button type="button" class="item-card" data-action="open-item" data-id="${esc(it.id)}">
+      (it) => `<button type="button" class="item-card${it.aiPending ? ' is-ai-pending' : ''}" data-action="open-item" data-id="${esc(it.id)}">
         <div class="item-photo">
           ${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : `<span class="photo-fallback">${icon('shirt', 34)}</span>`}
-          <span class="item-code">No.${it.code}</span>
+          <span class="item-code">${it.aiPending ? 'AI 处理中' : `No.${it.code}`}</span>
         </div>
-        <div class="item-name">${esc(it.name)}</div>
-        <div class="item-meta">${CAT_LABEL[it.category] || '未分类'} · ${esc(it.color || '未设颜色')} · ${WARMTH_LABEL[it.warmth] || '未设厚薄'}</div>
+        <div class="item-name">${esc(it.name || '识别中…')}</div>
+        <div class="item-meta">${it.aiPending ? (it.aiPending === 'recognize' ? '后台识别分类、颜色中…' : '后台抠透明底中…') : `${CAT_LABEL[it.category] || '未分类'} · ${esc(it.color || '未设颜色')} · ${WARMTH_LABEL[it.warmth] || '未设厚薄'}`}</div>
       </button>`,
     )
     .join('')}</div>`;
@@ -800,11 +801,14 @@ function renderEditor() {
           </div>
         </div>
 
-        ${e.photo ? `<div class="ai-tools">
-          <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : state.ui.aiFilled ? '重新识别' : 'AI 帮我填'}</button>
-          <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : state.ui.aiFilled ? '重新抠图' : 'AI 抠透明底'}</button>
-        </div>
-        <p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : state.ui.aiFilled ? `AI 已自动填好，不对可以点下面的分类/颜色改 · 今日还剩 ${state.ui.aiStatus?.remaining ?? '—'} 次` : (state.ui.aiStatus && state.ui.aiStatus.ready ? `官方模型 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
+        ${e.photo ? `<p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : (state.ui.aiStatus && state.ui.aiStatus.ready ? `点「放进衣橱」会立刻保存；AI 随后在后台识别并抠图 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
+        <details class="ai-manual" ${state.ui.aiBusy ? 'open' : ''}>
+          <summary>手动 AI 工具（一般不点，保存后会自动处理）</summary>
+          <div class="ai-tools">
+            <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : state.ui.aiFilled ? '重新识别' : 'AI 帮我填'}</button>
+            <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : state.ui.aiFilled ? '重新抠图' : 'AI 抠透明底'}</button>
+          </div>
+        </details>
         ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
 
         <label class="form-label" for="itemName">名称</label>
@@ -1577,7 +1581,6 @@ function closeScreen() {
   state.ui.swap = null;
   state.ui.tryon = null;
   state.ui.aiBusy = '';
-  state.ui.pendingSave = false;
   render();
 }
 
@@ -1591,7 +1594,6 @@ function openEditor(item) {
   state.ui.savingEdit = false;
   state.ui.aiBusy = '';
   state.ui.aiFilled = false;
-  state.ui.pendingSave = false;
   render({ newScreen: true });
 }
 
@@ -1601,29 +1603,79 @@ async function handlePhotoFile(file) {
   const data = await shrinkImage(file);
   if (!state.ui.edit) return;
   state.ui.edit.photo = data;
+  state.ui.aiFilled = false;
   render();
-  if (!state.ui.aiStatus?.ready) state.ui.aiStatus = await getAiStatus().catch(() => null);
-  if (state.ui.aiStatus?.ready) await autoAiAfterPhoto();
+  // 不再让用户等识别/抠图：点「放进衣橱」后先保存，AI 在后台继续补齐。
 }
 
-// 上传后自动：先识别并填属性，再抠透明底。失败时用户仍可手动点按钮重试。
-async function autoAiAfterPhoto() {
-  try {
-    await runAiRecognize();
-    if (state.ui.screen !== 'item' || !state.ui.edit) return;
-    if (state.ui.pendingSave) {
-      // 用户等不及识别先点了保存：识别一完成就替他保存，跳过抠图。
-      state.ui.pendingSave = false;
-      await saveEdit();
-      return;
+function replaceItem(saved) {
+  const i = state.items.findIndex((x) => x.id === saved.id);
+  if (i >= 0) state.items[i] = saved;
+  else state.items.push(saved);
+}
+
+function queuePendingAi() {
+  for (const it of state.items) if (it.aiPending) kickAiEnrichment(it.id);
+}
+
+// 保存后立刻显示在衣橱；这里不阻塞界面，一步步把识别结果、透明底写回。
+function kickAiEnrichment(itemId) {
+  if (!itemId || aiEnriching.has(itemId)) return;
+  if (!state.items.some((x) => x.id === itemId && x.aiPending)) return;
+  aiEnriching.add(itemId);
+  void (async () => {
+    try {
+      let cur = state.items.find((x) => x.id === itemId);
+      if (!cur || !cur.aiPending) return;
+      if (cur.aiPending === 'recognize') {
+        const r = await aiRecognize(cur.photo);
+        const target = state.items.find((x) => x.id === itemId);
+        if (!target || !target.aiPending) return;
+        Object.assign(target, {
+          name: r.name,
+          category: r.category,
+          color: r.color,
+          warmth: r.warmth,
+          occasions: Array.isArray(r.occasions) && r.occasions.length ? r.occasions : target.occasions,
+          aiPending: 'cutout',
+        });
+        state.ui.aiStatus = state.ui.aiStatus ? { ...state.ui.aiStatus, remaining: r.remaining } : state.ui.aiStatus;
+        const saved = await saveItem(target);
+        replaceItem(saved);
+        render();
+        toast(`已识别为「${saved.name}」，正在自动抠图…`);
+        cur = saved;
+      }
+      if (cur.aiPending !== 'cutout') return;
+      const c = await aiCutout(cur.photo, cur.name || '');
+      state.ui.aiStatus = state.ui.aiStatus ? { ...state.ui.aiStatus, remaining: c.remaining } : state.ui.aiStatus;
+      const trimmed = await trimTransparent(c.image);
+      const target = state.items.find((x) => x.id === itemId);
+      if (!target || !target.aiPending) return;
+      target.photo = trimmed;
+      target.aiPending = '';
+      const saved = await saveItem(target);
+      replaceItem(saved);
+      render();
+      toast(`「${saved.name}」识别并抠好了`);
+    } catch (err) {
+      console.warn('background ai', err);
+      const target = state.items.find((x) => x.id === itemId);
+      if (target && target.aiPending) {
+        // 该次后台处理失败：先停止「处理中」，保留已经识别出来的字段，之后可手动重试。
+        target.aiPending = '';
+        if (!target.category) target.name = '待识别';
+        try {
+          const saved = await saveItem(target);
+          replaceItem(saved);
+          render();
+        } catch {}
+      }
+      toast(err instanceof ApiError ? err.message : 'AI 后台处理失败，点开单品可以手动填');
+    } finally {
+      aiEnriching.delete(itemId);
     }
-    if (state.ui.aiBusy) return;
-    await runAiCutout();
-  } catch (err) {
-    state.ui.pendingSave = false;
-    console.warn('auto ai', err);
-    toast(err instanceof ApiError ? err.message : 'AI 处理失败，可以手动点两个按钮再试');
-  }
+  })();
 }
 
 function shrinkImage(file, maxDim = 900, quality = 0.8) {
@@ -1661,34 +1713,38 @@ async function saveEdit() {
   const e = state.ui.edit;
   if (!e) return;
   if (state.ui.savingEdit) return;
-  if (!e.category) {
-    if (state.ui.aiBusy === 'recognize') {
-      state.ui.pendingSave = true;
-      toast('AI 正在自动识别，识别完会自动帮你放进衣橱，不用再点');
-      return;
-    }
+  const isNew = !e.id;
+  const hasPhoto = !!e.photo;
+  // 新单品有照片就可以先存：字段不全也没关系，后台 AI 会补齐。
+  const quickAdd = isNew && hasPhoto;
+  if (!e.category && !quickAdd) {
     toast('先选一个类别');
     return;
   }
-  if (!e.warmth) {
+  if (!e.warmth && !quickAdd) {
     toast('选一下厚薄');
     return;
   }
-  const isNew = !e.id;
-  const name = (e.name || '').trim() || `${e.color || ''}${CAT_LABEL[e.category] || '单品'}`;
+  const needsRecognition = quickAdd && (!e.category || !e.warmth || !e.name || !e.color);
+  const alreadyCutout = /^data:image\/(png|webp);base64,/i.test(e.photo || '');
+  const aiPending = isNew
+    ? (needsRecognition ? 'recognize' : (quickAdd && !alreadyCutout ? 'cutout' : ''))
+    : (e.aiPending || '');
+  const name = (e.name || '').trim() || (needsRecognition ? '识别中…' : `${e.color || ''}${CAT_LABEL[e.category] || '单品'}`);
   const item = {
     // 先固定 id 和编号：网络慢时重复点「保存」也只会 upsert 同一条，不会多出几件。
     id: e.id || (e._draftId ||= newId()),
     code: e.code || (e._draftCode ||= nextCode()),
     name,
-    category: e.category,
+    category: e.category || '',
     color: e.color || '其他',
-    warmth: Number(e.warmth),
+    warmth: Number(e.warmth) || 3,
     occasions: e.occasions && e.occasions.length ? e.occasions : ['日常'],
     note: e.note || '',
     photo: e.photo || '',
     createdAt: e.createdAt || Date.now(),
     updatedAt: Date.now(),
+    aiPending,
   };
   state.ui.savingEdit = true;
   const btn = document.querySelector('[data-action="save-edit"]');
@@ -1698,14 +1754,13 @@ async function saveEdit() {
   }
   try {
     const saved = await saveItem(item);
-    const i = state.items.findIndex((x) => x.id === saved.id);
-    if (i >= 0) state.items[i] = saved;
-    else state.items.push(saved);
+    replaceItem(saved);
     state.ui.savingEdit = false;
     state.ui.screen = null;
     state.ui.edit = null;
     render();
-    toast(isNew ? '已放进衣橱' : '改好了');
+    toast(isNew ? (saved.aiPending ? '已放进衣橱，AI 正在后台处理…' : '已放进衣橱') : '改好了');
+    if (saved.aiPending) kickAiEnrichment(saved.id);
   } catch (err) {
     state.ui.savingEdit = false;
     const b = document.querySelector('[data-action="save-edit"]');
