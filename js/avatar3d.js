@@ -1,10 +1,6 @@
-// 3D 试衣台：中性人台 + 独立的素色打底层 + 衣橱单品照片分层。
-// 人台、打底层和衣橱图层都在同一个固定正面视角下渲染，换衣不会移动人台。
+// 3D 写实试衣台：MakeHuman 写实女生 + 白 Polo / 藏青百褶裙 / 白袜运动鞋 + 衣橱 2D 图层。
+// 人体和默认装是真正的 3D 网格；衣橱单品是透明底照片分层，按肩 / 腰 / 腿自动对齐。
 
-const MANNEQUIN_COLOR = 0xe9e3da;
-const BASE_COLOR = 0xdcb9aa;
-
-// 每个分类在正面人台上的默认对齐位置；y 用舞台坐标，h 按图片比例换算宽度。
 const OVERLAY_SPECS = {
   dress: { x: 0.02, y: 1.54, h: 1.58, z: 0.37, order: 18 },
   bottom: { x: 0.02, y: 0.93, h: 1.64, z: 0.35, order: 19 },
@@ -23,18 +19,94 @@ function accessorySpec(it) {
   return OVERLAY_SPECS.accessory;
 }
 
-function limb(THREE, material, a, b, radius) {
-  const direction = new THREE.Vector3().subVectors(b, a);
-  const length = direction.length();
-  // 两端各多伸出一小截，埋在相邻关节里，避免肘 / 膝出现一圈断缝。
-  const overlap = radius * 1.35;
-  const mesh = new THREE.Mesh(
-    new THREE.CapsuleGeometry(radius, Math.max(0.01, length - radius * 2 + overlap), 10, 24),
-    material,
-  );
-  mesh.position.copy(a).add(b).multiplyScalar(0.5);
-  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
-  return mesh;
+// 按真实人体量出来的躯干水平切片：y → 半宽 rx、前后中心 zc、半深 rz。
+// 坐标是「scale 1.95 + y 上移 0.03」后的舞台坐标，衣服会照着这组尺寸贴身生成。
+const TORSO_RINGS = [
+  [1.45, 0.245, 0.04, 0.17],
+  [1.50, 0.27, 0.04, 0.18],
+  [1.55, 0.26, 0.05, 0.17],
+  [1.60, 0.26, 0.07, 0.17],
+  [1.65, 0.24, 0.08, 0.16],
+  [1.70, 0.23, 0.09, 0.15],
+  [1.75, 0.21, 0.10, 0.135],
+  [1.80, 0.20, 0.10, 0.14],
+  [1.85, 0.20, 0.095, 0.145],
+  [1.90, 0.21, 0.095, 0.145],
+  [1.95, 0.21, 0.09, 0.15],
+  [2.00, 0.22, 0.08, 0.17],
+  [2.05, 0.24, 0.075, 0.175],
+  [2.10, 0.24, 0.065, 0.175],
+  [2.15, 0.23, 0.05, 0.17],
+  [2.20, 0.24, 0.035, 0.155],
+  [2.25, 0.21, 0.02, 0.13],
+  [2.30, 0.21, 0.015, 0.105],
+  [2.35, 0.19, 0.025, 0.095],
+  [2.40, 0.10, 0.045, 0.085],
+];
+
+const SKIRT_RINGS = [
+  [1.04, 0.45, 0.04, 0.30],
+  [1.16, 0.405, 0.04, 0.272],
+  [1.28, 0.362, 0.04, 0.244],
+  [1.40, 0.325, 0.04, 0.222],
+  [1.50, 0.30, 0.045, 0.21],
+  [1.58, 0.265, 0.065, 0.18],
+  [1.60, 0.256, 0.07, 0.172],
+  [1.67, 0.247, 0.078, 0.162],
+];
+
+const POLO_TOP_KEYS = [
+  [0, 2.285], [0.22, 2.315], [0.50, 2.34], [0.80, 2.355], [1.06, 2.31],
+  [Math.PI / 2, 2.13], [2.0, 2.29], [2.35, 2.335], [2.65, 2.355],
+  [2.95, 2.325], [Math.PI, 2.29],
+];
+
+const TAU = Math.PI * 2;
+
+// 上胸 / 肩部稍微放宽一点，给胸型和肩头留出余量；其他位置保持贴身。
+function upperEase(peak) {
+  return (y) => {
+    let t = 0;
+    if (y < 1.82) return 0;
+    if (y < 1.94) t = (y - 1.82) / 0.12;
+    else if (y <= 2.26) return peak;
+    else if (y < 2.34) t = (2.34 - y) / 0.08;
+    return peak * t * t * (3 - 2 * t);
+  };
+}
+
+function profileAt(rings, y) {
+  if (y <= rings[0][0]) {
+    const r = rings[0];
+    return { rx: r[1], zc: r[2], rz: r[3] };
+  }
+  const last = rings[rings.length - 1];
+  if (y >= last[0]) return { rx: last[1], zc: last[2], rz: last[3] };
+  for (let i = 0; i < rings.length - 1; i++) {
+    const a = rings[i];
+    const b = rings[i + 1];
+    if (y >= a[0] && y <= b[0]) {
+      const t = (y - a[0]) / (b[0] - a[0]);
+      return {
+        rx: a[1] + (b[1] - a[1]) * t,
+        zc: a[2] + (b[2] - a[2]) * t,
+        rz: a[3] + (b[3] - a[3]) * t,
+      };
+    }
+  }
+  return { rx: last[1], zc: last[2], rz: last[3] };
+}
+
+function keyedAt(keys) {
+  return (a) => {
+    if (a <= keys[0][0]) return keys[0][1];
+    for (let i = 0; i < keys.length - 1; i++) {
+      const [a0, y0] = keys[i];
+      const [a1, y1] = keys[i + 1];
+      if (a >= a0 && a <= a1) return y0 + (y1 - y0) * ((a - a0) / (a1 - a0));
+    }
+    return keys[keys.length - 1][1];
+  };
 }
 
 function addPart(group, mesh, castShadow = true) {
@@ -44,22 +116,214 @@ function addPart(group, mesh, castShadow = true) {
   return mesh;
 }
 
-export function createAvatarView(THREE, canvas, { items = [], selection = {}, avatarState = {} } = {}) {
+// 一片贴着身体曲面的衣片。topKeys 控制前领口、肩部、袖笼和后领的高度；
+// power > 2 时截面更接近超椭圆，能在胸 / 肩的转角处包住身体。
+function buildTorsoShell(THREE, material, {
+  rings, topKeys, bottomY, margin = 0.016, angleSteps = 96, heightSteps = 24,
+  power = 2, easeZ = () => 0, easeX = () => 0,
+}) {
+  const topAt = keyedAt(topKeys);
+  const k = 2 / power;
+  const positions = [];
+  const indices = [];
+  for (let ai = 0; ai < angleSteps; ai++) {
+    const theta = (ai / angleSteps) * TAU;
+    const sym = Math.abs(theta > Math.PI ? theta - TAU : theta);
+    const topY = Math.max(bottomY + 0.02, topAt(sym));
+    for (let vi = 0; vi <= heightSteps; vi++) {
+      const y = bottomY + (topY - bottomY) * (vi / heightSteps);
+      const p = profileAt(rings, y);
+      const sx = Math.sin(theta);
+      const cz = Math.cos(theta);
+      positions.push(
+        Math.sign(sx) * Math.pow(Math.abs(sx), k) * (p.rx + margin + easeX(y)),
+        y,
+        p.zc + Math.sign(cz) * Math.pow(Math.abs(cz), k) * (p.rz + margin + easeZ(y)),
+      );
+    }
+  }
+  const ring = heightSteps + 1;
+  for (let ai = 0; ai < angleSteps; ai++) {
+    const next = (ai + 1) % angleSteps;
+    for (let vi = 0; vi < heightSteps; vi++) {
+      const a = ai * ring + vi;
+      const b = next * ring + vi;
+      const c = next * ring + vi + 1;
+      const d = ai * ring + vi + 1;
+      indices.push(a, b, c, a, c, d);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, material);
+}
+
+// 藏青百褶短裙：腰部收、下摆散开，24 道褶从腰向下渐深。
+function buildSkirt(THREE, material) {
+  const waistY = 1.67;
+  const hemY = 1.04;
+  const pleats = 24;
+  const amp = 0.045;
+  const angleSteps = 192;
+  const heightSteps = 14;
+  const positions = [];
+  const indices = [];
+  for (let ai = 0; ai < angleSteps; ai++) {
+    const theta = (ai / angleSteps) * TAU;
+    for (let vi = 0; vi <= heightSteps; vi++) {
+      const v = vi / heightSteps;
+      const y = hemY + (waistY - hemY) * v;
+      const p = profileAt(SKIRT_RINGS, y);
+      const depth = Math.pow((waistY - y) / (waistY - hemY), 0.9);
+      const fold = 1 + amp * depth * Math.sin(pleats * theta);
+      positions.push(Math.sin(theta) * p.rx * fold, y, p.zc + Math.cos(theta) * p.rz * fold);
+    }
+  }
+  const ring = heightSteps + 1;
+  for (let ai = 0; ai < angleSteps; ai++) {
+    const next = (ai + 1) % angleSteps;
+    for (let vi = 0; vi < heightSteps; vi++) {
+      const a = ai * ring + vi;
+      const b = next * ring + vi;
+      const c = next * ring + vi + 1;
+      const d = ai * ring + vi + 1;
+      indices.push(a, b, c, a, c, d);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, material);
+}
+
+// 顺着身体前表面贴上去的一条窄拉链 / 门襟。
+function buildFrontStrip(THREE, material, { y0, y1, width, margin, zOffset = 0.004, segments = 28 }) {
+  const positions = [];
+  const indices = [];
+  for (let i = 0; i <= segments; i++) {
+    const y = y0 + (y1 - y0) * (i / segments);
+    const p = profileAt(TORSO_RINGS, y);
+    const z = p.zc + p.rz + margin + zOffset;
+    positions.push(-width / 2, y, z, width / 2, y, z);
+  }
+  for (let i = 0; i < segments; i++) {
+    const a = i * 2;
+    const b = a + 1;
+    const c = a + 3;
+    const d = a + 2;
+    indices.push(a, b, c, a, c, d);
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, material);
+}
+
+// 短袖：袖山顶是一段圆顺的肩头，往下顺着上臂套到上臂中段，袖口平齐。
+function buildSleeve(THREE, material, shoulder, elbow) {
+  const dir = new THREE.Vector3().subVectors(elbow, shoulder).normalize();
+  const top = shoulder.clone().addScaledVector(dir, -0.07);
+  const radius = 0.096;
+  const capH = 0.07;
+  const total = 0.31;
+  const profile = [];
+  for (let i = 0; i <= 8; i++) {
+    const a = (i / 8) * (Math.PI / 2);
+    profile.push(new THREE.Vector2(Math.sin(a) * radius, capH - Math.cos(a) * capH));
+  }
+  profile.push(new THREE.Vector2(radius * 1.02, total - 0.015));
+  profile.push(new THREE.Vector2(radius * 1.02, total));
+  const sleeve = new THREE.Mesh(new THREE.LatheGeometry(profile, 32), material);
+  sleeve.position.copy(top);
+  sleeve.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  return sleeve;
+}
+
+// 白袜：照着腿肚子的实际截面做一圈贴合的袜筒，盖住运动鞋素材里自带的灰袜。
+// 每行是 y、中心 x/z、横截面半宽/半深（左侧小腿，右侧镜像）。
+const SOCK_RINGS = [
+  [0.16, 0.292, 0.050, 0.050, 0.062],
+  [0.24, 0.292, 0.050, 0.054, 0.064],
+  [0.32, 0.290, 0.046, 0.061, 0.070],
+  [0.40, 0.286, 0.044, 0.068, 0.077],
+  [0.50, 0.282, 0.040, 0.071, 0.078],
+];
+
+function sockAt(y) {
+  if (y <= SOCK_RINGS[0][0]) {
+    const r = SOCK_RINGS[0];
+    return { cx: r[1], cz: r[2], rx: r[3], rz: r[4] };
+  }
+  const last = SOCK_RINGS[SOCK_RINGS.length - 1];
+  if (y >= last[0]) return { cx: last[1], cz: last[2], rx: last[3], rz: last[4] };
+  for (let i = 0; i < SOCK_RINGS.length - 1; i++) {
+    const a = SOCK_RINGS[i];
+    const b = SOCK_RINGS[i + 1];
+    if (y >= a[0] && y <= b[0]) {
+      const t = (y - a[0]) / (b[0] - a[0]);
+      return {
+        cx: a[1] + (b[1] - a[1]) * t,
+        cz: a[2] + (b[2] - a[2]) * t,
+        rx: a[3] + (b[3] - a[3]) * t,
+        rz: a[4] + (b[4] - a[4]) * t,
+      };
+    }
+  }
+  return { cx: last[1], cz: last[2], rx: last[3], rz: last[4] };
+}
+
+function buildSock(THREE, material, side, { y0 = 0.16, y1 = 0.50, ease = 0.012, angleSteps = 32, heightSteps = 12 } = {}) {
+  const positions = [];
+  const indices = [];
+  for (let ai = 0; ai < angleSteps; ai++) {
+    const phi = (ai / angleSteps) * TAU;
+    const sx = Math.sin(phi);
+    const cz = Math.cos(phi);
+    for (let vi = 0; vi <= heightSteps; vi++) {
+      const y = y0 + (y1 - y0) * (vi / heightSteps);
+      const r = sockAt(y);
+      positions.push(side * (r.cx + sx * (r.rx + ease)), y, r.cz + cz * (r.rz + ease));
+    }
+  }
+  const ring = heightSteps + 1;
+  for (let ai = 0; ai < angleSteps; ai++) {
+    const next = (ai + 1) % angleSteps;
+    for (let vi = 0; vi < heightSteps; vi++) {
+      const a = ai * ring + vi;
+      const b = next * ring + vi;
+      const c = next * ring + vi + 1;
+      const d = ai * ring + vi + 1;
+      indices.push(a, b, c, a, c, d);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, material);
+}
+
+export async function createAvatarView(THREE, hf, humanPkg, canvas, { items = [], selection = {}, avatarState = {} } = {}) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, powerPreference: 'high-performance' });
   renderer.setPixelRatio(Math.min(globalThis.devicePixelRatio || 1, 2));
-  renderer.setClearColor(0x000000, 0);
+  renderer.setClearColor(0xffffff, 1);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.02;
+  renderer.toneMappingExposure = 1.08;
 
   const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xffffff);
   const camera = new THREE.PerspectiveCamera(29, 1, 0.1, 40);
-  camera.position.set(0, 1.45, 6.95);
-  camera.lookAt(0, 1.44, 0);
+  camera.position.set(0, 1.43, 6.95);
+  camera.lookAt(0, 1.43, 0);
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0xd8d3cb, 2.15));
-  const key = new THREE.DirectionalLight(0xffffff, 2.2);
+  scene.add(new THREE.HemisphereLight(0xfff9f2, 0xc9c4bd, 2.0));
+  const key = new THREE.DirectionalLight(0xfff3e3, 2.35);
   key.position.set(2.5, 4.6, 4.6);
   key.target.position.set(0, 1.35, 0);
   key.castShadow = true;
@@ -72,162 +336,146 @@ export function createAvatarView(THREE, canvas, { items = [], selection = {}, av
   key.shadow.camera.far = 16;
   key.shadow.bias = -0.001;
   scene.add(key, key.target);
-  const fill = new THREE.DirectionalLight(0xfff5ea, 0.85);
+  const fill = new THREE.DirectionalLight(0xfff5ea, 0.8);
   fill.position.set(-3, 2.2, 2.6);
   scene.add(fill);
 
   const root = new THREE.Group();
   scene.add(root);
 
-  // 白色展示底座，只负责柔和落地阴影。
-  const stand = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.63, 0.69, 0.045, 64),
-    new THREE.MeshStandardMaterial({ color: 0xf3f0eb, roughness: 0.95, metalness: 0 }),
-  );
-  stand.position.y = -0.024;
-  stand.receiveShadow = true;
-  scene.add(stand);
   const floorShadow = new THREE.Mesh(
-    new THREE.CircleGeometry(1.28, 64),
-    new THREE.ShadowMaterial({ opacity: 0.11 }),
+    new THREE.CircleGeometry(1.15, 64),
+    new THREE.ShadowMaterial({ opacity: 0.14 }),
   );
   floorShadow.rotation.x = -Math.PI / 2;
-  floorShadow.position.y = 0;
+  floorShadow.position.y = 0.004;
   floorShadow.receiveShadow = true;
   scene.add(floorShadow);
 
-  // ---------- 中性人台：无面部细节、无头发，标准正面站姿 ----------
-  const mannequin = new THREE.Group();
-  root.add(mannequin);
-  const mannequinMat = new THREE.MeshStandardMaterial({ color: MANNEQUIN_COLOR, roughness: 0.86, metalness: 0 });
-
-  // 光滑头部：只有轮廓，没有五官。
-  const head = new THREE.Mesh(new THREE.SphereGeometry(0.18, 40, 28), mannequinMat);
-  head.scale.set(0.93, 1.18, 1.0);
-  head.position.set(0, 2.65, 0.005);
-  addPart(mannequin, head);
-
-  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.073, 0.09, 0.24, 32), mannequinMat);
-  neck.position.y = 2.34;
-  addPart(mannequin, neck);
-
-  // 躯干用一条平滑的旋转轮廓塑造肩、腰、胯，保留人台感而不是真人肌肉感。
-  const torsoProfile = [
-    [1.48, 0.0], [1.48, 0.225], [1.52, 0.268], [1.58, 0.284], [1.66, 0.285],
-    [1.76, 0.266], [1.86, 0.232], [1.96, 0.248], [2.08, 0.29], [2.17, 0.3],
-    [2.23, 0.27], [2.28, 0.2], [2.32, 0.13], [2.35, 0.095],
-  ];
-  const torsoPoints = torsoProfile.map(([y, r]) => new THREE.Vector2(r, y));
-  const torso = new THREE.Mesh(new THREE.LatheGeometry(torsoPoints, 64), mannequinMat);
-  torso.scale.z = 0.66;
-  addPart(mannequin, torso);
-
-  // 人体躯干在任意高度上的半径，用来把打底背心贴合到身上。
-  function torsoRadiusAt(y) {
-    for (let i = 0; i < torsoProfile.length - 1; i++) {
-      const [y0, r0] = torsoProfile[i];
-      const [y1, r1] = torsoProfile[i + 1];
-      if (y >= y0 && y <= y1) {
-        const t = y1 === y0 ? 0 : (y - y0) / (y1 - y0);
-        return r0 + (r1 - r0) * t;
-      }
-    }
-    return torsoProfile[torsoProfile.length - 1][1];
-  }
-
-  for (const side of [-1, 1]) {
-    const shoulder = new THREE.Vector3(side * 0.3, 2.18, 0);
-    const elbow = new THREE.Vector3(side * 0.36, 1.62, 0.015);
-    const wrist = new THREE.Vector3(side * 0.37, 1.08, 0.03);
-    addPart(mannequin, limb(THREE, mannequinMat, shoulder, elbow, 0.083));
-    addPart(mannequin, limb(THREE, mannequinMat, elbow, wrist, 0.07));
-    const hand = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 16), mannequinMat);
-    hand.scale.set(0.074, 0.12, 0.05);
-    hand.position.set(side * 0.37, 0.985, 0.04);
-    addPart(mannequin, hand);
-
-    const hip = new THREE.Vector3(side * 0.125, 1.5, 0);
-    const knee = new THREE.Vector3(side * 0.145, 0.82, 0.008);
-    const ankle = new THREE.Vector3(side * 0.15, 0.13, 0);
-    addPart(mannequin, limb(THREE, mannequinMat, hip, knee, 0.112));
-    addPart(mannequin, limb(THREE, mannequinMat, knee, ankle, 0.082));
-    const foot = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), mannequinMat);
-    foot.scale.set(0.092, 0.055, 0.175);
-    foot.position.set(side * 0.15, 0.055, 0.07);
-    addPart(mannequin, foot);
-  }
-
-  // ---------- 独立打底层：同色素色背心 + 平角短裤 ----------
-  // 这一组可以单独隐藏或替换，不影响人台和衣橱图层。
-  const baseGroup = new THREE.Group();
-  root.add(baseGroup);
-  const baseMat = new THREE.MeshStandardMaterial({
-    color: BASE_COLOR, roughness: 0.86, metalness: 0, side: THREE.DoubleSide,
+  // ---------- 写实人体：MakeHuman CC0 模型 ----------
+  const human = new hf.HumanAvatar(humanPkg);
+  human.textureSize = '1k';
+  await human.setConfig({
+    gender: 0, age: 0.04, height: 0.52, weight: 0.42, muscle: 0.44,
+    proportions: 0.52, cupSize: 0.45, african: 0, asian: 1, caucasian: 0,
+    skin: 'young_asian_female', skinTint: '#fff8f2',
+    eyes: 'brownlight', eyebrows: 'eyebrow001', eyebrowColor: '#3b2a1e',
+    eyelashes: 'eyelashes01', hair: 'ponytail01', hairColor: '#271a12',
+    clothes: ['shoes05'],
+    detail: {
+      faceFat: -0.02, jaw: -0.18, chinWidth: -0.16, headOval: 0.12,
+      cheekVolume: 0.26, cheekBones: 0.10,
+      eyeSize: 0.28, eyeOpening: 0.17, eyeTilt: 0.12,
+      noseWidth: -0.20, noseTip: 0.12, mouthWidth: -0.04,
+      upperLip: 0.20, lowerLip: 0.20,
+    },
   });
-
-  // 无袖背心：一整片贴身躯干的衣片，领口低、两侧挖袖笼、肩部留宽肩带。
-  // 比一条直筒 + 圆管肩带更像真正的背心。
-  const vest = (() => {
-    const topKeys = [
-      [0, 2.115], [0.32, 2.17], [0.56, 2.24], [0.84, 2.285], [1.13, 2.22],
-      [Math.PI / 2, 2.085], [2.0, 2.22], [2.34, 2.285], [2.64, 2.24],
-      [2.95, 2.18], [Math.PI, 2.16],
-    ];
-    const topAt = (a) => {
-      for (let i = 0; i < topKeys.length - 1; i++) {
-        const [a0, y0] = topKeys[i];
-        const [a1, y1] = topKeys[i + 1];
-        if (a >= a0 && a <= a1) return y0 + (y1 - y0) * ((a - a0) / (a1 - a0));
+  // 参考图是长马尾 + 轻薄刘海。Ponytail 解决了后面的马尾，这里再叠一层短刘海发片
+  // 盖住高发际线；发片跟马尾共用同一副骨架和发色。加完发片后重新 reshape，
+  // 让发片也按当前头型缩放，并把被鞋子删掉的脚部面片恢复回来。
+  try {
+    const fringe = await human.loadProxy('hair-cortu_straight_bangs');
+    if (fringe) {
+      for (const mesh of [fringe.mesh, fringe.soft].filter(Boolean)) {
+        mesh.material.color.set('#271a12');
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = false;
       }
-      return topKeys[topKeys.length - 1][1];
-    };
-    const bottomY = 1.585;
-    const angleSteps = 72;
-    const heightSteps = 18;
-    const positions = [];
-    const indices = [];
-    for (let ai = 0; ai < angleSteps; ai++) {
-      const theta = (ai / angleSteps) * Math.PI * 2;
-      const topY = topAt(Math.abs(theta > Math.PI ? theta - Math.PI * 2 : theta));
-      for (let vi = 0; vi <= heightSteps; vi++) {
-        const v = vi / heightSteps;
-        const y = bottomY + (topY - bottomY) * v;
-        const r = torsoRadiusAt(y) + 0.015;
-        positions.push(Math.sin(theta) * r, y, Math.cos(theta) * r * 0.66);
-      }
+      human.proxies.set('hair-fringe', fringe);
+      human.group.add(fringe.mesh);
+      if (fringe.soft) human.group.add(fringe.soft);
+      human.reshape();
     }
-    const ring = heightSteps + 1;
-    for (let ai = 0; ai < angleSteps; ai++) {
-      const next = (ai + 1) % angleSteps;
-      for (let vi = 0; vi < heightSteps; vi++) {
-        const a = ai * ring + vi;
-        const b = next * ring + vi;
-        const c = next * ring + vi + 1;
-        const d = ai * ring + vi + 1;
-        indices.push(a, b, c, a, c, d);
-      }
+  } catch (err) {
+    console.warn('fringe hair', err);
+  }
+  // 轻微笑意，避免写实模型显得太严肃。
+  human.setMood('smiling', 0.5);
+  // 默认 A-pose 手臂太张开，改成自然垂下的站姿。
+  const leftArm = human.bones.find((b) => b.name.endsWith('LeftArm'));
+  const rightArm = human.bones.find((b) => b.name.endsWith('RightArm'));
+  if (leftArm) leftArm.rotation.z -= 0.76;
+  if (rightArm) rightArm.rotation.z += 0.76;
+  human.group.scale.setScalar(1.95);
+  human.group.position.y = 0.03;
+  scene.add(human.group);
+  human.group.traverse((o) => {
+    if (o.isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+      o.frustumCulled = false;
     }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geometry.setIndex(indices);
-    geometry.computeVertexNormals();
-    return new THREE.Mesh(geometry, baseMat);
-  })();
-  addPart(baseGroup, vest);
+  });
+  human.group.updateMatrixWorld(true);
 
-  // 平角短裤：腰胯外壳 + 两条短裤腿。
-  const shortsPoints = [
-    [1.38, 0.262], [1.43, 0.298], [1.52, 0.31], [1.6, 0.31], [1.69, 0.3],
-  ].map(([y, r]) => new THREE.Vector2(r, y));
-  const shorts = new THREE.Mesh(new THREE.LatheGeometry(shortsPoints, 64), baseMat);
-  shorts.scale.z = 0.66;
-  addPart(baseGroup, shorts);
+  // 加载鞋子代理时 HumanForge 会删掉被鞋袜遮住的脚部面片；这里恢复完整身体，
+  // 避免换鞋或衣物接缝处露出不完整的脚。
+  try {
+    human.body.geometry.setIndex(new THREE.BufferAttribute(human.fullIndex.slice(), 1));
+  } catch (err) {
+    console.warn('restore body index', err);
+  }
 
+  const boneWorld = (suffix, fallback) => {
+    const bone = human.bones.find((b) => b.name.endsWith(suffix));
+    return bone ? bone.getWorldPosition(new THREE.Vector3()) : fallback.clone();
+  };
+  const shoulderL = boneWorld('LeftArm', new THREE.Vector3(0.26, 2.21, 0.03));
+  const shoulderR = boneWorld('RightArm', new THREE.Vector3(-0.26, 2.21, 0.03));
+  const elbowL = boneWorld('LeftForeArm', new THREE.Vector3(0.25, 1.81, 0.03));
+  const elbowR = boneWorld('RightForeArm', new THREE.Vector3(-0.25, 1.81, 0.03));
+
+  const clothMat = (color, extra = {}) =>
+    new THREE.MeshStandardMaterial({ color, roughness: 0.84, metalness: 0, side: THREE.DoubleSide, ...extra });
+  const whiteMat = clothMat(0xffffff, { roughness: 0.8 });
+  const skirtMat = clothMat(0x1e293c, { roughness: 0.9 });
+  const sockMat = clothMat(0xf3f2ed, { roughness: 0.93 });
+  const zipMat = new THREE.MeshStandardMaterial({ color: 0xc7c4bd, roughness: 0.45, metalness: 0.45, side: THREE.DoubleSide });
+
+  // ---------- 默认装：白 Polo + 藏青百褶裙 + 白袜 + 运动鞋 ----------
+  const outfitGroup = new THREE.Group();
+  root.add(outfitGroup);
+
+  // 白色短袖 Polo 衣身。
+  const polo = buildTorsoShell(THREE, whiteMat, {
+    rings: TORSO_RINGS, topKeys: POLO_TOP_KEYS, bottomY: 1.58,
+    margin: 0.026, power: 3.4, easeZ: upperEase(0.012), easeX: upperEase(0.003),
+    angleSteps: 96, heightSteps: 26,
+  });
+  addPart(outfitGroup, polo);
+
+  // 短袖。
+  for (const [shoulder, elbow] of [[shoulderL, elbowL], [shoulderR, elbowR]]) {
+    addPart(outfitGroup, buildSleeve(THREE, whiteMat, shoulder, elbow));
+  }
+
+  // 翻领：一圈前襟开口的小立领，露出脖子和一点锁骨。
+  const collar = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.09, 0.14, 0.095, 48, 1, true, 0.24, TAU - 0.48),
+    whiteMat,
+  );
+  collar.position.set(0, 2.375, 0.03);
+  collar.scale.z = 0.95;
+  addPart(outfitGroup, collar);
+
+  // 前胸拉链 / 门襟，细窄一条，颜色比衣身略深。
+  const zip = buildFrontStrip(THREE, zipMat, { y0: 1.63, y1: 2.27, width: 0.016, margin: 0.018, zOffset: 0.004 });
+  addPart(outfitGroup, zip, false);
+  const zipperPull = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.03, 0.012), zipMat);
+  zipperPull.position.set(0, 2.08, profileAt(TORSO_RINGS, 2.08).zc + profileAt(TORSO_RINGS, 2.08).rz + 0.026);
+  addPart(outfitGroup, zipperPull, false);
+
+  // 藏青百褶短裙。
+  const skirt = buildSkirt(THREE, skirtMat);
+  addPart(outfitGroup, skirt);
+  // 手在裙子前面会投下很重的影子；裙子只保留整体明暗，不接收投影，画面更干净。
+  skirt.receiveShadow = false;
+
+  // 白袜：盖住鞋素材自带的灰袜。
   for (const side of [-1, 1]) {
-    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.147, 0.137, 0.41, 32), baseMat);
-    leg.position.set(side * 0.126, 1.25, 0.008);
-    leg.scale.z = 0.86;
-    addPart(baseGroup, leg);
+    addPart(outfitGroup, buildSock(THREE, sockMat, side));
+    addPart(outfitGroup, buildSock(THREE, sockMat, side, { y0: 0.45, y1: 0.505, ease: 0.019 }));
   }
 
   // ---------- 衣橱图层：透明底单品照片，按肩 / 腰 / 腿自动对齐 ----------
@@ -280,7 +528,7 @@ export function createAvatarView(THREE, canvas, { items = [], selection = {}, av
   resizeObserver.observe(canvas);
   resize();
 
-  // 鼠标 / 触控笔可以直接在人台上拖动当前选中的图层；手机没有拖动时仍可用下方按钮微调。
+  // 鼠标 / 触控笔可以直接在模特身上拖动当前选中的图层；手机没有拖动时仍可用下方按钮微调。
   let dragging = false;
   let pointerId = null;
   let lastX = 0;
@@ -348,9 +596,7 @@ export function createAvatarView(THREE, canvas, { items = [], selection = {}, av
   function tick() {
     if (disposed) return;
     if (!canvas.isConnected) { dispose(); return; }
-    // 打底层独立显示 / 隐藏。
-    baseGroup.visible = avatarState.showBase !== false;
-    // 每层单独记录位移和缩放；换装或隐藏不会移动人台。
+    // 每层单独记录位移和缩放；换装或隐藏不会移动人体。
     for (const cat of Object.keys(overlays)) {
       const mesh = overlays[cat];
       const t = avatarState.transforms && avatarState.transforms[cat] ? avatarState.transforms[cat] : {};

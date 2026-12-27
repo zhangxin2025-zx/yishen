@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
 // 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.5.0';
+const CACHE = 'yishen-v0.6.0';
 const CORE = [
   './',
   './index.html',
@@ -11,6 +11,28 @@ const CORE = [
   './js/icons.js',
   './js/avatar3d.js',
   './vendor/three.module.min.js',
+  './js/humanforge.js',
+  './vendor/human/body.glb.gz',
+  './vendor/human/eyes/brownlight.webp',
+  './vendor/human/manifest.json',
+  './vendor/human/proxies/clothes-shoes05.glb.gz',
+  './vendor/human/proxies/eyebrows-eyebrow001.glb.gz',
+  './vendor/human/proxies/eyelashes-eyelashes01.glb.gz',
+  './vendor/human/proxies/eyes-high-poly.glb.gz',
+  './vendor/human/proxies/hair-cortu_straight_bangs.glb.gz',
+  './vendor/human/proxies/hair-ponytail01.glb.gz',
+  './vendor/human/proxies/teeth-teeth_base.glb.gz',
+  './vendor/human/proxies/tongue-tongue01.glb.gz',
+  './vendor/human/shapes.bin.gz',
+  './vendor/human/skins/young_asian_female_1k.webp',
+  './vendor/human/textures/clothes-shoes05.webp',
+  './vendor/human/textures/eyebrows-eyebrow001.webp',
+  './vendor/human/textures/eyelashes-eyelashes01.webp',
+  './vendor/human/textures/eyes-high-poly.webp',
+  './vendor/human/textures/hair-cortu_straight_bangs.webp',
+  './vendor/human/textures/hair-ponytail01.webp',
+  './vendor/human/textures/teeth-teeth_base.webp',
+  './vendor/human/textures/tongue-tongue01.webp',
   './js/sample.js',
   './manifest.webmanifest',
   './icons/icon-192.png',

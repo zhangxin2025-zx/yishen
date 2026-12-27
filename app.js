@@ -43,7 +43,7 @@ const state = {
     adminLoading: false,
     aiStatus: null,
     myAiConfig: null,
-    avatar: { selection: {}, slot: 'top', showBase: true, transforms: {} },
+    avatar: { selection: {}, slot: 'top', transforms: {} },
     aiBusy: '',
     aiFilled: false,
     tryon: null,
@@ -66,6 +66,7 @@ const state = {
 const aiEnriching = new Set();
 let avatarView = null;
 let avatarImportSeq = 0;
+let avatarHumanPkgPromise = null;
 
 /* ---------- 小工具 ---------- */
 
@@ -153,7 +154,7 @@ function dropAuth() {
   state.ui.tryon = null;
   state.ui.aiBusy = '';
   state.ui.aiStatus = null;
-  state.ui.avatar = { selection: {}, slot: 'top', showBase: true, transforms: {} };
+  state.ui.avatar = { selection: {}, slot: 'top', transforms: {} };
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.bootError = '';
@@ -869,7 +870,6 @@ function seedAvatarFromResult() {
   state.ui.avatar.selection = sel;
   state.ui.avatar.slot = sel.top ? 'top' : sel.dress ? 'dress' : sel.outer ? 'outer' : sel.bottom ? 'bottom' : sel.shoes ? 'shoes' : 'accessory';
   state.ui.avatar.transforms = {};
-  state.ui.avatar.showBase = true;
 }
 
 function openAvatarFromResult() {
@@ -910,9 +910,9 @@ function renderAvatar() {
   const av = state.ui.avatar;
   const ready = state.items.filter((it) => it.category && !it.aiPending);
   const head = `<header class="page-head">
-    <p class="kicker">3D FITTING ROOM</p>
-    <h1>3D 试衣台</h1>
-    <p class="page-sub">把衣橱里的衣服拖到人台上（手机上点一下），会按上衣、裤装、外套自动对齐到肩、腰、腿。穿好后还能微调位置、大小和显示。</p>
+    <p class="kicker">3D REALISTIC FITTING ROOM</p>
+    <h1>3D 写实试衣</h1>
+    <p class="page-sub">模特穿着白 Polo、藏青百褶裙和白袜运动鞋。把衣橱里的衣服拖到她身上（手机上点一下），会按上衣、裤装、外套自动对齐，还能微调位置、大小和显示。</p>
   </header>`;
   if (!ready.length) {
     return `${head}<div class="empty"><div class="empty-icon">${icon('user', 40)}</div><h3>还没有可以试穿的衣服</h3><p>先去衣橱添加几件，再回来拖着试。</p><a class="btn btn-primary btn-lg" href="#/closet">${icon('hanger', 18)} 去衣橱加衣服</a></div>`;
@@ -947,11 +947,11 @@ function renderAvatar() {
           <button type="button" class="avatar-adjust-btn" data-action="avatar-scale" data-delta="0.07">放大</button>
           <button type="button" class="avatar-adjust-btn is-wide" data-action="avatar-align">居中对齐</button>
         </div>
-        <p class="tiny-note avatar-adjust-tip">用鼠标可以直接在人台上拖动这层；手机上用上面的按钮微调。</p>
+        <p class="tiny-note avatar-adjust-tip">用鼠标可以直接在她身上拖动这层；手机上用上面的按钮微调。</p>
       </section>`
     : `<p class="tiny-note avatar-adjust-empty">选中一件衣服后，可以在这里微调位置、大小，或把这一层隐藏。</p>`;
   const options = pool.length
-    ? pool.map((it) => `<button type="button" class="avatar-option ${selectedId === it.id ? 'is-active' : ''}" draggable="true" data-avatar-option="${esc(it.id)}" data-action="avatar-item" data-id="${esc(it.id)}" title="拖到人台上，或点一下">
+    ? pool.map((it) => `<button type="button" class="avatar-option ${selectedId === it.id ? 'is-active' : ''}" draggable="true" data-avatar-option="${esc(it.id)}" data-action="avatar-item" data-id="${esc(it.id)}" title="拖到她身上，或点一下">
         <span class="avatar-option-thumb">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 24)}</span>
         <b>${esc(it.name)}</b><small>${esc(it.color || '')}</small>
       </button>`).join('')
@@ -960,28 +960,25 @@ function renderAvatar() {
   return `${head}
     <section class="avatar-card">
       <div class="avatar-stage" id="avatarDrop">
-        <canvas id="avatarCanvas" aria-label="放着打底背心和短裤的 3D 中性人台"></canvas>
-        <div class="avatar-loading" id="avatarLoading">正在摆好人台…</div>
+        <canvas id="avatarCanvas" aria-label="穿着白色 Polo、藏青百褶裙和白袜运动鞋的 3D 写实女生"></canvas>
+        <div class="avatar-loading" id="avatarLoading">正在为写实模特换装…</div>
       </div>
       <div class="avatar-toolbar">
-        <button type="button" class="avatar-chip ${av.showBase !== false ? 'is-on' : ''}" data-action="avatar-base-toggle" aria-pressed="${av.showBase !== false}">
-          <span class="avatar-chip-dot"></span><span>打底</span><em>${av.showBase !== false ? '开' : '关'}</em>
-        </button>
         <span class="avatar-layer-status">当前图层：${CAT_LABEL[slot]} · ${selected ? '已穿' : '未穿'}</span>
         <button type="button" class="avatar-chip" data-action="avatar-reset-all">全部对齐</button>
       </div>
-      <p class="tiny-note center avatar-note">素色背心 + 平角短裤是独立打底层；「打底」可以单独隐藏，衣橱单品会替换到对应位置。</p>
+      <p class="tiny-note center avatar-note">模特固定穿着白 Polo + 藏青百褶裙 + 白袜运动鞋；衣橱单品会按分类叠到对应位置，可拖拽、缩放、移位或隐藏。</p>
     </section>
     <div class="avatar-slots">${slots}</div>
     ${adjust}
     <section class="avatar-picker">
       <div class="avatar-picker-head">
-        <b>${CAT_LABEL[slot]}：拖到人台上</b>
+        <b>${CAT_LABEL[slot]}：拖到她身上</b>
         <button type="button" class="link-btn" data-action="avatar-remove" data-cat="${slot}" ${selectedId ? '' : 'disabled'}>隐藏这件</button>
       </div>
       <div class="avatar-options">${options}</div>
     </section>
-    <p class="tiny-note center">人台固定正面视角；衣服是单品抠图叠放的 2D 图层，重点看版型和叠穿搭配。</p>`;
+    <p class="tiny-note center">人体是 MakeHuman 写实模型，脸型为近似；固定正面视角。衣橱单品是透明底 2D 抠图图层，重点看版型和叠穿搭配。</p>`;
 }
 
 function disposeAvatarView() {
@@ -999,7 +996,17 @@ async function mountAvatarView() {
   try {
     const THREE = await import('./vendor/three.module.min.js');
     if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
-    const view = createAvatarView(THREE, canvas, {
+    const hf = await import('./js/humanforge.js');
+    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
+    if (!avatarHumanPkgPromise) {
+      avatarHumanPkgPromise = hf.loadHumanPackage('/vendor/human').catch((err) => {
+        avatarHumanPkgPromise = null;
+        throw err;
+      });
+    }
+    const humanPkg = await avatarHumanPkgPromise;
+    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
+    const view = await createAvatarView(THREE, hf, humanPkg, canvas, {
       items: state.items,
       selection: state.ui.avatar.selection,
       avatarState: state.ui.avatar,
@@ -1015,7 +1022,7 @@ async function mountAvatarView() {
     console.warn('avatar 3d', err);
     if (seq === avatarImportSeq) {
       const el = document.getElementById('avatarLoading');
-      if (el) el.textContent = '3D 人台没加载出来，刷新页面或换个浏览器试试';
+      if (el) el.textContent = '写实模特没加载出来，刷新页面或换个浏览器试试';
     }
   }
 }
@@ -1067,7 +1074,7 @@ function renderResult() {
           <button type="button" class="btn btn-outline ${saved ? 'is-done' : ''}" data-action="save-result">${icon(saved ? 'check' : 'book', 18)} ${saved ? '已在图鉴' : '存进图鉴'}</button>
         </div>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-result">${icon('check', 18)} 今天就穿这套</button>
-        <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 3D 试衣台试穿这套</button>
+        <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 3D 写实试衣试穿这套</button>
         <button type="button" class="btn btn-outline btn-block" data-action="open-tryon">${icon('sparkle', 18)} AI 试穿这套</button>
         <p class="tiny-note center">不喜欢某一件？点图片上的「换」。</p>
       </div>
@@ -1407,7 +1414,7 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.5</span></p>
+      <p class="about-title">一身 <span>v0.6</span></p>
       <p class="hint">现在这版是规则搭配：按温度、厚薄、场合，从你的衣橱里挑一套。还没接大模型，所以录入要手动选一下类别。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。记得保管好密码，偶尔「导出备份」。</p>
       <p class="tiny-note">下一步：今天吃什么 · 今晚怎么睡 · 生活小百科</p>
     </section>
@@ -1459,7 +1466,7 @@ document.addEventListener('drop', (e) => {
   e.preventDefault();
   zone.classList.remove('is-dragover');
   const id = e.dataTransfer?.getData('application/x-yishen-avatar-item') || e.dataTransfer?.getData('text/plain') || '';
-  if (id && wearAvatarItem(id)) toast('已经穿到人台上了');
+  if (id && wearAvatarItem(id)) toast('已经穿到她身上了');
 });
 
 document.addEventListener('submit', (e) => {
@@ -1710,17 +1717,6 @@ async function handleAction(action, el) {
       }
       render();
       break;
-    case 'avatar-base-toggle': {
-      const on = state.ui.avatar.showBase === false;
-      state.ui.avatar.showBase = on;
-      document.querySelectorAll('[data-action="avatar-base-toggle"]').forEach((btn) => {
-        btn.classList.toggle('is-on', on);
-        btn.setAttribute('aria-pressed', String(on));
-        const stateLabel = btn.querySelector('em');
-        if (stateLabel) stateLabel.textContent = on ? '开' : '关';
-      });
-      break;
-    }
     case 'avatar-nudge': {
       const av = state.ui.avatar;
       if (!avatarPicked(av.slot)) break;
