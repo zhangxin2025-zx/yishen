@@ -43,16 +43,19 @@ function shapeFor(cat, fill) {
       `;
     case 'outer':
       return `
-        <path d="M101 50 L55 76 L34 148 L70 166 L88 134 L88 318 L212 318 L212 134 L230 166 L266 148 L245 76 L199 50 L150 96 Z" fill="${fill}" stroke="#3b3328" stroke-opacity=".28" stroke-width="4" stroke-linejoin="round"/>
-        <path d="M150 96 V318" fill="none" stroke="${dark}" stroke-width="3"/>
-        <path d="M101 50 L150 96 L199 50" fill="none" stroke="${dark}" stroke-width="2" opacity=".7"/>
+        <path d="M101 50 L55 76 L34 148 L70 166 L88 134 L88 318 L139 318 L134 108 Z" fill="${fill}" stroke="#3b3328" stroke-opacity=".28" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M199 50 L245 76 L266 148 L230 166 L212 134 L212 318 L161 318 L166 108 Z" fill="${fill}" stroke="#3b3328" stroke-opacity=".28" stroke-width="4" stroke-linejoin="round"/>
+        <path d="M101 50 Q150 98 199 50" fill="none" stroke="${dark}" stroke-width="3" stroke-linecap="round"/>
+        <path d="M101 214 H128 M172 214 H199" fill="none" stroke="${dark}" stroke-width="3" stroke-linecap="round" opacity=".55"/>
       `;
     case 'shoes':
-      return `
-        <path d="M45 182 Q96 160 139 170 L207 214 Q244 230 252 254 Q252 276 226 277 L55 277 Q40 250 43 222 Z" fill="${fill}" stroke="#3b3328" stroke-opacity=".28" stroke-width="4" stroke-linejoin="round"/>
+      {
+        const one = `<path d="M45 182 Q96 160 139 170 L207 214 Q244 230 252 254 Q252 276 226 277 L55 277 Q40 250 43 222 Z" fill="${fill}" stroke="#3b3328" stroke-opacity=".28" stroke-width="4" stroke-linejoin="round"/>
         <path d="M45 258 H248" fill="none" stroke="${dark}" stroke-width="8" stroke-linecap="round" opacity=".55"/>
-        <path d="M120 177 L96 222" fill="none" stroke="${stroke}" stroke-width="3"/>
-      `;
+        <path d="M120 177 L96 222" fill="none" stroke="${stroke}" stroke-width="3"/>`;
+        return `<g transform="translate(105 235) scale(0.62) translate(-150 -220)">${one}</g>
+        <g transform="translate(195 235) scale(0.62) translate(-150 -220)">${one}</g>`;
+      }
     default: // accessory：包
       return `
         <path d="M96 150 H204 L222 294 Q150 318 78 294 Z" fill="${fill}" stroke="#3b3328" stroke-opacity=".28" stroke-width="4" stroke-linejoin="round"/>
@@ -64,16 +67,24 @@ function shapeFor(cat, fill) {
 
 export function svgPhoto(category, color) {
   const fill = HEX[color] || HEX['其他'];
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 360" width="300" height="360">
-  <defs>
-    <radialGradient id="g" cx="50%" cy="35%" r="80%">
-      <stop offset="0%" stop-color="#f4ecde"/>
-      <stop offset="100%" stop-color="#e5dbca"/>
-    </radialGradient>
-  </defs>
-  <rect width="300" height="360" fill="url(#g)"/>
-  <circle cx="150" cy="180" r="128" fill="#ffffff" opacity=".28"/>
-  <ellipse cx="150" cy="322" rx="78" ry="11" fill="#6b5638" opacity=".12"/>
+  // 透明底，并把图形裁紧到画面里，这样它既适合当缩略图，也适合直接按肩 / 腰 / 腿对齐到人台上。
+  const boxes = {
+    top: [40, 62, 220, 250],
+    bottom: [78, 48, 144, 268],
+    dress: [56, 46, 188, 294],
+    outer: [34, 50, 232, 268],
+    shoes: [38, 196, 222, 80],
+    accessory: [78, 86, 144, 232],
+  };
+  const [bx, by, bw, bh] = boxes[category] || boxes.accessory;
+  const aspect = 300 / 360;
+  let vw = bw * 1.12;
+  let vh = bh * 1.12;
+  if (vw / vh < aspect) vw = vh * aspect;
+  else vh = vw / aspect;
+  const vx = bx + bw / 2 - vw / 2;
+  const vy = by + bh / 2 - vh / 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vx.toFixed(2)} ${vy.toFixed(2)} ${vw.toFixed(2)} ${vh.toFixed(2)}" width="300" height="360">
   ${shapeFor(category, fill)}
 </svg>`;
   return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
@@ -103,9 +114,9 @@ const BASE = [
   { code: 21, name: '白色小白鞋', category: 'shoes', color: '白色', warmth: 2, occasions: ['日常', '通勤'] },
   { code: 22, name: '棕色乐福鞋', category: 'shoes', color: '棕色', warmth: 2, occasions: ['通勤', '面试'] },
   { code: 23, name: '黑色短靴', category: 'shoes', color: '黑色', warmth: 4, occasions: ['约会', '通勤'] },
-  { code: 24, name: '灰色围巾', category: 'accessory', color: '灰色', warmth: 4, occasions: ['日常', '通勤'] },
-  { code: 25, name: '棕色托特包', category: 'accessory', color: '棕色', warmth: 2, occasions: ['通勤', '面试'] },
-  { code: 26, name: '蓝色棒球帽', category: 'accessory', color: '蓝色', warmth: 1, occasions: ['日常', '运动'] },
+  { code: 24, name: '灰色托特包', category: 'accessory', color: '灰色', warmth: 4, occasions: ['日常', '通勤'] },
+  { code: 25, name: '棕色斜挎包', category: 'accessory', color: '棕色', warmth: 2, occasions: ['通勤', '面试'] },
+  { code: 26, name: '蓝色手提包', category: 'accessory', color: '蓝色', warmth: 1, occasions: ['日常', '运动'] },
 ];
 
 export function makeSampleItems(prefix = 'smp') {
