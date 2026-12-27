@@ -7,6 +7,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { execFile } from 'node:child_process';
 import { CATS, COLORS, SCENES } from './js/logic.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -121,6 +122,28 @@ try {
     if (Number.isFinite(Number(c.dailyLimit))) AI_CONFIG.dailyLimit = Number(c.dailyLimit);
   }
 } catch (err) { console.warn('load official ai config failed', err.message); }
+
+// qwen-image-2.1-pro 图生图对白底照片经常只回一个「没有真实 alpha」的 RGBA 图。
+// 本地 rembg 只对模型已经分离出来的衣物图做蒙版（不是原图，所以不会把人留下），再裁成 900px WebP。
+const REMBG_PYTHON = String(process.env.YISHEN_REMBG_PYTHON || '/opt/yishen-rembg-venv/bin/python');
+const REMBG_SCRIPT = path.join(ROOT, 'tools', 'remove-bg.py');
+function localMatte(dataUrl) {
+  if (!fs.existsSync(REMBG_PYTHON) || !fs.existsSync(REMBG_SCRIPT)) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const child = execFile(REMBG_PYTHON, [REMBG_SCRIPT], {
+      timeout: 120000,
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: 'utf8',
+    }, (err, stdout, stderr) => {
+      if (err) { reject(new Error(String(stderr || err.message).slice(0, 300))); return; }
+      const s = String(stdout || '').trim();
+      if (!/^data:image\/webp;base64,/.test(s)) { reject(new Error('rembg returned no webp')); return; }
+      resolve(s);
+    });
+    child.stdin.end(JSON.stringify({ image: dataUrl }), 'utf8');
+    child.stdin.on('error', () => {});
+  });
+}
 
 // 长的 AI 调用可能超过 Cloudflare/Safari 的单请求时限。请求虽然断了，服务端还在算；
 // 把 jobId 的结果暂存在内存里供前端通过短请求取回，避免用户看到「连不上服务器」。
@@ -1148,8 +1171,15 @@ async function handleApi(req, res, url) {
     const b64 = data?.data?.[0]?.b64_json;
     if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
     if (!aiCfg.own) aiCharge(auth.user.id, 'cutout');
+    let outImage = `data:image/png;base64,${b64}`;
+    try {
+      const matted = await localMatte(outImage);
+      if (matted) outImage = matted;
+    } catch (err) {
+      console.warn('[rembg]', String(err.message || err).slice(0, 200));
+    }
     audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
-    const payload = { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining };
+    const payload = { image: outImage, remaining: aiStatus(auth.user.id).remaining };
     if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
     return sendJson(req, res, 200, payload);
   }
