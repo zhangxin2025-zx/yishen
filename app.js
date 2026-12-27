@@ -18,7 +18,7 @@ import {
 } from './js/logic.js';
 import { makeSampleItems } from './js/sample.js';
 import { icon } from './js/icons.js';
-import { createAvatarView } from './js/avatar3d.js';
+import { createAvatarView, AVATAR_OUTFITS } from './js/avatar3d.js';
 
 const app = document.getElementById('app');
 const ROUTES = ['today', 'closet', 'avatar', 'looks', 'me', 'settings', 'admin'];
@@ -43,7 +43,7 @@ const state = {
     adminLoading: false,
     aiStatus: null,
     myAiConfig: null,
-    avatar: { selection: {}, slot: 'top', yaw: -0.35 },
+    avatar: { outfit: 'sport', yaw: -0.35 },
     aiBusy: '',
     aiFilled: false,
     tryon: null,
@@ -66,6 +66,7 @@ const state = {
 const aiEnriching = new Set();
 let avatarView = null;
 let avatarImportSeq = 0;
+let avatarHumanPkgPromise = null;
 
 /* ---------- 小工具 ---------- */
 
@@ -153,7 +154,7 @@ function dropAuth() {
   state.ui.tryon = null;
   state.ui.aiBusy = '';
   state.ui.aiStatus = null;
-  state.ui.avatar = { selection: {}, slot: 'top', yaw: -0.35 };
+  state.ui.avatar = { outfit: 'sport', yaw: -0.35 };
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.bootError = '';
@@ -856,28 +857,7 @@ function renderEditor() {
 
 /* ---------- 3D 试衣间 ---------- */
 
-function avatarPicked(cat) {
-  const id = state.ui.avatar.selection[cat];
-  return state.items.find((it) => it.id === id && it.category === cat && !it.aiPending);
-}
-
-function seedAvatarFromResult() {
-  const ids = state.ui.result?.itemIds || [];
-  if (!ids.length) return;
-  const sel = {};
-  for (const it of itemsByIds(ids)) {
-    if (!it || it.aiPending || !CAT_LABEL[it.category]) continue;
-    if (it.category === 'accessory') { if (!sel.accessory) sel.accessory = it.id; continue; }
-    if (!sel[it.category]) sel[it.category] = it.id;
-  }
-  if (sel.dress) { delete sel.top; delete sel.bottom; }
-  state.ui.avatar.selection = sel;
-  state.ui.avatar.slot = sel.top ? 'top' : sel.dress ? 'dress' : sel.outer ? 'outer' : sel.bottom ? 'bottom' : sel.shoes ? 'shoes' : 'accessory';
-  state.ui.avatar.yaw = -0.35;
-}
-
 function openAvatarFromResult() {
-  if (state.ui.result) seedAvatarFromResult();
   state.ui.screen = null;
   state.ui.result = null;
   state.route = 'avatar';
@@ -887,41 +867,20 @@ function openAvatarFromResult() {
 
 function renderAvatar() {
   const av = state.ui.avatar;
-  const ready = state.items.filter((it) => it.category && !it.aiPending);
-  const head = `<header class="page-head">
-    <p class="kicker">3D FITTING ROOM</p>
-    <h1>3D 小人</h1>
-    <p class="page-sub">点分类、挑衣橱里的衣服给小人换上；左右拖一拖，转一圈看看。</p>
-  </header>`;
-  if (!ready.length) {
-    return `${head}<div class="empty"><div class="empty-icon">${icon('user', 40)}</div><h3>还没有可以给小人穿的衣服</h3><p>先去衣橱添加几件，再回来给 TA 换装。</p><a class="btn btn-primary btn-lg" href="#/closet">${icon('hanger', 18)} 去衣橱加衣服</a></div>`;
-  }
-
-  const slot = CAT_LABEL[av.slot] ? av.slot : 'top';
-  const slots = CATS.map((c) => {
-    const it = avatarPicked(c.id);
-    return `<button type="button" class="avatar-slot ${slot === c.id ? 'is-active' : ''} ${it ? 'is-filled' : ''}" data-action="avatar-slot" data-cat="${c.id}">
-      <span class="avatar-slot-thumb">${it?.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 18)}</span>
-      <span class="avatar-slot-text"><small>${c.label}</small><b>${it ? esc(it.name) : '未穿'}</b></span>
-    </button>`;
-  }).join('');
-
-  const pool = state.items
-    .filter((it) => it.category === slot && !it.aiPending)
-    .sort((a, b) => (Number(a.code) || 0) - (Number(b.code) || 0));
-  const selectedId = av.selection[slot] || '';
-  const options = pool.length
-    ? pool.map((it) => `<button type="button" class="avatar-option ${selectedId === it.id ? 'is-active' : ''}" data-action="avatar-item" data-id="${esc(it.id)}">
-        <span class="avatar-option-thumb">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 24)}</span>
-        <b>${esc(it.name)}</b><small>${esc(it.color || '')}</small>
-      </button>`).join('')
-    : `<p class="hint avatar-empty">这一栏还没有单品。<a href="#/closet" class="link-btn">去衣橱添一件 →</a></p>`;
-
-  return `${head}
+  const current = AVATAR_OUTFITS.find((o) => o.id === av.outfit) || AVATAR_OUTFITS[0];
+  const outfitBtns = AVATAR_OUTFITS.map((o) => `<button type="button" class="avatar-outfit ${current.id === o.id ? 'is-active' : ''}" data-action="avatar-outfit" data-id="${o.id}">
+      <span class="avatar-outfit-thumb"><img src="./vendor/human/${esc(o.preview)}" alt="" loading="lazy"></span>
+      <span class="avatar-outfit-text"><b>${esc(o.label)}</b><small>${esc(o.desc)}</small></span>
+    </button>`).join('');
+  return `<header class="page-head">
+      <p class="kicker">3D FITTING ROOM</p>
+      <h1>3D 真人</h1>
+      <p class="page-sub">真人比例的 3D 模特。点下面样衣换一套，左右拖一拖，转一圈看看。</p>
+    </header>
     <section class="avatar-card">
       <div class="avatar-stage">
-        <canvas id="avatarCanvas" aria-label="可以拖着旋转的 3D 穿衣小人"></canvas>
-        <div class="avatar-loading" id="avatarLoading">正在摆好 3D 小人…</div>
+        <canvas id="avatarCanvas" aria-label="可以拖着旋转的 3D 真人模特"></canvas>
+        <div class="avatar-loading" id="avatarLoading">正在穿好 3D 真人…</div>
         <div class="avatar-turns">
           <button type="button" class="avatar-turn" data-action="avatar-turn" data-dir="-1" aria-label="向左转">${icon('arrow-left', 16)}</button>
           <button type="button" class="avatar-turn" data-action="avatar-reset" aria-label="回到正面">${icon('refresh', 16)}</button>
@@ -929,17 +888,12 @@ function renderAvatar() {
         </div>
         <span class="avatar-drag-hint">${icon('swap', 12)} 拖动旋转</span>
       </div>
-      <p class="tiny-note center avatar-note">3D 小人按单品的类别和颜色来穿，配饰用透明底图示意。</p>
+      <p class="tiny-note center avatar-note">真人比例模特来自 MakeHuman（CC0）。这版先用 5 套内置样衣，你衣橱单品的 3D 版型还在接入。</p>
     </section>
-    <div class="avatar-slots">${slots}</div>
     <section class="avatar-picker">
-      <div class="avatar-picker-head">
-        <b>给小人穿${CAT_LABEL[slot]}</b>
-        <button type="button" class="link-btn" data-action="avatar-remove" data-cat="${slot}" ${selectedId ? '' : 'disabled'}>不穿这件</button>
-      </div>
-      <div class="avatar-options">${options}</div>
-    </section>
-    <p class="tiny-note center">选好的衣服会一直留在小人身上；换分类可以继续搭配。</p>`;
+      <div class="avatar-picker-head"><b>给 TA 换一套</b><span class="avatar-picked">当前：${esc(current.label)}</span></div>
+      <div class="avatar-outfits">${outfitBtns}</div>
+    </section>`;
 }
 
 function disposeAvatarView() {
@@ -950,18 +904,37 @@ function disposeAvatarView() {
   }
 }
 
+function getAvatarHumanPackage(hf) {
+  if (!avatarHumanPkgPromise) {
+    const base = new URL('./vendor/human/', import.meta.url).href.replace(/\/$/, '');
+    avatarHumanPkgPromise = hf.loadHumanPackage(base).catch((err) => {
+      avatarHumanPkgPromise = null;
+      throw err;
+    });
+  }
+  return avatarHumanPkgPromise;
+}
+
 async function mountAvatarView() {
   const canvas = document.getElementById('avatarCanvas');
   if (!canvas || (avatarView && avatarView.canvas === canvas)) return;
   const seq = ++avatarImportSeq;
   try {
-    const THREE = await import('./vendor/three.module.min.js');
+    const [THREE, hf] = await Promise.all([
+      import('./vendor/three.module.min.js'),
+      import('./js/humanforge.js'),
+    ]);
     if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
-    avatarView = createAvatarView(THREE, canvas, {
-      items: state.items,
-      selection: state.ui.avatar.selection,
+    const humanPkg = await getAvatarHumanPackage(hf);
+    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
+    const view = await createAvatarView(THREE, hf, humanPkg, canvas, {
       avatarState: state.ui.avatar,
     });
+    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) {
+      try { view.dispose(); } catch {}
+      return;
+    }
+    avatarView = view;
     document.getElementById('avatarLoading')?.remove();
     canvas.classList.add('is-ready');
   } catch (err) {
@@ -1020,7 +993,7 @@ function renderResult() {
           <button type="button" class="btn btn-outline ${saved ? 'is-done' : ''}" data-action="save-result">${icon(saved ? 'check' : 'book', 18)} ${saved ? '已在图鉴' : '存进图鉴'}</button>
         </div>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-result">${icon('check', 18)} 今天就穿这套</button>
-        <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 3D 小人试穿这套</button>
+        <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 去 3D 真人试衣间</button>
         <button type="button" class="btn btn-outline btn-block" data-action="open-tryon">${icon('sparkle', 18)} AI 试穿这套</button>
         <p class="tiny-note center">不喜欢某一件？点图片上的「换」。</p>
       </div>
@@ -1614,23 +1587,8 @@ async function handleAction(action, el) {
     case 'open-avatar':
       openAvatarFromResult();
       break;
-    case 'avatar-slot':
-      state.ui.avatar.slot = el.dataset.cat || 'top';
-      render();
-      break;
-    case 'avatar-item': {
-      const it = state.items.find((x) => x.id === el.dataset.id && !x.aiPending);
-      if (!it) break;
-      const sel = state.ui.avatar.selection;
-      sel[it.category] = it.id;
-      state.ui.avatar.slot = it.category;
-      if (it.category === 'dress') { delete sel.top; delete sel.bottom; }
-      if (it.category === 'top' || it.category === 'bottom') delete sel.dress;
-      render();
-      break;
-    }
-    case 'avatar-remove':
-      delete state.ui.avatar.selection[el.dataset.cat || state.ui.avatar.slot];
+    case 'avatar-outfit':
+      if (AVATAR_OUTFITS.some((o) => o.id === el.dataset.id)) state.ui.avatar.outfit = el.dataset.id;
       render();
       break;
     case 'avatar-turn':
