@@ -6,10 +6,13 @@ const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function launchChrome({ port = 9333, profile = '/tmp/ys-e2e-profile', width = 390, height = 844 } = {}) {
+export async function launchChrome({ port = 9333, profile = '/tmp/ys-e2e-profile', width = 390, height = 844, webgl = false } = {}) {
   fs.rmSync(profile, { recursive: true, force: true });
+  const glFlags = webgl
+    ? ['--use-angle=swiftshader', '--enable-unsafe-swiftshader']
+    : ['--disable-gpu'];
   const child = spawn(CHROME, [
-    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-crash-reporter', '--disable-breakpad',
+    '--headless=new', '--no-sandbox', ...glFlags, '--disable-crash-reporter', '--disable-breakpad',
     '--hide-scrollbars', '--no-first-run', '--remote-allow-origins=*',
     `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
     `--window-size=${width},${height}`, 'about:blank',

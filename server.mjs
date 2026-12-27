@@ -1275,7 +1275,7 @@ async function handleApi(req, res, url) {
 
 function isAllowedStatic(rel) {
   if (rel === '/index.html' || rel === '/app.js' || rel === '/styles.css' || rel === '/manifest.webmanifest' || rel === '/sw.js' || rel === '/.nojekyll') return true;
-  return rel.startsWith('/js/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/');
+  return rel.startsWith('/js/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/') || rel === '/vendor/three.module.min.js';
 }
 
 function serveStatic(req, res, url) {
