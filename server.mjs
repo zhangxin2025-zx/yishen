@@ -122,6 +122,27 @@ try {
   }
 } catch (err) { console.warn('load official ai config failed', err.message); }
 
+// 长的 AI 调用可能超过 Cloudflare/Safari 的单请求时限。请求虽然断了，服务端还在算；
+// 把 jobId 的结果暂存在内存里供前端通过短请求取回，避免用户看到「连不上服务器」。
+const AI_JOBS = new Map();
+function putAiJob(userId, id, value) {
+  const key = userId + ':' + id;
+  AI_JOBS.delete(key);
+  AI_JOBS.set(key, { ...value, at: now() });
+  for (const [k, v] of AI_JOBS) if (now() - v.at > 15 * 60 * 1000) AI_JOBS.delete(k);
+  while (AI_JOBS.size > 12) AI_JOBS.delete(AI_JOBS.keys().next().value);
+}
+function getAiJob(userId, id) {
+  const v = AI_JOBS.get(userId + ':' + id);
+  if (!v) return null;
+  const { at, ...rest } = v;
+  return rest;
+}
+function aiJobIdFromBody(body) {
+  const id = typeof body?.jobId === 'string' ? body.jobId : '';
+  return /^[A-Za-z0-9_-]{16,80}$/.test(id) ? id : '';
+}
+
 const CAT_IDS = new Set(CATS.map((c) => c.id));
 const COLOR_SET = new Set(COLORS);
 const SCENE_SET = new Set(SCENES);
@@ -1030,6 +1051,13 @@ async function handleApi(req, res, url) {
     return sendJson(req, res, 200, aiStatus(auth.user.id));
   }
 
+  const aiJobMatch = p.match(/^\/api\/ai\/jobs\/([A-Za-z0-9_-]{16,80})$/);
+  if (m === 'GET' && aiJobMatch) {
+    const j = getAiJob(auth.user.id, aiJobMatch[1]);
+    if (!j) throw bad('这个 AI 结果已经过期或不存在，请重新试一次', 404);
+    return sendJson(req, res, 200, j);
+  }
+
   if (m === 'GET' && p === '/api/ai/config') {
     const row = ownAiRow(auth.user.id);
     return sendJson(req, res, 200, row ? {
@@ -1097,6 +1125,8 @@ async function handleApi(req, res, url) {
     const aiCfg = aiConfigFor(auth.user.id);
     if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
+    const jobId = aiJobIdFromBody(body);
+    if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
     const image = typeof body.image === 'string' ? body.image : '';
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
     if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
@@ -1116,13 +1146,17 @@ async function handleApi(req, res, url) {
     if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
     if (!aiCfg.own) aiCharge(auth.user.id, 'cutout');
     audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
-    return sendJson(req, res, 200, { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining });
+    const payload = { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining };
+    if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
+    return sendJson(req, res, 200, payload);
   }
 
   if (m === 'POST' && p === '/api/ai/tryon') {
     const aiCfg = aiConfigFor(auth.user.id);
     if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
+    const jobId = aiJobIdFromBody(body);
+    if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
     const person = typeof body.person === 'string' ? body.person : '';
     const ids = Array.isArray(body.itemIds) ? body.itemIds.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 8) : [];
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(person)) throw bad('先上传一张你的全身照');
@@ -1156,7 +1190,9 @@ async function handleApi(req, res, url) {
     if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
     if (!aiCfg.own) aiCharge(auth.user.id, 'tryon');
     audit(auth.user.id, 'ai.tryon', `${ids.length} 件`, req);
-    return sendJson(req, res, 200, { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining });
+    const payload = { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining };
+    if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
+    return sendJson(req, res, 200, payload);
   }
 
   /* ===== 管理员后台 ===== */
@@ -1268,6 +1304,7 @@ const server = http.createServer(async (req, res) => {
     const status = err instanceof HttpError ? err.status : 500;
     if (status >= 500) console.error('[api]', req.method, url.pathname, err);
     const message = err instanceof HttpError ? err.message : '服务器出了点问题，稍后再试';
+    if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'error', statusCode: status, message });
     if (url.pathname.startsWith('/api/')) {
       sendJson(req, res, status, { message });
     } else {

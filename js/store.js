@@ -80,8 +80,52 @@ export const setUserDisabled = (id, disabled) =>
 // 官方 AI 模型（服务端统一调用，浏览器只传图片、拿结果）。
 export const getAiStatus = () => apiRequest('/api/ai/status');
 export const aiRecognize = (image) => apiRequest('/api/ai/recognize', { method: 'POST', body: { image } });
-export const aiCutout = (image, name = '') => apiRequest('/api/ai/cutout', { method: 'POST', body: { image, name } });
-export const aiTryon = (person, itemIds, garments = []) => apiRequest('/api/ai/tryon', { method: 'POST', body: { person, itemIds, garments } });
+
+// 抠图 / 试穿可能要 60–90 秒，Cloudflare/Safari 会在结果出来前掐断长请求。
+// 每次调用都带一个 jobId：请求断了不影响服务端继续算；前端用短请求把结果取回来。
+function makeJobId() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function pollAiJob(jobId) {
+  const started = Date.now();
+  let missingSince = 0;
+  while (Date.now() - started < 5 * 60 * 1000) {
+    await wait(1200);
+    let j;
+    try {
+      j = await apiRequest('/api/ai/jobs/' + jobId);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        if (!missingSince) missingSince = Date.now();
+        if (Date.now() - missingSince > 20000) return null;
+        continue;
+      }
+      if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) continue;
+      throw err;
+    }
+    if (j.status === 'done') return j;
+    if (j.status === 'error') throw new ApiError(j.statusCode || 502, j.message || 'AI 处理失败');
+  }
+  return null;
+}
+
+async function aiPostWithRecovery(path, body) {
+  const jobId = makeJobId();
+  try {
+    return await apiRequest(path, { method: 'POST', body: { ...body, jobId } });
+  } catch (err) {
+    if (!(err instanceof ApiError) || !(err.status === 0 || err.status >= 500)) throw err;
+    const recovered = await pollAiJob(jobId);
+    if (recovered) return { image: recovered.image, remaining: recovered.remaining };
+    throw err;
+  }
+}
+
+export const aiCutout = (image, name = '') => aiPostWithRecovery('/api/ai/cutout', { image, name });
+export const aiTryon = (person, itemIds, garments = []) => aiPostWithRecovery('/api/ai/tryon', { person, itemIds, garments });
 
 export const getMyAiConfig = () => apiRequest('/api/ai/config');
 export const saveMyAiConfig = (config) => apiRequest('/api/ai/config', { method: 'PUT', body: config });
