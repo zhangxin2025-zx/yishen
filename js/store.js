@@ -156,7 +156,8 @@ async function aiPostWithRecovery(path, body) {
 
 export const aiCutout = (image, name = '') => aiPostWithRecovery('/api/ai/cutout', { image, name });
 export const aiTryon = (person, itemIds, garments = [], { modelId = '', force = false } = {}) =>
-  aiPostWithRecovery('/api/ai/tryon', { person, itemIds, garments, modelId, force: !!force });
+  // 虚拟模特的成图由 /api/ai/renders/<key> 短地址加载，不再让几 MB 的 data URI 跟着 JSON 回来。
+  aiPostWithRecovery('/api/ai/tryon', { person, itemIds, garments, modelId, force: !!force, omitImage: true });
 
 export const getMyAiConfig = () => apiRequest('/api/ai/config');
 export const saveMyAiConfig = (config) => apiRequest('/api/ai/config', { method: 'PUT', body: config });

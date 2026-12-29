@@ -96,10 +96,14 @@ try {
   for (let i = 0; i < 60; i++) {
     st = await c.evaluate('fetch("/api/state").then(r => r.json())');
     mine = st.items.find((it) => it.name === '米色单排三扣羊毛大衣');
-    if (mine && !mine.aiPending && mine.photo.startsWith('data:image/webp')) break;
+    if (mine && !mine.aiPending && /^\/api\/photos\/[a-f0-9]{64}$/.test(mine.photo || '')) break;
     await sleep(250);
   }
-  ok('一次保存成功，后台只补抠图并换成透明底 WebP', !!mine && !mine.aiPending && mine.category === 'outer' && mine.color === '米色' && Number(mine.warmth) === 4 && mine.occasions.includes('面试') && mine.photo.startsWith('data:image/webp'), JSON.stringify(mine && { name: mine.name, category: mine.category, photo: mine.photo.slice(0, 24), pending: mine.aiPending }));
+  const savedPhoto = mine && mine.photo
+    ? await c.evaluate(`fetch(${JSON.stringify(mine.photo)}).then(async r => ({ ct: r.headers.get('content-type'), len: (await r.arrayBuffer()).byteLength }))`)
+    : { ct: '', len: 0 };
+  const rawState = await c.evaluate('fetch("/api/state").then(r => r.text())');
+  ok('一次保存成功，后台只补抠图并换成透明底 WebP', !!mine && !mine.aiPending && mine.category === 'outer' && mine.color === '米色' && Number(mine.warmth) === 4 && mine.occasions.includes('面试') && /^\/api\/photos\/[a-f0-9]{64}$/.test(mine.photo || '') && savedPhoto.ct === 'image/webp' && !rawState.includes('data:image'), JSON.stringify(mine && { name: mine.name, category: mine.category, photo: mine.photo.slice(0, 24), pending: mine.aiPending, ...savedPhoto, stateHasDataUri: rawState.includes('data:image') }));
   ok('保存后没有重复识别，只调用 1 次识别 + 1 次抠图', recognizeCalls === 1 && cutoutCalls === 1, `recognize=${recognizeCalls}, cutout=${cutoutCalls}`);
   ok('自建单品创建后拿到稳定编号，不再是 No.0', !!mine && Number(mine.code) > 0, JSON.stringify({ code: mine && mine.code }));
 
@@ -109,6 +113,12 @@ try {
   const href = await c.evaluate(`document.querySelector('.ai-search a')?.href || ''`);
   const decoded = decodeURIComponent(href);
   ok('淘宝搜同款关键词不重复颜色', decoded.includes('米色单排三扣羊毛大衣') && !decoded.includes('米色米色'), decoded);
+  // E1：编辑已保存的单品时，原图是 /api/photos/... 地址；手动重新识别仍要能按需取图，不能把 data URI 写回 state。
+  await c.evaluate(`document.querySelector('.ai-manual').open = true`);
+  await c.evaluate(`document.querySelector('[data-action="ai-recognize"]').click()`);
+  await c.waitFor(`document.querySelector('[data-action="ai-recognize"]')?.textContent.includes('重新识别') && !document.querySelector('[data-action="ai-recognize"]')?.disabled`, { timeout: 15000 });
+  const edited = await c.evaluate(`(async () => ({ preview: document.querySelector('.photo-preview img')?.getAttribute('src') || '', stateText: await fetch('/api/state').then(r => r.text()) }))()`);
+  ok('编辑旧单品可重新识别，原图仍是独立地址且 state 没有 data URI', recognizeCalls === 2 && /^\/api\/photos\/[a-f0-9]{64}$/.test(edited.preview) && !edited.stateText.includes('data:image'), JSON.stringify({ recognizeCalls, preview: edited.preview.slice(0, 24) }));
   await c.evaluate(`document.querySelector('[data-action="close-screen"]').click()`);
   await c.waitFor('!document.querySelector(".screen")', { timeout: 8000 });
   ok('无 JS 运行时错误', c.errors.length === 0, JSON.stringify(c.errors.slice(0, 3)));

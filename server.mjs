@@ -1,4 +1,4 @@
-// 一身 v0.7 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
+// 一身 v0.8 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.7';
+const VERSION = 'v0.8';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
@@ -80,6 +80,18 @@ DB.exec(`
     data TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL
+  );
+
+  -- 单品原图独立存储：state JSON 里只保留 /api/photos/<sha256> 引用，避免大图反复进 JSON。
+  CREATE TABLE IF NOT EXISTS item_photos (
+    user_id TEXT,
+    hash TEXT,
+    mime TEXT,
+    data BLOB,
+    size INTEGER,
+    created_at INTEGER,
+    PRIMARY KEY (user_id, hash),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
   CREATE TABLE IF NOT EXISTS audit_logs (
@@ -803,6 +815,98 @@ function normalizeItemCodes(items) {
   return items;
 }
 
+/* ---------- 单品原图：独立 BLOB 存储，按内容寻址 ---------- */
+
+const PHOTO_URL_RE = /^\/api\/photos\/([a-f0-9]{64})$/;
+const PHOTO_HASH_RE = /^[a-f0-9]{64}$/;
+
+function photoHashFromUrl(value) {
+  const m = PHOTO_URL_RE.exec(typeof value === 'string' ? value : '');
+  return m ? m[1] : '';
+}
+
+function photoUrl(hash) {
+  return '/api/photos/' + hash;
+}
+
+// 把 data:image/... 解析成真实 MIME 和原始字节。支持 base64 与百分号编码（示例 SVG 用后者）。
+// 返回 null 表示格式不合法；迁移遇到这种旧数据会清空照片而不是把 data URI 留在 state 里。
+function decodePhotoDataUri(value) {
+  if (typeof value !== 'string' || !value.startsWith('data:')) return null;
+  const comma = value.indexOf(',');
+  if (comma < 0) return null;
+  const meta = value.slice(5, comma);
+  const payload = value.slice(comma + 1);
+  const segs = meta.split(';');
+  const mime = String(segs.shift() || '').trim().toLowerCase();
+  if (!/^image\/[a-z0-9][a-z0-9.+-]*$/.test(mime)) return null;
+  const isBase64 = segs.some((s) => s.trim().toLowerCase() === 'base64');
+  let data;
+  if (isBase64) {
+    const clean = payload.replace(/\s+/g, '');
+    if (!clean || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+    if (clean.length % 4 === 1) return null;
+    if (clean.includes('=') && clean.length % 4 !== 0) return null;
+    const padded = clean.length % 4 === 0 ? clean : clean + '='.repeat(4 - (clean.length % 4));
+    data = Buffer.from(padded, 'base64');
+  } else {
+    let text;
+    try { text = decodeURIComponent(payload); } catch { return null; }
+    data = Buffer.from(text, 'utf8');
+  }
+  if (!data || !data.length) return null;
+  return { mime, data };
+}
+
+function insertPhotoBytes(userId, mime, data) {
+  const hash = crypto.createHash('sha256').update(data).digest('hex');
+  DB.prepare(
+    `INSERT OR IGNORE INTO item_photos (user_id, hash, mime, data, size, created_at) VALUES (?,?,?,?,?,?)`,
+  ).run(userId, hash, mime, data, data.length, now());
+  return photoUrl(hash);
+}
+
+function storePhotoFromDataUri(userId, dataUri) {
+  const parsed = decodePhotoDataUri(dataUri);
+  if (!parsed) throw bad('照片格式不对');
+  return insertPhotoBytes(userId, parsed.mime, parsed.data);
+}
+
+// 写入前解析单品 photo：data URI 入库并返回 URL；已有 URL 必须属于当前用户。
+function resolveItemPhoto(userId, photo) {
+  if (!photo) return '';
+  if (photo.startsWith('data:image/')) return storePhotoFromDataUri(userId, photo);
+  const hash = photoHashFromUrl(photo);
+  if (!hash) throw bad('照片格式不对');
+  const row = DB.prepare('SELECT 1 AS ok FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash);
+  if (!row) throw bad('这张照片不存在或不属于当前账号', 400);
+  return photo;
+}
+
+function resolveItemPhotos(userId, items) {
+  // 先校验所有已存 URL 的归属（不写库），全部通过后再解码入库，避免半途失败留下脏数据。
+  for (const item of items) {
+    const hash = photoHashFromUrl(item.photo);
+    if (hash && !DB.prepare('SELECT 1 AS ok FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash)) {
+      throw bad('这张照片不存在或不属于当前账号', 400);
+    }
+  }
+  for (const item of items) {
+    if (item.photo.startsWith('data:image/')) item.photo = storePhotoFromDataUri(userId, item.photo);
+  }
+  return items;
+}
+
+// 服务端内部需要把独立存的原图重新交给 AI 时用；结果只进入本次上游请求，不写回 state。
+function storedPhotoDataUri(userId, photo) {
+  if (typeof photo === 'string' && photo.startsWith('data:image/')) return photo;
+  const hash = photoHashFromUrl(photo);
+  if (!hash) return '';
+  const row = DB.prepare('SELECT mime, data FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash);
+  if (!row) return '';
+  return `data:${row.mime};base64,${Buffer.from(row.data).toString('base64')}`;
+}
+
 function sanitizeItem(input) {
   if (!input || typeof input !== 'object') throw bad('单品数据不对');
   const id = cleanText(input.id, 100);
@@ -815,7 +919,7 @@ function sanitizeItem(input) {
   if (!Number.isInteger(warmth) || warmth < 1 || warmth > 5) throw bad('厚薄档位不对');
   const photo = typeof input.photo === 'string' ? input.photo : '';
   if (photo.length > MAX_PHOTO) throw bad('这张照片太大了', 413);
-  if (photo && !/^data:image\//.test(photo)) throw bad('照片格式不对');
+  if (photo && !/^data:image\//.test(photo) && !PHOTO_URL_RE.test(photo)) throw bad('照片格式不对');
   const occasions = Array.isArray(input.occasions) ? [...new Set(input.occasions.filter((x) => SCENE_SET.has(x)))] : [];
   return {
     id,
@@ -966,12 +1070,81 @@ function readState(userId) {
   }
 }
 
+// 只保留当前 state 里仍被 items[].photo 引用的图片；删单品/移示例/清空/导入覆盖后旧图自动释放。
+// 逐行删除而不是 NOT IN (?,?,...)：衣橱最多 2000 件，避免超过 SQLite 绑定变量上限。
+function pruneUnreferencedPhotos(userId, state) {
+  const keep = new Set();
+  for (const item of Array.isArray(state?.items) ? state.items : []) {
+    const hash = photoHashFromUrl(item?.photo);
+    if (hash) keep.add(hash);
+  }
+  const existing = DB.prepare('SELECT hash FROM item_photos WHERE user_id = ?').all(userId);
+  const del = DB.prepare('DELETE FROM item_photos WHERE user_id = ? AND hash = ?');
+  for (const row of existing) {
+    if (!keep.has(row.hash)) del.run(userId, row.hash);
+  }
+}
+
 function writeState(userId, state) {
-  DB.prepare(
-    `INSERT INTO states (user_id, data, version, updated_at) VALUES (?,?,1,?)
-     ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, version = version + 1, updated_at = excluded.updated_at`,
-  ).run(userId, JSON.stringify(state), now());
+  DB.exec('BEGIN IMMEDIATE');
+  try {
+    DB.prepare(
+      `INSERT INTO states (user_id, data, version, updated_at) VALUES (?,?,1,?)
+       ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, version = version + 1, updated_at = excluded.updated_at`,
+    ).run(userId, JSON.stringify(state), now());
+    pruneUnreferencedPhotos(userId, state);
+    DB.exec('COMMIT');
+  } catch (err) {
+    DB.exec('ROLLBACK');
+    throw err;
+  }
   return state;
+}
+
+// 启动迁移：把旧 state JSON 里的 data:image 原图入库并替换为 URL。先插图、再写回 state，
+// 整体在同一事务里，进程中途退出会回滚，不会出现「state 还是 data URI」或「图已换 URL 但 BLOB 丢了」。
+// 幂等：再次启动时 state 里已没有 data:image，不会改动任何账号的 version。
+function migrateItemPhotos() {
+  const rows = DB.prepare('SELECT user_id, data FROM states').all();
+  let migratedPhotos = 0;
+  let migratedUsers = 0;
+  let droppedPhotos = 0;
+  DB.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      let state;
+      try { state = JSON.parse(row.data); } catch { continue; }
+      if (!state || !Array.isArray(state.items)) continue;
+      let changed = false;
+      for (const item of state.items) {
+        if (!item || typeof item.photo !== 'string' || !item.photo.startsWith('data:image/')) continue;
+        const parsed = decodePhotoDataUri(item.photo);
+        if (!parsed) {
+          // 无法解码的旧照片留着只会让 state 继续膨胀，也无法展示；清空并计数（日志不输出图片内容）。
+          item.photo = '';
+          droppedPhotos += 1;
+          changed = true;
+          continue;
+        }
+        item.photo = insertPhotoBytes(row.user_id, parsed.mime, parsed.data);
+        migratedPhotos += 1;
+        changed = true;
+      }
+      if (changed) {
+        DB.prepare('UPDATE states SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ?')
+          .run(JSON.stringify(state), now(), row.user_id);
+        migratedUsers += 1;
+      }
+    }
+    DB.exec('COMMIT');
+  } catch (err) {
+    DB.exec('ROLLBACK');
+    throw err;
+  }
+  if (migratedPhotos || droppedPhotos) {
+    console.log(`[media] 启动迁移：${migratedPhotos} 张单品原图已入库并替换为 URL（${migratedUsers} 个账号），清理 ${droppedPhotos} 张无法解码的旧照片。`);
+  }
+  return { migratedPhotos, migratedUsers, droppedPhotos };
 }
 
 function stateRecord(userId) {
@@ -1377,6 +1550,40 @@ async function handleApi(req, res, url) {
     return;
   }
 
+  // 单品原图：仅本人可读；不存在与别人的照片统一 404，避免泄露 hash 是否存在。
+  const photoMatch = p.match(/^\/api\/photos\/(.*)$/);
+  if (photoMatch && (m === 'GET' || m === 'HEAD')) {
+    const hash = photoMatch[1];
+    if (!PHOTO_HASH_RE.test(hash)) throw bad('这张照片不存在', 404);
+    const row = DB.prepare('SELECT mime, data FROM item_photos WHERE user_id = ? AND hash = ?')
+      .get(auth.user.id, hash);
+    if (!row) throw bad('这张照片不存在', 404);
+    const img = Buffer.from(row.data);
+    const etag = `"p-${hash}"`;
+    const seen = String(req.headers['if-none-match'] || '')
+      .split(',')
+      .map((x) => x.trim().replace(/^W\//, ''));
+    const cacheControl = 'private, max-age=31536000, immutable';
+    if (seen.includes(etag) || seen.includes('*')) {
+      res.writeHead(304, {
+        ...commonHeaders(req),
+        'Cache-Control': cacheControl,
+        ETag: etag,
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      ...commonHeaders(req),
+      'Content-Type': row.mime,
+      'Cache-Control': cacheControl,
+      ETag: etag,
+      'Content-Length': String(img.length),
+    });
+    res.end(m === 'HEAD' ? undefined : img);
+    return;
+  }
+
   if (m === 'POST' && p === '/api/auth/logout') {
     DB.prepare('DELETE FROM sessions WHERE id = ?').run(auth.sessionId);
     audit(auth.user.id, 'auth.logout', '', req);
@@ -1481,6 +1688,8 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/items') {
     const body = await readBody(req);
     const item = sanitizeItem(body.item);
+    // 先入库/校验归属，再参与重复检测：内容寻址下同一原图得到同一个 URL，x.photo === item.photo 仍成立。
+    item.photo = resolveItemPhoto(auth.user.id, item.photo);
     const state = readState(auth.user.id);
     const i = state.items.findIndex((x) => x.id === item.id);
     if (i < 0) {
@@ -1510,14 +1719,22 @@ async function handleApi(req, res, url) {
     const state = readState(auth.user.id);
     const incoming = body.items.slice(0, 100).map(sanitizeItem);
     const combined = [...state.items];
-    const added = [];
+    const seenIds = new Set(state.items.map((x) => x.id));
+    const fresh = [];
     for (const x of incoming) {
-      if (combined.some((y) => y.id === x.id)) continue;
+      if (seenIds.has(x.id)) continue;
+      seenIds.add(x.id);
+      fresh.push(x);
+    }
+    if (state.items.length + fresh.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
+    // 只给真正会加入的示例图入库，重复 id 被跳过时不会留下孤儿 BLOB。
+    resolveItemPhotos(auth.user.id, fresh);
+    const added = [];
+    for (const x of fresh) {
       x.code = assignItemCode(combined, x);
       combined.push(x);
       added.push(x);
     }
-    if (state.items.length + added.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
     state.items.push(...added);
     writeState(auth.user.id, state);
     audit(auth.user.id, 'items.sample_add', `${added.length} 件示例单品`, req);
@@ -1637,6 +1854,7 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/import') {
     const body = await readBody(req);
     const state = sanitizeState(body);
+    resolveItemPhotos(auth.user.id, state.items);
     // 导入到别的账号时，旧账号的 renderKey 不再可用；清掉引用，避免图鉴里出现坏图。
     for (const o of state.outfits) {
       if (o.renderKey && !DB.prepare('SELECT 1 AS ok FROM ai_renders WHERE user_id = ? AND cache_key = ?').get(auth.user.id, o.renderKey)) {
@@ -1781,6 +1999,8 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/ai/tryon') {
     const aiCfg = aiConfigFor(auth.user.id);
     const body = await readBody(req);
+    // 新客户端只用短地址取虚拟模特的成图；默认仍返回 image，兼容旧客户端和现有接口测试。
+    const omitImage = body.omitImage === true;
     const jobId = aiJobIdFromBody(body);
     if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
     const modelId = cleanText(body.modelId, 40);
@@ -1799,7 +2019,7 @@ async function handleApi(req, res, url) {
       : [];
     if (!photos.length) {
       photos = ids
-        .map((id) => st.items.find((x) => x.id === id)?.photo || '')
+        .map((id) => storedPhotoDataUri(auth.user.id, st.items.find((x) => x.id === id)?.photo || ''))
         .filter((p) => /^data:image\/(jpeg|jpg|png|webp);base64,/.test(p))
         .slice(0, 8);
     }
@@ -1814,7 +2034,7 @@ async function handleApi(req, res, url) {
       const cached = DB.prepare('SELECT image FROM ai_renders WHERE user_id = ? AND cache_key = ?')
         .get(auth.user.id, renderKey);
       if (cached && body.force !== true) {
-        const payload = { image: cached.image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel.id, cached: true };
+        const payload = { image: omitImage ? '' : cached.image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel.id, cached: true };
         if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
         return sendJson(req, res, 200, payload);
       }
@@ -1851,7 +2071,7 @@ async function handleApi(req, res, url) {
         pruneAiRenders(auth.user.id);
       }
       audit(auth.user.id, 'ai.tryon', `${ids.length} 件${virtualModel ? ` · 虚拟模特 ${virtualModel.name}` : ''}`, req);
-      const payload = { image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '' };
+      const payload = { image: omitImage && virtualModel ? '' : image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '' };
       if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
       reservation = null; // AI 成功返回：保留预占的额度
       return sendJson(req, res, 200, payload);
@@ -2027,6 +2247,9 @@ function lanAddresses() {
   }
   return out;
 }
+
+// 先完成旧数据迁移，再开始监听端口，保证第一个 /api/state 请求拿到的就已经是 URL。
+migrateItemPhotos();
 
 server.listen(PORT, HOST, () => {
   console.log('');

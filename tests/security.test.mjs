@@ -938,19 +938,35 @@ test('C AI 额度覆盖抠图/试穿：失败退回、缓存命中不扣额度�
 
   // 试穿成功：第 2 次额度用满并写入缓存。
   const tryonBody = { modelId: VIRTUAL_MODELS[0].id, itemIds: ['probe-item'], garments: [IMG] };
-  r = await U.request('POST', '/api/ai/tryon', tryonBody);
+  // 新客户端带 omitImage=true：JSON 只回短地址的 key，不把大图 data URI 再传一遍。
+  r = await U.request('POST', '/api/ai/tryon', { ...tryonBody, omitImage: true });
   assert.equal(r.status, 200);
-  assert.match(r.data.image, /^data:image\/png;base64,/);
+  assert.equal(r.data.image, '', 'omitImage=true must not return the inline image');
   assert.ok(r.data.renderKey, 'virtual model tryon should return a render cache key');
+  const renderRes = await U.request('GET', `/api/ai/renders/${r.data.renderKey}`);
+  assert.equal(renderRes.status, 200);
+  assert.match(renderRes.headers.get('content-type') || '', /^image\/png/);
+  assert.ok(Number(renderRes.headers.get('content-length') || 0) > 16, 'render short URL must serve the generated image');
   s = await aiStatus();
   assert.equal(s.used, 2);
   assert.equal(s.remaining, 0);
   assert.equal(mock.state.calls.length, 3);
 
-  // 同一套 + 同一模特命中缓存：不调用上游、不扣额度（即使额度已满也能取缓存）。
+  // 旧客户端不传 omitImage 时仍回 data URI；同一套 + 同一模特命中缓存，不调用上游、不扣额度。
   r = await U.request('POST', '/api/ai/tryon', tryonBody);
   assert.equal(r.status, 200);
   assert.equal(r.data.cached, true);
+  assert.match(r.data.image, /^data:image\/png;base64,/);
+  assert.equal(mock.state.calls.length, 3);
+  s = await aiStatus();
+  assert.equal(s.used, 2);
+
+  // 缓存命中也能走 omitImage：仍不调用上游、不扣额度。
+  r = await U.request('POST', '/api/ai/tryon', { ...tryonBody, omitImage: true });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.cached, true);
+  assert.equal(r.data.image, '');
+  assert.ok(r.data.renderKey);
   assert.equal(mock.state.calls.length, 3);
   s = await aiStatus();
   assert.equal(s.used, 2);

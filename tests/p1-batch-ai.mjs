@@ -70,6 +70,8 @@ const ok = (name, cond, detail = '') => {
 let ev;
 let click;
 const getState = () => ev('fetch("/api/state").then(r => r.json())');
+const isStoredPhoto = (photo) => /^\/api\/photos\/[a-f0-9]{64}$/.test(photo || '');
+const photoInfo = (photo) => ev(`fetch(${JSON.stringify(photo)}).then(async r => ({ status: r.status, ct: r.headers.get('content-type'), len: (await r.arrayBuffer()).byteLength }))`);
 async function setFiles(selector, files) {
   const { root } = await c.send('DOM.getDocument', { depth: 1 });
   const { nodeId } = await c.send('DOM.querySelector', { nodeId: root.nodeId, selector });
@@ -141,10 +143,14 @@ try {
   let stats = await batchStats();
   let st = await getState();
   let mine = st.items.filter((it) => !it.isSample);
+  const rawState = await ev('fetch("/api/state").then(r => r.text())');
+  ok('状态接口不再下发原图 data URI', !rawState.includes('data:image') && mine.every((it) => isStoredPhoto(it.photo)), `bytes=${rawState.length}`);
   ok('识别失败的一张单独报错，另一张仍正常加入', stats.error === 1 && stats.done === 1 && mine.length === 2, JSON.stringify({ stats, items: mine.map((it) => ({ name: it.name, category: it.category, pending: it.aiPending })) }));
   const errorText = await ev('document.querySelector(".batch-row.is-error .batch-error")?.innerText.replace(/\\s+/g, " ") || ""');
   ok('失败原因是用户可读的提示，且有重试按钮', errorText.includes('模拟识别失败') && (await ev('!!document.querySelector(".batch-row.is-error [data-action=batch-retry]")')), errorText);
-  ok('抠图失败但已识别的单品保留原图并标注警告，不阻塞这批完成', stats.warn === 1 && mine.some((it) => it.name === '米色短袖T恤' && it.category === 'top' && !it.aiPending && it.photo.startsWith('data:image/jpeg')) && (await ev('document.querySelector(".batch-warning")?.innerText.includes("重试抠图")')), JSON.stringify(mine.map((it) => ({ name: it.name, photo: it.photo.slice(0, 22) }))));
+  const failKeep = mine.find((it) => it.name === '米色短袖T恤');
+  const failKeepInfo = failKeep ? await photoInfo(failKeep.photo) : { ct: '', len: 0 };
+  ok('抠图失败但已识别的单品保留原图并标注警告，不阻塞这批完成', stats.warn === 1 && !!failKeep && failKeep.category === 'top' && !failKeep.aiPending && isStoredPhoto(failKeep.photo) && failKeepInfo.ct === 'image/jpeg' && (await ev('document.querySelector(".batch-warning")?.innerText.includes("重试抠图")')), JSON.stringify({ failKeep: failKeep && { name: failKeep.name, photo: failKeep.photo.slice(0, 22), ...failKeepInfo }, warn: stats.warn }));
   await c.screenshot(path.join(OUT, 'batch-partial.png'));
 
   // 单张重试识别失败的那张
@@ -155,7 +161,8 @@ try {
   mine = st.items.filter((it) => !it.isSample);
   ok('识别失败的那张点一次重试就补进衣橱', mine.length === 2 && mine.every((it) => !it.aiPending && it.category && it.name && !['待识别', '识别中…'].includes(it.name)), JSON.stringify(mine.map((it) => ({ name: it.name, category: it.category, pending: it.aiPending, photo: it.photo.slice(0, 22) }))));
   const beforeWarningRetry = mine.find((it) => it.name === '米色短袖T恤');
-  ok('重试识别时不会重抠另一张已经保存的图', beforeWarningRetry && beforeWarningRetry.photo.startsWith('data:image/jpeg') && (await ev('document.querySelectorAll(".batch-warning").length')) === 1);
+  const beforeRetryInfo = beforeWarningRetry ? await photoInfo(beforeWarningRetry.photo) : { ct: '' };
+  ok('重试识别时不会重抠另一张已经保存的图', beforeWarningRetry && isStoredPhoto(beforeWarningRetry.photo) && beforeRetryInfo.ct === 'image/jpeg' && (await ev('document.querySelectorAll(".batch-warning").length')) === 1, JSON.stringify(beforeRetryInfo));
 
   // 再单独点警告行的「重试抠图」
   await ev('document.querySelector(".batch-warning [data-action=batch-retry]").click()');
@@ -163,7 +170,8 @@ try {
   await c.waitFor('(() => { const b = document.querySelector("[data-action=batch-start]"); return !b || b.disabled === false; })()', { timeout: 15000 });
   st = await getState();
   mine = st.items.filter((it) => !it.isSample);
-  ok('警告行「重试抠图」成功后换成透明底 WebP', mine.length === 2 && mine.every((it) => !it.aiPending && it.photo.startsWith('data:image/webp')), JSON.stringify(mine.map((it) => ({ name: it.name, photo: it.photo.slice(0, 22) }))));
+  const afterCutoutInfo = await Promise.all(mine.map(async (it) => ({ name: it.name, photo: it.photo.slice(0, 22), ...(await photoInfo(it.photo)) })));
+  ok('警告行「重试抠图」成功后换成透明底 WebP', mine.length === 2 && mine.every((it) => !it.aiPending && isStoredPhoto(it.photo)) && afterCutoutInfo.every((it) => it.ct === 'image/webp'), JSON.stringify(afterCutoutInfo));
   ok('没有多出重复单品', st.items.length === 28);
   ok('重试完成后所有行都是已加入，没有残留错误', (await ev('document.querySelectorAll(".batch-row.is-done").length')) === 2 && (await ev('document.querySelectorAll(".batch-row.is-error").length')) === 0);
   ok('模拟调用次数符合预期（识别 3 次 / 抠图 4 次）', recognizeCalls === 3 && cutoutCalls === 4, `recognize=${recognizeCalls}, cutout=${cutoutCalls}`);

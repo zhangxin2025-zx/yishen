@@ -1,4 +1,4 @@
-// 一身 · 电子衣橱 PWA —— v0.7 账号版（第二轮审计修复）
+// 一身 · 电子衣橱 PWA —— v0.8 账号版（原图独立存储 · AI 成图短地址）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
@@ -374,6 +374,7 @@ function dropAuth() {
   state.ui.sessions = [];
   state.ui.audits = [];
   state.ui.admin = null;
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon = null;
   if (state.ui.batch) state.ui.batch.cancelled = true;
   state.ui.batch = null;
@@ -2177,7 +2178,7 @@ async function runAiRecognize({ auto = false } = {}) {
   state.ui.aiBusy = 'recognize';
   render();
   try {
-    const r = await aiRecognize(photo);
+    const r = await aiRecognize(await photoDataUri(photo));
     state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
     // 识别期间换了照片或关掉了编辑页：不要用旧结果覆盖新内容。
     if (!state.ui.edit || state.ui.edit.photo !== photo) return;
@@ -2282,8 +2283,9 @@ async function trimTransparent(dataUrl, maxDim = 900) {
 
 async function cutoutAndTrim(photo, name) {
   let lastErr = null;
+  const input = await photoDataUri(photo);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await aiCutout(photo, name);
+    const r = await aiCutout(input, name);
     if (r.remaining != null) state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
     try {
       return await trimTransparent(r.image);
@@ -2320,6 +2322,7 @@ function openTryon() {
   const r = state.ui.result;
   if (!r) return;
   if (!aiAvailable()) { toast('AI 模型还没有配置，先用试衣间试穿'); return; }
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon = {
     itemIds: [...r.itemIds], person: '', result: '', busy: false,
     modelId: state.ui.renderModel || DEFAULT_VIRTUAL_MODEL, useOwnPhoto: false,
@@ -2344,6 +2347,7 @@ function openTryonFromAvatar() {
   if (!ids.length) { toast('先在试衣间选至少一件单品'); return; }
   const r = state.ui.result;
   const sameSet = r && [...r.itemIds].sort().join('|') === [...ids].sort().join('|');
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon = {
     itemIds: ids, person: '', result: '', busy: false,
     modelId: state.ui.renderModel || DEFAULT_VIRTUAL_MODEL, useOwnPhoto: false,
@@ -2357,6 +2361,7 @@ function openTryonForOutfit(outfitId) {
   const o = state.outfits.find((x) => x.id === outfitId);
   if (!o) return;
   if (!aiAvailable()) { toast('AI 模型还没有配置，先用试衣间试穿'); return; }
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon = {
     itemIds: [...o.itemIds], person: '', result: '', busy: false,
     modelId: o.renderModel || state.ui.renderModel || recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL,
@@ -2379,6 +2384,7 @@ function setTryonModel(id) {
     t.modelId = m.id;
     state.ui.renderModel = m.id;
   }
+  releaseTryonResult(t);
   t.result = '';
   t.renderKey = '';
   t.savedId = '';
@@ -2392,6 +2398,7 @@ async function handleTryonPhoto(file) {
   if (!state.ui.tryon) return;
   state.ui.tryon.person = data;
   state.ui.tryon.useOwnPhoto = true;
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon.result = '';
   state.ui.tryon.renderKey = '';
   state.ui.tryon.savedId = '';
@@ -2422,6 +2429,43 @@ async function toRasterPicture(photo, { minSide = 0 } = {}) {
   return c.toDataURL('image/png');
 }
 
+// 衣橱里的原图从 v0.8 起是独立的 /api/photos/... 地址。AI 识别、抠图和试穿接口
+// 仍然收 data URI，所以在发出去之前按需取回图片再转成 data URI；原图不会回到 state 里。
+async function photoDataUri(photo) {
+  if (!photo) return '';
+  if (/^data:image\//i.test(photo)) return photo;
+  const res = await fetch(photo, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error('图片读取失败，请重新选择照片');
+  const blob = await res.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('图片读取失败，请重新选择照片'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+// 用户自己照片生成的试穿图不落盘，只用浏览器临时地址展示，避免把几 MB 的 data URI 塞进 DOM。
+function dataUriToBlobUrl(dataUri) {
+  const m = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(String(dataUri || ''));
+  if (!m) throw new Error('图片格式不对');
+  let bytes;
+  if (m[2]) {
+    const bin = atob(m[3].replace(/\s+/g, ''));
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else {
+    bytes = new TextEncoder().encode(decodeURIComponent(m[3]));
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: m[1] || 'image/png' }));
+}
+
+function releaseTryonResult(t) {
+  if (t && typeof t.result === 'string' && t.result.startsWith('blob:')) {
+    try { URL.revokeObjectURL(t.result); } catch {}
+  }
+}
+
 async function runTryon(force = false) {
   const t = state.ui.tryon;
   if (!t || t.busy) return;
@@ -2447,7 +2491,12 @@ async function runTryon(force = false) {
     });
     if (state.ui.tryon !== t) return;
     state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
-    t.result = r.image;
+    // 虚拟模特走已有缓存短地址；只有“用我的照片”才需要把这一张临时图转成 blob 地址。
+    const nextResult = r.renderKey
+      ? `/api/ai/renders/${r.renderKey}?v=${Date.now()}`
+      : (r.image ? dataUriToBlobUrl(r.image) : '');
+    releaseTryonResult(t);
+    t.result = nextResult;
     t.renderKey = r.renderKey || '';
     t.savedId = '';
     // 虚拟模特会返回 modelId；用户自己的照片没有 renderKey，不进入图鉴缓存。
@@ -2744,7 +2793,7 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.7</span></p>
+      <p class="about-title">一身 <span>v0.8</span></p>
       <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
     </section>
 
@@ -2938,6 +2987,7 @@ window.addEventListener('hashchange', () => {
   state.ui.edit = null;
   state.ui.outfitView = null;
   state.ui.swap = null;
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon = null;
   if (!state.ui.batch?.busy) state.ui.batch = null;
   state.ui.bodyDraft = null;
@@ -3307,7 +3357,7 @@ async function handleAction(action, el) {
       await refreshWeather(state.ui.cityDraft, { apply: true });
       break;
     case 'export-data':
-      exportBackup();
+      await exportBackup();
       break;
     case 'import-data':
       document.getElementById('importFile')?.click();
@@ -3346,6 +3396,7 @@ function closeScreen() {
   state.ui.edit = null;
   state.ui.outfitView = null;
   state.ui.swap = null;
+  releaseTryonResult(state.ui.tryon);
   state.ui.tryon = null;
   state.ui.aiBusy = '';
   render();
@@ -3415,7 +3466,7 @@ function kickAiEnrichment(itemId, { silent = false } = {}) {
       if (!cur || !cur.aiPending) return { ok: true, item: cur };
       if (cur.aiPending === 'recognize') {
         stage = 'recognize';
-        const r = await aiRecognize(cur.photo);
+        const r = await aiRecognize(await photoDataUri(cur.photo));
         const target = state.items.find((x) => x.id === itemId);
         if (!target || !target.aiPending) return { ok: true, item: target };
         // 只补空字段，别覆盖用户已经手动填好的内容。
@@ -3520,7 +3571,9 @@ async function saveEdit() {
     return;
   }
   const needsRecognition = quickAdd && (!e.category || !e.warmth || !e.name || !e.color);
-  const alreadyCutout = /^data:image\/(png|webp);base64,/i.test(e.photo || '');
+  // 已经存到服务端的照片是独立 URL，不再重复走一遍后台抠图；新选的 jpeg/png 才需要。
+  const alreadyCutout = /^\/api\/photos\/[a-f0-9]{64}$/.test(e.photo || '')
+    || /^data:image\/(png|webp);base64,/i.test(e.photo || '');
   const aiPending = isNew
     ? (needsRecognition ? 'recognize' : (quickAdd && !alreadyCutout ? 'cutout' : ''))
     : (e.aiPending || '');
@@ -3865,8 +3918,19 @@ function removeSamples() {
   });
 }
 
-function exportBackup() {
-  const payload = { app: 'yishen', version: 1, exportedAt: new Date().toISOString(), items: state.items, outfits: state.outfits, meta: state.meta };
+async function exportBackup() {
+  // 照片现在存成独立地址；备份时按需取回 data URI，导出的文件才能换账号或清空后恢复。
+  toast('正在整理备份…');
+  let missing = 0;
+  const items = [];
+  for (const it of state.items) {
+    let photo = it.photo || '';
+    if (photo && !photo.startsWith('data:')) {
+      try { photo = await photoDataUri(photo); } catch { missing += 1; }
+    }
+    items.push({ ...it, photo });
+  }
+  const payload = { app: 'yishen', version: 1, exportedAt: new Date().toISOString(), items, outfits: state.outfits, meta: state.meta };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -3875,7 +3939,7 @@ function exportBackup() {
   document.body.appendChild(a);
   a.click();
   setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
-  toast(`已导出 ${state.items.length} 件单品`);
+  toast(missing ? `已导出 ${items.length} 件单品，其中 ${missing} 张照片读取失败，备份里保留了原地址` : `已导出 ${items.length} 件单品（照片已一起打包）`);
 }
 
 async function importBackupFile(file) {

@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
 // 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.20.0';
+const CACHE = 'yishen-v0.21.0';
 const CORE = [
   './',
   './index.html',

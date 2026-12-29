@@ -1,4 +1,4 @@
-# 一身 · 今天穿什么（v0.7 第二轮审计修复 · 批量录入 · 穿搭日历）
+# 一身 · 今天穿什么（v0.8 原图独立存储 · AI 成图短地址 · 批量录入 · 穿搭日历）
 
 电子衣橱 PWA。v0.2 从「本地单机」改成了有账号、有服务端隔离的版本：
 
@@ -11,9 +11,18 @@
 - 批量添加 1–9 张、可选且私有的身材档案、周穿搭日历（v0.5）
 
 > ⚠️ GitHub Pages `https://zhangxin2025-zx.github.io/yishen/` 仍是 **v0.1 纯静态版**（没有账号）。
-> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.7 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
+> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.8 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
 
 ![v0.2：登录 / 今天 / 设置 / 管理后台](screenshots/v0.2/overview.png)
+
+### v0.8 原图独立存储与 AI 成图短地址
+
+- **`/api/state` 不再下发原图 base64**：单品原图存进 SQLite 的 `item_photos` 表，state JSON 只保留 `/api/photos/<sha256>` 引用。读取需要登录且只能读自己的图；响应带真实 Content-Type、`Cache-Control: private, max-age=31536000, immutable`、ETag/304 和 `nosniff`。
+- **上传、示例、导入自动入库**：`POST /api/items`、`/api/items/sample`、`/api/import` 会把 data URI 原图转成独立 URL；引用别人账号的照片会被拒绝。删除单品、移除示例、清空数据或删账号会释放不再被引用的原图；同一张原图被多件单品共享时不会误删。
+- **旧数据启动时自动迁移**：服务启动时把旧 state 里的 `data:image` 原图入库并替换为 URL，整个过程在事务内完成，重复启动幂等；日志只报数量，不打印图片。
+- **AI 识别、抠图、试穿按需取图**：前端在发请求前把 `/api/photos/...` 取回成 data URI；保存新图后 AI 抠图、编辑旧单品重新识别、批量重试都走同一条路。导出备份会把独立地址的照片重新打包回 data URI，换账号或清空后仍可导入恢复。
+- **AI 上身图不再把大图 data URI 塞进 DOM**：虚拟模特的结果使用 `/api/ai/renders/<key>` 短地址；「用我的照片」的临时结果使用 blob 地址，关闭试衣页、换图或换模特时释放。虚拟模特试穿接口新增可选 `omitImage`，前端启用后返回 JSON 只带短地址的 key，不再回传大图（旧客户端不传时仍保持原样）。
+- **仍然没做**：衣橱列表目前仍直接加载原图，还没有单独的缩略图文件；人脸保持、示例素材重画与图层对位、邮箱验证/找回密码、AI 后台任务化仍在后面。
 
 ### v0.7 第二轮审计修复
 
@@ -37,7 +46,7 @@
 - **试衣与素材相关的小修**：快速叠穿模式下不再用「让真人模特穿上这套」的文案；下载 AI 上身图改为 JPEG，不再直接下载 2–5MB 的 PNG；淘宝搜同款不再重复拼接颜色；首次使用引导从「20 件」降到 5 件，示例入口改为次按钮。
 - **开放注册与 AI 额度收紧**：同一 IP 每小时最多 5 次注册请求（失败/重复也计数）；注册和改密拒绝纯数字、纯字母、常见弱口令，要求至少 8 位且同时含字母和数字；服务端 AI 额度改为全局 100 次/天 + 普通账号 15 次/天 + 新注册 24 小时内 5 次/天，调用前原子预占、失败退回，管理员只受全局上限约束。以上均可用环境变量调整。
 - **接口与编号**：`/api/health` 不再返回版本号；服务端统一发单一的 `X-Robots-Tag: noindex, nofollow`；`POST /api/items` 创建时立即分配稳定且不重复的编号，更新不改编号，导入/示例会补全冲突或缺失的编号。
-- **v0.6 当时还没做、部分已在 v0.7 补上的**：原生弹层、示例一键移除、图鉴深链、管理员 bootstrap 已在 v0.7 完成；`/api/state` 仍下发原图 base64、AI 生图的人脸保持、示例素材重画与图层对位、邮箱验证与找回密码仍在后面。入口稳定性问题在服务端之外（80/443 安全组），仍需要单独处理。
+- **v0.6 当时还没做、后续补上的**：原生弹层、示例一键移除、图鉴深链、管理员 bootstrap 在 v0.7 完成；`/api/state` 原图 base64 与 AI 大图 data URI 在 v0.8 完成。AI 生图的人脸保持、示例素材重画与图层对位、邮箱验证与找回密码仍在后面。入口稳定性问题在服务端之外（80/443 安全组），仍需要单独处理。
 
 ### v0.5 批量添加、可选身材档案与穿搭日历
 
@@ -142,7 +151,7 @@ node server.mjs
 - **静态文件白名单**：`server.mjs`、`data/`、`.git/`、`tests/` 等通过 HTTP 拿不到
 - **请求体上限** 30 MB；照片 data URL 上限约 2 MB；每人最多 2000 件单品
 
-已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、AI 额度、单品编号、管理员引导、登录失败双维度限流、示例批量移除）。
+已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、AI 额度、单品编号、管理员引导、登录失败双维度限流、示例批量移除），以及 `tests/media.test.mjs`（原图独立存储、鉴权读取、越权/未登录、启动迁移、去重、共享原图、清理与删账号级联）。
 还有浏览器冒烟 `tests/smoke.mjs`（注册 → 添加 → 设置 → 后台 → 退出登录 → 第二个账号隔离）。
 P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据：
 
@@ -159,11 +168,14 @@ node tests/logic.test.mjs        # 20 条搭配逻辑单测（场景/温标硬�
 node tests/overlay-layout.test.mjs  # 10 条试衣图层锚点 / 缩放 / 基础装规则
 node tests/assets.test.mjs       # 离线资源、人台/虚拟模特素材、示例衣橱与档案推荐（5 条）
 node tests/security.test.mjs     # API/隔离/会话/审计/档案/日历/注册限流/弱密码/AI 额度/编号/管理员/登录限流/示例移除（21 条，自己起临时 server）
+node tests/media.test.mjs        # 原图独立存储/鉴权/迁移/去重/共享与清理（13 条，自己起临时 server，不调 AI）
 node tests/p1-ui.mjs             # 无 AI 浏览器：批量/档案/日历/换一套与换一件（自己起临时 server + Chrome）
-node tests/p1-batch-ai.mjs       # v0.5 批量 AI 失败重试/抠图降级（本地 mock，不耗额度）
+node tests/p1-batch-ai.mjs       # 批量 AI 失败重试/抠图降级 + 原图 URL（本地 mock，不耗额度）
 node tests/p1-avatar-ai.mjs      # 试衣间 AI 优先模式与选择保留（本地 mock，不触发真实生成）
-node tests/p1-editor-ai.mjs      # 录入选图自动填表、一次保存、后台抠图（本地 mock，不耗额度）
+node tests/p1-editor-ai.mjs      # 录入选图自动填表、一次保存、后台抠图、编辑旧图重新识别（本地 mock，不耗额度）
 node tests/p1-audit-next.mjs     # 站内弹层/示例移除/图鉴深链/体感温度（自己起临时 server + Chrome）
+node tests/p1-photo-urls.mjs     # 原图独立地址显示、state 无 base64、备份导出/导入往返、清空释放（自己起临时 server + Chrome）
+node tests/p1-tryon-url.mjs      # 虚拟模特短地址 / 我的照片 blob 地址、离开释放、DOM 无 data:image（本地 mock）
 node tests/p1-reset-cache.mjs    # /reset 清旧缓存但保留登录态（自己起临时 server + Chrome）
 node tests/p1-boot-cache.mjs     # 启动缓存 / 断网打开 / 恢复同步（自己起临时 server + Chrome）
 # 先起 server.mjs，再：
