@@ -72,6 +72,7 @@ node server.mjs
   `~/.../node/bin/node server.mjs`
 
 - 默认：`http://localhost:5173/`，同一 Wi-Fi 下的手机用启动日志里的地址
+- 如果浏览器/手机 PWA 还停留在旧 UI：打开 `/reset`（例如 `https://你的地址/reset`），会清掉旧 Service Worker 和离线缓存后自动回到最新版（只清缓存，不会退出登录）。新版静态资源改为缓存优先，重复打开不再每次穿过网络重新下载代码和样式。
 - 数据文件：`data/yishen.sqlite`（已 gitignore，不会进 Git）
 - **第一个注册的账号自动成为管理员**（后面的是普通用户）
 - 环境变量：`PORT`、`HOST`、`YISHEN_DB`（数据库路径）、`YISHEN_ADMIN_EMAIL`（额外指定管理员邮箱）
@@ -121,6 +122,7 @@ P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据�
 - `tests/p1-ui.mjs`：无 AI 环境下的批量 1–9 张、可选身材档案、周穿搭日历排期/已穿/拖拽（24 项）
 - `tests/p1-batch-ai.mjs`：假 AI 配置 + CDP 本地拦截，验证识别失败逐张重试、抠图失败先保留原图、不产生重复（13 项，不消耗真实额度）
 - `tests/p1-avatar-ai.mjs`：假 AI 配置下验证试衣间默认 AI 真人试衣、单品清单联动、快速叠穿切换、进入模特选择页（10 项，不触发真实生成）
+- `tests/p1-reset-cache.mjs`：验证 `/reset` 能清掉旧缓存、切到新版并保留登录态（5 项）
 
 ```bash
 node tests/logic.test.mjs        # 14 条搭配逻辑单测（含版型偏好小权重）
@@ -130,6 +132,7 @@ node tests/security.test.mjs     # API/隔离/会话/审计/档案/日历（13 �
 node tests/p1-ui.mjs             # v0.5 无 AI 浏览器：批量/档案/日历（自己起临时 server + Chrome）
 node tests/p1-batch-ai.mjs       # v0.5 批量 AI 失败重试/抠图降级（本地 mock，不耗额度）
 node tests/p1-avatar-ai.mjs      # v0.5 试衣间 AI 优先模式（本地 mock，不触发真实生成）
+node tests/p1-reset-cache.mjs    # /reset 清旧缓存但保留登录态（自己起临时 server + Chrome）
 # 先起 server.mjs，再：
 BASE_URL=http://127.0.0.1:5173/ node tests/smoke.mjs
 ```

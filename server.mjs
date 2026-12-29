@@ -1587,6 +1587,22 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   try {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      if (url.pathname === '/reset' || url.pathname === '/reset/') {
+        // 旧版 PWA 的 Service Worker 会把旧 app.js 缓存在客户端；服务器已更新后，
+        // 打开 /reset 可让客户端清掉旧缓存再回到应用，不需要用户重新登录。
+        const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>更新一身</title><style>html,body{margin:0;background:#f4eee2;color:#2b2620;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}main{max-width:480px;margin:0 auto;padding:18vh 28px;text-align:center}h1{font-family:"Songti SC","STSong",serif;font-size:32px;margin:0 0 12px}p{font-size:14px;line-height:1.8;color:#5e5345}a{color:#963f22}</style></head><body><main><h1>正在更新新版一身…</h1><p id="resetStatus">清理旧缓存后会自动打开最新版。</p><p><a href="/">如果几秒后没有自动打开，点这里</a></p></main><script src="/js/reset-cache.js"></script></body></html>`;
+        const body = Buffer.from(html);
+        res.writeHead(200, {
+          ...commonHeaders(req),
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Content-Length': body.length,
+        });
+        res.end(req.method === 'HEAD' ? undefined : body);
+        return;
+      }
+    }
     if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url);
     } else {

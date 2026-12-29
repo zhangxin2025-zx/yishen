@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
 // 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.13.0';
+const CACHE = 'yishen-v0.14.0';
 const CORE = [
   './',
   './index.html',
@@ -64,9 +64,9 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 代码和样式优先走网络：上线新版本后不用等 SW 再次升级。
-  // 离线时回退到缓存；图片 / 字体等静态资源仍缓存优先。
-  const fresh = /\.(?:js|css|webmanifest)$/.test(url.pathname);
+  // 静态资源一律缓存优先：新版靠 CACHE 版本号切换（发布时务必 bump CACHE）。
+  // 这样手机每次重新打开只走必要的 API（账号/参数/衣橱数据），
+  // 不再每次都穿过隧道重新下载 app.js、模块和样式；离线也仍然可用。
   const networkFirst = () =>
     fetch(req)
       .then((res) => {
@@ -78,8 +78,6 @@ self.addEventListener('fetch', (event) => {
       })
       .catch(() => caches.match(req).then((hit) => hit || Response.error()));
   event.respondWith(
-    fresh
-      ? networkFirst()
-      : caches.match(req).then((hit) => hit || networkFirst()),
+    caches.match(req).then((hit) => hit || networkFirst()),
   );
 });
