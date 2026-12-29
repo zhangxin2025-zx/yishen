@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
 // 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.15.0';
+const CACHE = 'yishen-v0.16.0';
 const CORE = [
   './',
   './index.html',
@@ -28,10 +28,43 @@ const CORE = [
   './icons/apple-touch-icon.png',
 ];
 
+// 隧道/弱网下并发抓 24 个资源，任意一个被重置都会让整个安装失败，旧版就一直留着。
+// 这里改成逐个抓取 + 自动重试；图片/图标允许缺失（用到时会按需再抓），
+// 关键代码资源仍缺失时放弃这次安装，保留原来可用的旧版。
+const OPTIONAL_ASSET = /^\.\/(?:assets|icons)\//;
+async function fetchWithRetry(url, attempts = 5) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, { cache: 'reload' });
+      if (res && res.ok) return res;
+      lastErr = new Error('HTTP ' + (res && res.status));
+    } catch (err) {
+      lastErr = err;
+    }
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 350 * (i + 1)));
+  }
+  throw lastErr || new Error('fetch failed');
+}
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE).then((cache) => cache.addAll(CORE)).then(() => self.skipWaiting()),
-  );
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    try {
+      for (const url of CORE) {
+        try {
+          const res = await fetchWithRetry(url);
+          await cache.put(url, res);
+        } catch (err) {
+          if (!OPTIONAL_ASSET.test(url)) throw err;
+        }
+      }
+    } catch (err) {
+      await caches.delete(CACHE);
+      throw err;
+    }
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
