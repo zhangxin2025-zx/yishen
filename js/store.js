@@ -60,6 +60,7 @@ export const addSampleItems = (items) => apiRequest('/api/items/sample', { metho
 export const deleteItem = async (id) => (await apiRequest(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE' })).state;
 export const saveOutfit = async (outfit) => (await apiRequest('/api/outfits', { method: 'POST', body: { outfit } })).outfit;
 export const wearOutfit = (id, date) => apiRequest(`/api/outfits/${encodeURIComponent(id)}/wear`, { method: 'POST', body: { date } });
+export const setCalendarPlan = (date, outfitId) => apiRequest('/api/calendar', { method: 'POST', body: { date, outfitId } });
 export const deleteOutfit = async (id) => (await apiRequest(`/api/outfits/${encodeURIComponent(id)}`, { method: 'DELETE' })).state;
 export const patchMeta = (key, value) => apiRequest('/api/meta', { method: 'PATCH', body: { key, value } });
 export const importData = async (state) => (await apiRequest('/api/import', { method: 'POST', body: state })).state;
@@ -119,13 +120,22 @@ async function aiPostWithRecovery(path, body) {
   } catch (err) {
     if (!(err instanceof ApiError) || !(err.status === 0 || err.status >= 500)) throw err;
     const recovered = await pollAiJob(jobId);
-    if (recovered) return { image: recovered.image, remaining: recovered.remaining };
+    if (recovered) {
+      return {
+        image: recovered.image,
+        remaining: recovered.remaining,
+        renderKey: recovered.renderKey || '',
+        modelId: recovered.modelId || '',
+        cached: !!recovered.cached,
+      };
+    }
     throw err;
   }
 }
 
 export const aiCutout = (image, name = '') => aiPostWithRecovery('/api/ai/cutout', { image, name });
-export const aiTryon = (person, itemIds, garments = []) => aiPostWithRecovery('/api/ai/tryon', { person, itemIds, garments });
+export const aiTryon = (person, itemIds, garments = [], { modelId = '', force = false } = {}) =>
+  aiPostWithRecovery('/api/ai/tryon', { person, itemIds, garments, modelId, force: !!force });
 
 export const getMyAiConfig = () => apiRequest('/api/ai/config');
 export const saveMyAiConfig = (config) => apiRequest('/api/ai/config', { method: 'PUT', body: config });

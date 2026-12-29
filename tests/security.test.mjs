@@ -150,6 +150,17 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.ok(!row.password_hash.includes(A_PASS));
   });
 
+  await t.test('AI 真人上身图需要登录：未登录 401，不存在的 key 404', async () => {
+    const key = 'a'.repeat(64);
+    assert.equal((await fetch(BASE + '/api/ai/renders/' + key)).status, 401);
+    assert.equal((await A.request('GET', '/api/ai/renders/' + key)).status, 404);
+    assert.equal((await A.request('GET', '/api/ai/renders/not-a-valid-key')).status, 404);
+    // 这个端点是图片，成功时不能走 JSON 包装；404 这里仍应返回 JSON 错误。
+    const missing = await fetch(BASE + '/api/ai/renders/' + key, { headers: { cookie: A.cookie } });
+    assert.equal(missing.status, 404);
+    assert.match(missing.headers.get('content-type') || '', /application\/json/);
+  });
+
   const top = { id: 'it_alpha_top', code: 1, name: '白T', category: 'top', color: '白色', warmth: 2, occasions: ['日常'], note: '', photo: '', createdAt: Date.now() };
   const bottom = { id: 'it_beta_bottom', code: 2, name: '黑裤子', category: 'bottom', color: '黑色', warmth: 3, occasions: ['日常'], note: '', photo: '', createdAt: Date.now() };
 
@@ -230,6 +241,30 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.equal(prof.data.user.name, 'Beta 2');
   });
 
+  await t.test('身材档案可选保存、严格校验、可清除，且不保存体重', async () => {
+    const P = new Client('P', '10.9.0.20');
+    assert.equal((await P.login(A_EMAIL, A_PASS)).status, 200);
+    const badHeight = await P.request('PATCH', '/api/meta', { key: 'bodyProfile', value: { height: 999 } });
+    assert.equal(badHeight.status, 400);
+    assert.equal((await P.request('PATCH', '/api/meta', { key: 'bodyProfile', value: { shape: 'banana' } })).status, 400);
+    assert.equal((await P.request('PATCH', '/api/meta', { key: 'bodyProfile', value: { fit: 'x' } })).status, 400);
+
+    const saved = await P.request('PATCH', '/api/meta', { key: 'bodyProfile', value: { height: 170, shape: 'pear', fit: 'tailored', weight: 45 } });
+    assert.equal(saved.status, 200);
+    assert.deepEqual({ height: saved.data.bodyProfile.height, shape: saved.data.bodyProfile.shape, fit: saved.data.bodyProfile.fit }, { height: 170, shape: 'pear', fit: 'tailored' });
+    assert.equal('weight' in saved.data.bodyProfile, false, '体重不应被保存');
+    assert.ok(saved.data.bodyProfile.updatedAt > 0);
+
+    const st = (await P.request('GET', '/api/state')).data;
+    assert.equal(st.meta.bodyProfile.height, 170);
+    assert.equal((await B2.request('GET', '/api/state')).data.meta.bodyProfile, undefined, '别的账号看不到档案');
+
+    const cleared = await P.request('PATCH', '/api/meta', { key: 'bodyProfile', value: {} });
+    assert.equal(cleared.status, 200);
+    assert.deepEqual(cleared.data.bodyProfile, {});
+    assert.equal((await P.request('GET', '/api/state')).data.meta.bodyProfile?.height, undefined);
+  });
+
   await t.test('outfit / wear 状态操作以及删除单品的级联', async () => {
     const A2 = new Client('A2', '10.9.0.17');
     assert.equal((await A2.login(A_EMAIL, A_PASS)).status, 200);
@@ -241,6 +276,25 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.equal(wear.status, 200);
     assert.ok(wear.data.outfit.wornDates.includes('2026-12-26'));
     assert.equal(wear.data.meta.wearLog.length, 1);
+
+    // 日历排期只写 calendarPlan，不等于真正穿过。
+    assert.equal((await A2.request('POST', '/api/calendar', { date: '2026-02-30', outfitId: 'out_alpha_1' })).status, 400);
+    assert.equal((await A2.request('POST', '/api/calendar', { date: '2026-12-27', outfitId: 'missing' })).status, 404);
+    const plan = await A2.request('POST', '/api/calendar', { date: '2026-12-27', outfitId: 'out_alpha_1' });
+    assert.equal(plan.status, 200);
+    assert.deepEqual(plan.data.meta.calendarPlan, [{ date: '2026-12-27', outfitId: 'out_alpha_1' }]);
+    let plannedState = (await A2.request('GET', '/api/state')).data;
+    assert.ok(!plannedState.outfits[0].wornDates.includes('2026-12-27'), '排期不应计入穿过');
+    assert.equal(plannedState.meta.wearLog.length, 1);
+
+    // 真正穿在排期那天：排期清掉，穿着记录写进去。
+    const planWear = await A2.request('POST', '/api/outfits/out_alpha_1/wear', { date: '2026-12-27' });
+    assert.equal(planWear.status, 200);
+    assert.equal((planWear.data.meta.calendarPlan || []).length, 0);
+    assert.ok((planWear.data.meta.wearLog || []).some((x) => x.date === '2026-12-27'));
+
+    // 再排到另一天，验证删单品/删搭配时排期一起清掉。
+    assert.equal((await A2.request('POST', '/api/calendar', { date: '2026-12-28', outfitId: 'out_alpha_1' })).status, 200);
     let st = (await A2.request('GET', '/api/state')).data;
     assert.equal(st.outfits.length, 1);
 
@@ -249,6 +303,7 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.equal(del.status, 200);
     assert.equal(del.data.state.outfits.length, 0);
     assert.equal((del.data.state.meta.wearLog || []).length, 0);
+    assert.equal((del.data.state.meta.calendarPlan || []).length, 0);
     st = (await B2.request('GET', '/api/state')).data;
     assert.equal(st.items.length, 1, 'B state untouched');
   });
@@ -292,5 +347,23 @@ test('回归：同一套搭配 15 秒内重复保存只留 1 套；自己的 Bas
   }
   const good = await R.request('PUT', '/api/ai/config', { baseUrl: 'https://example.com', apiKey: 'sk-test', visionModel: 'qwen3-vl-plus', imageModel: 'qwen-image-2.1-pro' });
   assert.equal(good.status, 200);
-  assert.equal((await R.request('DELETE', '/api/ai/config')).status, 200);
+  // 配了自己的模型后，AI 状态必须显示为已就绪，而不是“官方未配置”。
+  const ownStatus = await R.request('GET', '/api/ai/status');
+  assert.equal(ownStatus.status, 200);
+  assert.equal(ownStatus.data.ready, true);
+  assert.equal(ownStatus.data.official, false);
+  assert.equal(ownStatus.data.label, '我的模型');
+  assert.equal(ownStatus.data.ownConfigured, true);
+  assert.equal(ownStatus.data.visionModel, 'qwen3-vl-plus');
+  assert.equal(ownStatus.data.imageModel, 'qwen-image-2.1-pro');
+  assert.equal(ownStatus.data.limit, 0);
+  assert.ok(!JSON.stringify(ownStatus.data).includes('sk-test'), '状态接口不能泄露 API Key');
+  const cfg = await R.request('GET', '/api/ai/config');
+  assert.equal(cfg.status, 200);
+  assert.ok(!JSON.stringify(cfg.data).includes('sk-test'), '配置接口不能回传完整 API Key');
+  const noOwn = (await R.request('DELETE', '/api/ai/config')).status;
+  assert.equal(noOwn, 200);
+  const backStatus = await R.request('GET', '/api/ai/status');
+  assert.equal(backStatus.data.ownConfigured, false);
+  assert.equal(backStatus.data.official, true);
 });

@@ -1,4 +1,4 @@
-// 一身 v0.2 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计）。
+// 一身 v0.5 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -8,13 +8,14 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
-import { CATS, COLORS, SCENES } from './js/logic.js';
+import { CATS, CAT_LABEL, COLORS, SCENES } from './js/logic.js';
+import { VIRTUAL_MODELS, BODY_SHAPE_IDS, BODY_FIT_IDS } from './js/virtual-models.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.2';
+const VERSION = 'v0.5';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
@@ -88,6 +89,18 @@ DB.exec(`
     image_model TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   );
+
+  -- AI 真人上身图：按「虚拟模特 + 套装内容 + 单品版本」缓存，图鉴只存引用，避免状态 JSON 膨胀。
+  CREATE TABLE IF NOT EXISTS ai_renders (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    cache_key TEXT NOT NULL,
+    image TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    item_ids TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, cache_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_renders_user_time ON ai_renders(user_id, created_at);
 
   CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
@@ -166,10 +179,41 @@ function aiJobIdFromBody(body) {
   return /^[A-Za-z0-9_-]{16,80}$/.test(id) ? id : '';
 }
 
+// AI 真人上身图缓存：虚拟模特 + 每件单品 id/updatedAt + 渲染版本。
+// 同一套搭配换模特或换单品会得到新的 key；相同内容重复生成直接复用，不再扣额度。
+const RENDER_VERSION = 'v3';
+const RENDER_KEEP = 40;
+function tryonRenderKey(modelId, itemIds, state) {
+  const keyParts = [...itemIds].sort().map((id) => {
+    const it = (state.items || []).find((x) => x.id === id);
+    return `${id}:${it ? (Number(it.updatedAt) || Number(it.createdAt) || 0) : 'missing'}`;
+  });
+  return sha256(`${RENDER_VERSION}|${modelId}|${keyParts.join('|')}`);
+}
+function virtualModelPicture(model) {
+  try {
+    const rel = String(model.asset || '').replace(/^\.\//, '');
+    const buf = fs.readFileSync(path.join(ROOT, rel));
+    const mime = rel.endsWith('.png') ? 'image/png' : rel.endsWith('.jpg') ? 'image/jpeg' : 'image/webp';
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    throw bad('虚拟模特素材没有找到，请刷新后再试', 500);
+  }
+}
+function pruneAiRenders(userId) {
+  DB.prepare(
+    `DELETE FROM ai_renders
+      WHERE user_id = ?
+        AND cache_key NOT IN (
+          SELECT cache_key FROM ai_renders WHERE user_id = ? ORDER BY created_at DESC LIMIT ${RENDER_KEEP}
+        )`,
+  ).run(userId, userId);
+}
+
 const CAT_IDS = new Set(CATS.map((c) => c.id));
 const COLOR_SET = new Set(COLORS);
 const SCENE_SET = new Set(SCENES);
-const META_KEYS = new Set(['lastTemp', 'lastScene', 'tipOffset', 'weather']);
+const META_KEYS = new Set(['lastTemp', 'lastScene', 'tipOffset', 'weather', 'bodyProfile']);
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -229,25 +273,40 @@ function aiConfigFor(userId) {
   }
   return { ...AI_CONFIG, own: false };
 }
+// 同一个模型名可能同时存在于百炼按量计费与 Token Plan 套餐，实际走哪条计费通道
+// 由「API Key + endpoint」决定。这里只做通道识别，绝不把 Key 回传给浏览器。
+function isTokenPlanCfg(cfg) {
+  return /(^|\.)token-plan\./i.test(String(cfg?.baseUrl || '')) || /^sk-sp-/.test(String(cfg?.apiKey || ''));
+}
 function aiStatus(userId) {
-  const ready = Boolean(AI_CONFIG.baseUrl && AI_CONFIG.apiKey);
+  const eff = aiConfigFor(userId);
+  const officialReady = Boolean(AI_CONFIG.baseUrl && AI_CONFIG.apiKey);
+  // 生效配置可能是用户自己的模型；只看官方配置会误报“未配置”。
+  const ready = Boolean(eff.baseUrl && eff.apiKey);
   const used = aiUsed(userId);
   const limit = AI_CONFIG.dailyLimit;
+  const tokenPlan = isTokenPlanCfg(AI_CONFIG);
   return {
     ready,
-    official: true,
-    label: '官方模型 · 通义千问',
-    visionModel: AI_CONFIG.visionModel,
-    imageModel: AI_CONFIG.imageModel,
+    official: !eff.own,
+    officialReady,
+    label: eff.own ? '我的模型' : (tokenPlan ? 'Token Plan 套餐' : '官方模型 · 通义千问'),
+    tokenPlan: eff.own ? false : tokenPlan,
+    visionModel: eff.visionModel,
+    imageModel: eff.imageModel,
     used,
-    limit,
-    remaining: ready ? Math.max(0, limit - used) : 0,
+    limit: eff.own ? 0 : limit,
+    remaining: eff.own ? 0 : (officialReady ? Math.max(0, limit - used) : 0),
     ownConfigured: Boolean(ownAiRow(userId)),
   };
 }
 function aiQuota(userId) {
   if (!AI_CONFIG.baseUrl || !AI_CONFIG.apiKey) throw bad('官方 AI 模型还没有配置好', 503);
-  if (aiUsed(userId) >= AI_CONFIG.dailyLimit) throw bad('今天的官方 AI 额度用完了，明天再来', 429);
+  if (aiUsed(userId) >= AI_CONFIG.dailyLimit) {
+    throw bad(isTokenPlanCfg(AI_CONFIG)
+      ? '今天的应用内 AI 次数用完了（这是本地上限，不是套餐欠费），明天再来或让管理员调高上限'
+      : '今天的官方 AI 额度用完了，明天再来', 429);
+  }
 }
 function aiCharge(userId, kind) {
   DB.prepare(
@@ -275,11 +334,71 @@ async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
     const msg = String(data?.error?.message || data?.message || '').slice(0, 200);
     console.warn('[ai]', res.status, msg);
     if (/arrearage|overdue payment|account is in good standing|access denied/i.test(msg)) {
-      throw bad('当前这把百炼通用 API Key 的按量计费通道返回 Arrearage（欠费或受限）。Token Plan 订阅额度不能抵扣它；请到百炼控制台查看该 Key 的按量账单。', 503);
+      if (isTokenPlanCfg(cfg)) {
+        throw bad(`Token Plan 套餐调用被拒绝：${msg || '额度或权限受限'}`, 503);
+      }
+      throw bad('当前配置的是百炼按量计费 API Key，返回 Arrearage（欠费或受限）。如果你有 Token Plan 套餐，请改用套餐专属 API Key 和 token-plan 端点；否则请到百炼控制台查看该 Key 的按量账单。', 503);
     }
     throw bad(msg ? `AI 服务返回：${msg}` : 'AI 服务暂时不可用，请稍后再试', 502);
   }
   return data || {};
+}
+
+// 图像生成有两种协议：
+// - OpenAI 兼容 .../images/generations：老配置的 qwen-image-2.1-pro 用这个；
+// - 百炼原生 /api/v1/services/aigc/multimodal-generation/generation：
+//   Token Plan 的套餐 Key，以及 wan2.7-image / qwen-image-3.0 系列用这个。
+// 原生协议返回临时图片 URL（24 小时有效），这里立即取回并统一成 b64_json 给后续流程。
+function imageApiIsNative(cfg) {
+  const base = String(cfg.baseUrl || '');
+  const tokenPlan = /(^|\.)token-plan\./i.test(base);
+  const dashscopeHost = /maas\.aliyuncs\.com|dashscope\.aliyuncs\.com|dashscope-intl\.aliyuncs\.com/i.test(base);
+  return tokenPlan
+    || (dashscopeHost && (/^wan2\.7-image/i.test(String(cfg.imageModel || '')) || /^qwen-image-3\.0/i.test(String(cfg.imageModel || ''))));
+}
+async function aiImageCall(cfg, { prompt, images, size = '', promptExtend = false }) {
+  const list = (Array.isArray(images) ? images : [images]).filter(Boolean);
+  if (!list.length) throw bad('缺少要生成的图片');
+  if (imageApiIsNative(cfg)) {
+    const parameters = { n: 1, watermark: false };
+    if (size) parameters.size = String(size).replace(/x/i, '*');
+    // 用户可能把 Base URL 填成 .../compatible-mode/v1；原生图像接口挂在根地址下。
+    const nativeBase = String(cfg.baseUrl || '').replace(/\/+$/, '').replace(/\/compatible-mode\/v1$/i, '').replace(/\/v1$/i, '');
+    const data = await aiCall({ ...cfg, baseUrl: nativeBase }, '/api/v1/services/aigc/multimodal-generation/generation', {
+      model: cfg.imageModel,
+      input: {
+        messages: [{
+          role: 'user',
+          content: [...list.map((image) => ({ image })), { text: prompt }],
+        }],
+      },
+      parameters,
+    }, 300000);
+    const content = data?.output?.choices?.[0]?.message?.content;
+    const item = Array.isArray(content) ? content.find((x) => x && x.image) : null;
+    const got = item?.image ? String(item.image) : '';
+    if (!got) throw bad('AI 没有返回图片，再试一次', 502);
+    if (got.startsWith('data:image/')) {
+      const b64 = got.split(',', 1)[1] || '';
+      if (!b64) throw bad('AI 返回的图片格式不对，再试一次', 502);
+      return { data: [{ b64_json: b64 }] };
+    }
+    const imgRes = await fetch(got, { signal: AbortSignal.timeout(120000) });
+    if (!imgRes.ok) throw bad('AI 生成的图片下载失败，再试一次', 502);
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    if (!buf.length || buf.length > 12 * 1024 * 1024) throw bad('AI 生成的图片太大或为空，再试一次', 502);
+    return { data: [{ b64_json: buf.toString('base64') }] };
+  }
+  return aiCall(cfg, '/compatible-mode/v1/images/generations', {
+    model: cfg.imageModel,
+    prompt,
+    image: list.length === 1 ? list[0] : list,
+    n: 1,
+    ...(size ? { size } : {}),
+    watermark: false,
+    prompt_extend: promptExtend,
+    response_format: 'b64_json',
+  });
 }
 
 function parseAiJson(text) {
@@ -523,6 +642,10 @@ function sanitizeOutfit(input) {
     createdAt: Number(input.createdAt) || now(),
     wornDates: Array.isArray(input.wornDates) ? [...new Set(input.wornDates.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))].slice(0, 400) : [],
     signature: cleanText(input.signature, 800),
+    // 图鉴卡片可引用一张服务端缓存的 AI 真人上身图；图片本体不进 state JSON。
+    renderKey: /^[a-f0-9]{32,64}$/.test(String(input.renderKey || '')) ? String(input.renderKey) : '',
+    renderModel: cleanText(input.renderModel, 40),
+    renderAt: Number(input.renderAt) || 0,
   };
 }
 
@@ -540,6 +663,53 @@ function sanitizeWeather(w) {
   };
 }
 
+function isValidDateKey(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+  if (!m) return false;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  return d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]);
+}
+
+// 身材档案完全可选。只保存身高、体型自述和版型偏好；不保存体重，也不做评分。
+// strict 用于用户主动保存时给出明确报错；导入/读取旧数据时则忽略无效字段。
+function sanitizeBodyProfile(input, { strict = false } = {}) {
+  const p = input && typeof input === 'object' ? input : {};
+  const out = {};
+  if (p.height !== '' && p.height != null) {
+    const height = Number(p.height);
+    if (!Number.isFinite(height) || height < 120 || height > 220) {
+      if (strict) throw bad('身高请填 120–220cm 之间的数字');
+    } else out.height = Math.round(height);
+  }
+  const shape = String(p.shape || '');
+  if (shape) {
+    if (!BODY_SHAPE_IDS.has(shape)) {
+      if (strict) throw bad('体型选项不对');
+    } else out.shape = shape;
+  }
+  const fit = String(p.fit || '');
+  if (fit) {
+    if (!BODY_FIT_IDS.has(fit)) {
+      if (strict) throw bad('版型偏好选项不对');
+    } else out.fit = fit;
+  }
+  if (out.height || out.shape || out.fit) out.updatedAt = now();
+  return out;
+}
+
+function sanitizeCalendarPlan(input) {
+  if (!Array.isArray(input)) return [];
+  const byDate = new Map();
+  for (const x of input) {
+    if (!x || typeof x !== 'object') continue;
+    const date = String(x.date || '');
+    const outfitId = cleanText(x.outfitId, 100);
+    if (!isValidDateKey(date) || !outfitId) continue;
+    byDate.set(date, { date, outfitId });
+  }
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(0, 400);
+}
+
 function sanitizeMeta(input) {
   const meta = input && typeof input === 'object' ? input : {};
   const out = {};
@@ -547,6 +717,11 @@ function sanitizeMeta(input) {
   if (SCENE_SET.has(meta.lastScene) || meta.lastScene === '') out.lastScene = meta.lastScene;
   if (Number.isFinite(Number(meta.tipOffset))) out.tipOffset = Number(meta.tipOffset);
   if (meta.weather) out.weather = sanitizeWeather(meta.weather);
+  if (meta.bodyProfile && typeof meta.bodyProfile === 'object') {
+    const profile = sanitizeBodyProfile(meta.bodyProfile);
+    if (Object.keys(profile).length) out.bodyProfile = profile;
+  }
+  if (Array.isArray(meta.calendarPlan)) out.calendarPlan = sanitizeCalendarPlan(meta.calendarPlan);
   if (Array.isArray(meta.wearLog)) {
     out.wearLog = meta.wearLog
       .filter((x) => x && typeof x === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(x.date))
@@ -613,6 +788,9 @@ function deleteItemFromState(state, itemId) {
     state.meta.wearLog = state.meta.wearLog
       .map((w) => ({ ...w, itemIds: (w.itemIds || []).filter((x) => x !== itemId) }))
       .filter((w) => !removedOutfits.includes(w.outfitId));
+  }
+  if (Array.isArray(state.meta.calendarPlan) && removedOutfits.length) {
+    state.meta.calendarPlan = state.meta.calendarPlan.filter((p) => !removedOutfits.includes(p.outfitId));
   }
   return { removedOutfits };
 }
@@ -696,6 +874,7 @@ const MIME = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
+  '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
@@ -864,6 +1043,25 @@ async function handleApi(req, res, url) {
   const auth = requireAuth(req);
   if (m !== 'GET' && m !== 'HEAD') checkWrite(req, auth);
 
+  // 图鉴里的 AI 真人上身图：只允许本人按缓存 key 读取，图片不进 state JSON。
+  const aiRenderMatch = p.match(/^\/api\/ai\/renders\/([a-f0-9]{32,64})$/);
+  if (m === 'GET' && aiRenderMatch) {
+    const row = DB.prepare('SELECT image FROM ai_renders WHERE user_id = ? AND cache_key = ?')
+      .get(auth.user.id, aiRenderMatch[1]);
+    if (!row) throw bad('这张 AI 上身图不存在或已过期', 404);
+    const parts = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(row.image);
+    if (!parts) throw bad('这张 AI 上身图格式不对', 500);
+    const img = Buffer.from(parts[2], 'base64');
+    res.writeHead(200, {
+      ...commonHeaders(req),
+      'Content-Type': `image/${parts[1]}`,
+      'Cache-Control': 'private, max-age=31536000, immutable',
+      'Content-Length': String(img.length),
+    });
+    res.end(img);
+    return;
+  }
+
   if (m === 'POST' && p === '/api/auth/logout') {
     DB.prepare('DELETE FROM sessions WHERE id = ?').run(auth.sessionId);
     audit(auth.user.id, 'auth.logout', '', req);
@@ -1019,7 +1217,7 @@ async function handleApi(req, res, url) {
     const id = decodeURIComponent(wearMatch[1]);
     const body = await readBody(req);
     const date = String(body.date || '');
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw bad('日期格式不对');
+    if (!isValidDateKey(date)) throw bad('日期格式不对');
     const state = readState(auth.user.id);
     const outfit = state.outfits.find((o) => o.id === id);
     if (!outfit) throw bad('找不到这套搭配', 404);
@@ -1027,6 +1225,8 @@ async function handleApi(req, res, url) {
     const log = Array.isArray(state.meta.wearLog) ? state.meta.wearLog.filter((x) => x.date !== date) : [];
     log.push({ date, outfitId: id, itemIds: [...outfit.itemIds] });
     state.meta.wearLog = log;
+    // 真正穿上的这一天，不再保留「计划」标记。
+    if (Array.isArray(state.meta.calendarPlan)) state.meta.calendarPlan = state.meta.calendarPlan.filter((x) => x.date !== date);
     writeState(auth.user.id, state);
     audit(auth.user.id, 'outfit.wear', `${date} · ${outfit.itemIds.length} 件`, req);
     return sendJson(req, res, 200, { outfit, meta: state.meta });
@@ -1039,9 +1239,29 @@ async function handleApi(req, res, url) {
     if (!state.outfits.some((o) => o.id === id)) throw bad('找不到这套搭配', 404);
     state.outfits = state.outfits.filter((o) => o.id !== id);
     if (Array.isArray(state.meta.wearLog)) state.meta.wearLog = state.meta.wearLog.filter((x) => x.outfitId !== id);
+    if (Array.isArray(state.meta.calendarPlan)) state.meta.calendarPlan = state.meta.calendarPlan.filter((x) => x.outfitId !== id);
     writeState(auth.user.id, state);
     audit(auth.user.id, 'outfit.delete', id, req);
     return sendJson(req, res, 200, { state });
+  }
+
+  // 穿搭日历：每天最多排一套图鉴里的搭配；outfitId 为空表示取消这一天的排期。
+  // 排期只写 calendarPlan，不动 wornDates / wearLog，所以未来的安排不会被算成「穿过」。
+  if (m === 'POST' && p === '/api/calendar') {
+    const body = await readBody(req);
+    const date = String(body.date || '');
+    if (!isValidDateKey(date)) throw bad('日期格式不对');
+    const outfitId = cleanText(body.outfitId, 100);
+    const state = readState(auth.user.id);
+    const plan = (Array.isArray(state.meta.calendarPlan) ? state.meta.calendarPlan : []).filter((x) => x.date !== date);
+    if (outfitId) {
+      if (!state.outfits.some((o) => o.id === outfitId)) throw bad('找不到这套搭配', 404);
+      plan.push({ date, outfitId });
+    }
+    state.meta.calendarPlan = plan.sort((a, b) => a.date.localeCompare(b.date));
+    writeState(auth.user.id, state);
+    audit(auth.user.id, outfitId ? 'calendar.plan' : 'calendar.clear', date, req);
+    return sendJson(req, res, 200, { meta: state.meta });
   }
 
   if (m === 'PATCH' && p === '/api/meta') {
@@ -1053,13 +1273,30 @@ async function handleApi(req, res, url) {
     else if (key === 'lastTemp') state.meta.lastTemp = Number(body.value);
     else if (key === 'lastScene') state.meta.lastScene = SCENE_SET.has(body.value) || body.value === '' ? body.value : '';
     else if (key === 'tipOffset') state.meta.tipOffset = Number(body.value) || 0;
+    else if (key === 'bodyProfile') state.meta.bodyProfile = sanitizeBodyProfile(body.value, { strict: true });
     writeState(auth.user.id, state);
+    if (key === 'bodyProfile') {
+      audit(auth.user.id, Object.keys(state.meta.bodyProfile).length ? 'account.body_profile_update' : 'account.body_profile_clear', '', req);
+      return sendJson(req, res, 200, { ok: true, bodyProfile: state.meta.bodyProfile });
+    }
     return sendJson(req, res, 200, { ok: true });
   }
 
   if (m === 'POST' && p === '/api/import') {
     const body = await readBody(req);
     const state = sanitizeState(body);
+    // 导入到别的账号时，旧账号的 renderKey 不再可用；清掉引用，避免图鉴里出现坏图。
+    for (const o of state.outfits) {
+      if (o.renderKey && !DB.prepare('SELECT 1 AS ok FROM ai_renders WHERE user_id = ? AND cache_key = ?').get(auth.user.id, o.renderKey)) {
+        o.renderKey = '';
+        o.renderModel = '';
+        o.renderAt = 0;
+      }
+    }
+    const outfitIds = new Set(state.outfits.map((o) => o.id));
+    if (Array.isArray(state.meta.calendarPlan)) {
+      state.meta.calendarPlan = state.meta.calendarPlan.filter((p) => outfitIds.has(p.outfitId));
+    }
     writeState(auth.user.id, state);
     audit(auth.user.id, 'data.import', `${state.items.length} 件单品 / ${state.outfits.length} 套图鉴`, req);
     return sendJson(req, res, 200, { state });
@@ -1068,6 +1305,7 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/data/clear') {
     const state = emptyState();
     writeState(auth.user.id, state);
+    DB.prepare('DELETE FROM ai_renders WHERE user_id = ?').run(auth.user.id);
     audit(auth.user.id, 'data.clear', '清空衣橱、图鉴和穿着记录', req);
     return sendJson(req, res, 200, { state });
   }
@@ -1128,7 +1366,7 @@ async function handleApi(req, res, url) {
     if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
     const prompt = '你是一个服装识别助手。识别图中最主要的那一件衣物。只输出 JSON，不要 markdown 代码块，不要解释。格式：{"name":"简短中文名称（最多24字）","category":"top|bottom|dress|outer|shoes|accessory 之一","color":"米色|白色|黑色|灰色|棕色|蓝色|绿色|红色|粉色|黄色|紫色|花色|其他 之一","warmth":1到5的整数（1最薄，5最厚）,"occasions":["日常","通勤","约会","运动","面试"]中的若干项}';
     const data = await aiCall(aiCfg, '/compatible-mode/v1/chat/completions', {
-      model: AI_CONFIG.visionModel,
+      model: aiCfg.visionModel,
       messages: [{
         role: 'user',
         content: [
@@ -1159,15 +1397,7 @@ async function handleApi(req, res, url) {
     const itemName = cleanText(body.name, 24);
     const what = itemName || '这件衣物';
     const prompt = `这是一张「${what}」的穿着照或平铺照。请只保留最外层这件「${what}」，做成一件平铺的商品图。完全移除模特、头、双手、手臂、裤子、鞋、包和所有背景。只显示这件衣物本身，不要人体，透明背景 PNG，边缘干净。不要文字，不要阴影。`;
-    const data = await aiCall(aiCfg, '/compatible-mode/v1/images/generations', {
-      model: AI_CONFIG.imageModel,
-      prompt,
-      image,
-      n: 1,
-      watermark: false,
-      prompt_extend: false,
-      response_format: 'b64_json',
-    });
+    const data = await aiImageCall(aiCfg, { prompt, images: [image] });
     const b64 = data?.data?.[0]?.b64_json;
     if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
     if (!aiCfg.own) aiCharge(auth.user.id, 'cutout');
@@ -1186,14 +1416,16 @@ async function handleApi(req, res, url) {
 
   if (m === 'POST' && p === '/api/ai/tryon') {
     const aiCfg = aiConfigFor(auth.user.id);
-    if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
     const jobId = aiJobIdFromBody(body);
     if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
+    const modelId = cleanText(body.modelId, 40);
+    const virtualModel = modelId ? VIRTUAL_MODELS.find((m) => m.id === modelId) : null;
+    if (modelId && !virtualModel) throw bad('没有这个虚拟模特，换一个试试');
     const person = typeof body.person === 'string' ? body.person : '';
     const ids = Array.isArray(body.itemIds) ? body.itemIds.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 8) : [];
-    if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(person)) throw bad('先上传一张你的全身照');
-    if (person.length > 4_000_000) throw bad('人像照片太大了', 413);
+    if (!virtualModel && !/^data:image\/(jpeg|jpg|png|webp);base64,/.test(person)) throw bad('先上传一张你的全身照');
+    if (!virtualModel && person.length > 4_000_000) throw bad('人像照片太大了', 413);
     if (!ids.length) throw bad('先选一套要试穿的衣服');
     const st = readState(auth.user.id);
     let photos = Array.isArray(body.garments)
@@ -1209,21 +1441,52 @@ async function handleApi(req, res, url) {
     }
     if (!photos.length) throw bad('这套里没有可用于试穿的实物照片');
     if (photos.reduce((n, p) => n + p.length, 0) > 24_000_000) throw bad('试穿图片总大小太大了', 413);
-    const prompt = '第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的这些衣服。后面的图片是要试穿的服饰，包含上衣、外套、裤子、连衣裙、鞋子和配饰，请把每一件都穿到人物身上，尤其不要漏掉鞋子。衣物要贴合身体，颜色、款式和材质细节与参考图一致。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。';
-    const data = await aiCall(aiCfg, '/compatible-mode/v1/images/generations', {
-      model: AI_CONFIG.imageModel,
+
+    // 虚拟模特：服务端自己加载固定人像，按套装内容缓存；命中缓存不调用模型、不扣额度。
+    // 用户自己的照片：仍按原链路直接生成，不落盘（隐私考虑）。
+    let renderKey = '';
+    if (virtualModel) {
+      renderKey = tryonRenderKey(virtualModel.id, ids, st);
+      const cached = DB.prepare('SELECT image FROM ai_renders WHERE user_id = ? AND cache_key = ?')
+        .get(auth.user.id, renderKey);
+      if (cached && body.force !== true) {
+        const payload = { image: cached.image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel.id, cached: true };
+        if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
+        return sendJson(req, res, 200, payload);
+      }
+    }
+
+    if (!aiCfg.own) aiQuota(auth.user.id);
+    const itemList = ids
+      .map((id) => {
+        const it = st.items.find((x) => x.id === id);
+        return it ? `${it.name}（${CAT_LABEL[it.category] || it.category || '单品'}）` : '';
+      })
+      .filter(Boolean)
+      .join('、');
+    const prompt = virtualModel
+      ? `第一张图片是虚拟模特的全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的服饰。本次必须出现的服饰清单：${itemList || '见后面的服饰图片'}。请逐件核对清单：每一件都必须出现在画面中，颜色、款式、材质与参考图一致，尤其不要漏掉鞋子和配饰；如果清单里有包，请让模特手提或斜挎。请用这些服饰替换人物原本的基础衣物，清单里没有的衣物不要添加。只改变身上的衣物，不要改变人物长相、姿势和背景，不要增加物品，不要文字。生成一张自然真实的全身穿搭照片。`
+      : `第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的衣服。本次必须出现的服饰清单：${itemList || '见后面的服饰图片'}。请逐件核对清单：每一件都必须出现在画面中，颜色、款式、材质与参考图一致，尤其不要漏掉鞋子和配饰；如果清单里有包，请让模特手提或斜挎。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。`;
+    const data = await aiImageCall(aiCfg, {
       prompt,
-      image: [person, ...photos],
-      n: 1,
-      watermark: false,
-      prompt_extend: false,
-      response_format: 'b64_json',
+      images: [virtualModel ? virtualModelPicture(virtualModel) : person, ...photos],
+      size: '1024x1536',
     });
     const b64 = data?.data?.[0]?.b64_json;
     if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
     if (!aiCfg.own) aiCharge(auth.user.id, 'tryon');
-    audit(auth.user.id, 'ai.tryon', `${ids.length} 件`, req);
-    const payload = { image: `data:image/png;base64,${b64}`, remaining: aiStatus(auth.user.id).remaining };
+    const image = `data:image/png;base64,${b64}`;
+    if (virtualModel) {
+      DB.prepare(
+        `INSERT INTO ai_renders (user_id, cache_key, image, model_id, item_ids, created_at)
+         VALUES (?,?,?,?,?,?)
+         ON CONFLICT(user_id, cache_key) DO UPDATE SET image = excluded.image, model_id = excluded.model_id,
+           item_ids = excluded.item_ids, created_at = excluded.created_at`,
+      ).run(auth.user.id, renderKey, image, virtualModel.id, JSON.stringify(ids), now());
+      pruneAiRenders(auth.user.id);
+    }
+    audit(auth.user.id, 'ai.tryon', `${ids.length} 件${virtualModel ? ` · 虚拟模特 ${virtualModel.name}` : ''}`, req);
+    const payload = { image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '' };
     if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
     return sendJson(req, res, 200, payload);
   }
@@ -1275,7 +1538,7 @@ async function handleApi(req, res, url) {
 
 function isAllowedStatic(rel) {
   if (rel === '/index.html' || rel === '/app.js' || rel === '/styles.css' || rel === '/manifest.webmanifest' || rel === '/sw.js' || rel === '/.nojekyll') return true;
-  return rel.startsWith('/js/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/') || rel === '/vendor/three.module.min.js' || rel.startsWith('/vendor/human/');
+  return rel.startsWith('/js/') || rel.startsWith('/assets/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/');
 }
 
 function serveStatic(req, res, url) {
@@ -1361,9 +1624,13 @@ server.on('error', (err) => {
 
 function lanAddresses() {
   const out = [];
+  const isPrivate = (ip) =>
+    /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
   for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    // 只列真实局域网网卡，别把 docker / bridge / VPN 的虚拟地址当成“手机同 Wi-Fi”地址。
+    if (!/^(en|eth|wlan)/i.test(name)) continue;
     for (const addr of list || []) {
-      if (addr.family === 'IPv4' && !addr.internal) out.push({ name, address: addr.address });
+      if (addr.family === 'IPv4' && !addr.internal && isPrivate(addr.address)) out.push({ name, address: addr.address });
     }
   }
   return out;

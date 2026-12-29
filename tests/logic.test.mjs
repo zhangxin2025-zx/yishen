@@ -125,6 +125,22 @@ test('「换一套」能给出不同的搭配', () => {
   assert.notEqual(outfitSignature(second.itemIds), first.signature);
 });
 
+test('版型偏好只调整同温同场合下的小权重：宽松选卫衣、利落选修身衬衫', () => {
+  const fitWardrobe = [
+    { id: 't-loose', code: 1, name: '灰色宽松卫衣', category: 'top', color: '灰色', warmth: 3, occasions: ['日常'] },
+    { id: 't-fitted', code: 2, name: '白色修身衬衫', category: 'top', color: '白色', warmth: 3, occasions: ['日常'] },
+    { id: 'b1', code: 3, name: '黑色直筒裤', category: 'bottom', color: '黑色', warmth: 3, occasions: ['日常'] },
+    { id: 's1', code: 4, name: '白色小白鞋', category: 'shoes', color: '白色', warmth: 2, occasions: ['日常'] },
+  ];
+  const rng = () => 0.5;
+  const relaxed = recommend(fitWardrobe, { temp: 18, scene: '日常', fit: 'relaxed', rng });
+  const tailored = recommend(fitWardrobe, { temp: 18, scene: '日常', fit: 'tailored', rng });
+  assert.equal(relaxed.ok, true);
+  assert.equal(tailored.ok, true);
+  assert.ok(relaxed.itemIds.includes('t-loose'), '宽松偏好应优先带「宽松」的上装');
+  assert.ok(tailored.itemIds.includes('t-fitted'), '利落偏好应优先带「修身」的上装');
+});
+
 test('parseRequirement 能识别名字和排除词', () => {
   const parsed = parseRequirement('想穿燕麦色圆领毛衣，不要裙子', wardrobe);
   assert.ok(parsed.mustIds.has('t3'));

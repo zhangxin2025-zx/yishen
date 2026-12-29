@@ -151,13 +151,24 @@ function weighted(list, rng) {
   return poolArr[0].item;
 }
 
+// 版型偏好只从名称/备注里找很轻的关键词线索，作为同温同场合下的小权重；
+// 温度仍然优先，也不会根据身高/体型去评判或限制穿什么。
+const FIT_KEYWORDS = {
+  relaxed: ['宽松', '阔腿', '直筒', '开衫', '卫衣', '工装', '落肩', 'oversize', '休闲', '束脚'],
+  tailored: ['修身', '西装', '风衣', '大衣', '高领', '衬衫', '半裙', '收腰', '利落'],
+};
+
 function scored(itemsOfCat, target, opts) {
-  const { scene, recentItemIds, rng } = opts;
+  const { scene, recentItemIds, rng, fit } = opts;
   return itemsOfCat
     .map((item) => {
       let score = 50 - Math.abs((Number(item.warmth) || 3) - target) * 22;
       if (scene && (item.occasions || []).includes(scene)) score += 12;
       if (recentItemIds && recentItemIds.has(item.id)) score -= 16;
+      if (fit && FIT_KEYWORDS[fit]) {
+        const text = `${item.name || ''} ${item.note || ''}`;
+        if (FIT_KEYWORDS[fit].some((word) => text.includes(word))) score += 6;
+      }
       score += rng() * 14;
       return { item, score };
     })
@@ -169,7 +180,7 @@ function scored(itemsOfCat, target, opts) {
  * @param {object[]} items
  * @param {{temp?:number, scene?:string, requirement?:string,
  *          excludeSignatures?:string[], recentItemIds?:Iterable<string>,
- *          rng?:() => number}} options
+ *          fit?:'relaxed'|'regular'|'tailored', rng?:() => number}} options
  */
 export function recommend(items, options = {}) {
   const temp = Number.isFinite(Number(options.temp)) ? Number(options.temp) : DEFAULT_TEMP;
@@ -177,6 +188,7 @@ export function recommend(items, options = {}) {
   const requirement = options.requirement || '';
   const excludeSignatures = new Set(options.excludeSignatures || []);
   const recentItemIds = new Set(options.recentItemIds || []);
+  const fit = options.fit === 'relaxed' || options.fit === 'tailored' ? options.fit : '';
   const rng = options.rng || Math.random;
 
   if (!Array.isArray(items) || items.length === 0) {
@@ -238,7 +250,7 @@ export function recommend(items, options = {}) {
     if (useDress) {
       const d = mustDress
         ? mustByCat.dress[0]
-        : weighted(scored(byCat.dress, plan.core, { scene, recentItemIds, rng }), rng);
+        : weighted(scored(byCat.dress, plan.core, { scene, recentItemIds, rng, fit }), rng);
       if (!d) continue;
       ids.push(d.id);
       warmthError += Math.abs((Number(d.warmth) || 3) - plan.core);
@@ -246,10 +258,10 @@ export function recommend(items, options = {}) {
       if (!canTopBottom) continue;
       const t = mustTop
         ? mustByCat.top[0]
-        : weighted(scored(byCat.top, plan.core, { scene, recentItemIds, rng }), rng);
+        : weighted(scored(byCat.top, plan.core, { scene, recentItemIds, rng, fit }), rng);
       const b = mustBottom
         ? mustByCat.bottom[0]
-        : weighted(scored(byCat.bottom, plan.core, { scene, recentItemIds, rng }), rng);
+        : weighted(scored(byCat.bottom, plan.core, { scene, recentItemIds, rng, fit }), rng);
       if (!t || !b) continue;
       ids.push(t.id, b.id);
       warmthError += Math.abs((Number(t.warmth) || 3) - plan.core) + Math.abs((Number(b.warmth) || 3) - plan.core);
@@ -263,7 +275,7 @@ export function recommend(items, options = {}) {
         ids.push(mustOuter.id);
         warmthError += Math.abs((Number(mustOuter.warmth) || 3) - plan.outer);
       } else if ((byCat.outer || []).length) {
-        const o = weighted(scored(byCat.outer, plan.outer, { scene, recentItemIds, rng }), rng);
+        const o = weighted(scored(byCat.outer, plan.outer, { scene, recentItemIds, rng, fit }), rng);
         if (o) {
           ids.push(o.id);
           warmthError += Math.abs((Number(o.warmth) || 3) - plan.outer) * 0.6;
@@ -276,14 +288,14 @@ export function recommend(items, options = {}) {
     // 鞋（没有也不阻塞）
     if ((byCat.shoes || []).length) {
       const mustShoes = mustByCat.shoes && mustByCat.shoes.length ? mustByCat.shoes[0] : null;
-      const sh = mustShoes || weighted(scored(byCat.shoes, Math.max(1, plan.core - 0.6), { scene, recentItemIds, rng }), rng);
+      const sh = mustShoes || weighted(scored(byCat.shoes, Math.max(1, plan.core - 0.6), { scene, recentItemIds, rng, fit }), rng);
       if (sh) ids.push(sh.id);
     }
 
     // 配饰（最多一件，有就顺手加）
     if ((byCat.accessory || []).length) {
       const mustAcc = mustByCat.accessory && mustByCat.accessory.length ? mustByCat.accessory[0] : null;
-      const acc = mustAcc || (rng() < 0.6 ? weighted(scored(byCat.accessory, 1, { scene, recentItemIds, rng }), rng) : null);
+      const acc = mustAcc || (rng() < 0.6 ? weighted(scored(byCat.accessory, 1, { scene, recentItemIds, rng, fit }), rng) : null);
       if (acc) ids.push(acc.id);
     }
 

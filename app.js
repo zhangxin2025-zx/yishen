@@ -1,11 +1,11 @@
-// 一身 · 电子衣橱 PWA —— v0.2 账号版
+// 一身 · 电子衣橱 PWA —— v0.5 账号版
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
   ApiError, setCsrfToken, onUnauthorized,
   getMe, login, register, logout,
   getState, saveItem, addSampleItems, deleteItem as deleteItemApi,
-  saveOutfit, wearOutfit as wearOutfitApi, deleteOutfit as deleteOutfitApi,
+  saveOutfit, wearOutfit as wearOutfitApi, setCalendarPlan, deleteOutfit as deleteOutfitApi,
   patchMeta, importData, clearData,
   updateProfile, changePassword, listSessions, revokeSession, revokeOtherSessions,
   deleteAccount, getSecurityAudit, getAdminOverview, setUserDisabled,
@@ -19,9 +19,13 @@ import {
 import { makeSampleItems } from './js/sample.js';
 import { icon } from './js/icons.js';
 import { createAvatarView } from './js/avatar3d.js';
+import {
+  VIRTUAL_MODELS, DEFAULT_VIRTUAL_MODEL, getVirtualModel,
+  BODY_SHAPES, BODY_FITS, BODY_SHAPE_IDS, BODY_FIT_IDS, recommendedModelForProfile,
+} from './js/virtual-models.js';
 
 const app = document.getElementById('app');
-const ROUTES = ['today', 'closet', 'avatar', 'looks', 'me', 'settings', 'admin'];
+const ROUTES = ['today', 'calendar', 'closet', 'avatar', 'looks', 'me', 'settings', 'admin'];
 
 const state = {
   ready: false,
@@ -44,6 +48,11 @@ const state = {
     aiStatus: null,
     myAiConfig: null,
     avatar: { selection: {}, slot: 'top', transforms: {} },
+    renderModel: DEFAULT_VIRTUAL_MODEL,
+    calendarWeek: '',
+    calendarPickDate: '',
+    batch: null,
+    bodyDraft: null,
     aiBusy: '',
     aiFilled: false,
     tryon: null,
@@ -64,9 +73,9 @@ const state = {
   },
 };
 const aiEnriching = new Set();
+let sampleBusy = false;
 let avatarView = null;
 let avatarImportSeq = 0;
-let avatarHumanPkgPromise = null;
 
 /* ---------- 小工具 ---------- */
 
@@ -79,6 +88,22 @@ function dateKey(d = new Date()) {
 
 function dateLabel(d = new Date()) {
   return `${d.getMonth() + 1}月${d.getDate()}日 · 周${'日一二三四五六'[d.getDay()]}`;
+}
+
+function dateFromKey(key) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ''));
+  if (!m) return new Date();
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+function addDays(date, days) {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
+}
+
+/** 周一作为一周的开始。 */
+function weekStartDate(date = new Date()) {
+  const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  return addDays(d, -((d.getDay() + 6) % 7));
 }
 
 function shortDate(ts) {
@@ -152,9 +177,15 @@ function dropAuth() {
   state.ui.audits = [];
   state.ui.admin = null;
   state.ui.tryon = null;
+  if (state.ui.batch) state.ui.batch.cancelled = true;
+  state.ui.batch = null;
+  state.ui.bodyDraft = null;
+  state.ui.calendarWeek = '';
+  state.ui.calendarPickDate = '';
   state.ui.aiBusy = '';
   state.ui.aiStatus = null;
   state.ui.avatar = { selection: {}, slot: 'top', transforms: {} };
+  state.ui.renderModel = DEFAULT_VIRTUAL_MODEL;
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.bootError = '';
@@ -185,6 +216,11 @@ async function loadAccountState() {
   state.ui.catFilter = 'all';
   state.ui.requirement = '';
   state.ui.screen = null;
+  state.ui.batch = null;
+  state.ui.bodyDraft = null;
+  state.ui.calendarWeek = dateKey(weekStartDate());
+  state.ui.calendarPickDate = '';
+  state.ui.renderModel = recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL;
   queuePendingAi();
 }
 
@@ -290,6 +326,7 @@ function render(opts = {}) {
 
   let html = '';
   if (state.route === 'today') html = renderToday();
+  else if (state.route === 'calendar') html = renderCalendar();
   else if (state.route === 'closet') html = renderCloset();
   else if (state.route === 'avatar') html = renderAvatar();
   else if (state.route === 'looks') html = renderLooks();
@@ -309,6 +346,7 @@ function render(opts = {}) {
 function renderTabbar() {
   const tabs = [
     ['today', '今天', 'sun'],
+    ['calendar', '日历', 'calendar'],
     ['closet', '衣橱', 'hanger'],
     ['avatar', '试衣', 'sparkle'],
     ['looks', '图鉴', 'book'],
@@ -324,6 +362,9 @@ function renderTabbar() {
 
 function renderScreen() {
   if (state.ui.screen === 'item') return renderEditor();
+  if (state.ui.screen === 'batch') return renderBatch();
+  if (state.ui.screen === 'body') return renderBodyProfile();
+  if (state.ui.screen === 'calendar-pick') return renderCalendarPicker();
   if (state.ui.screen === 'result') return renderResult();
   if (state.ui.screen === 'saved') return renderSavedOutfit();
   if (state.ui.screen === 'swap') return renderSwap();
@@ -463,18 +504,18 @@ function renderSettings() {
     </section>
 
     <section class="card me-card">
-      <div class="card-top"><span class="kicker">${icon('sparkle', 15)} AI 模型</span><span class="role-pill">官方</span></div>
+      <div class="card-top"><span class="kicker">${icon('sparkle', 15)} AI 模型</span><span class="role-pill">${state.ui.aiStatus && !state.ui.aiStatus.official && state.ui.aiStatus.ready ? '我的' : state.ui.aiStatus?.tokenPlan ? '套餐' : '官方'}</span></div>
       ${state.ui.aiStatus
         ? (state.ui.aiStatus.ready
-          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>今日还剩 <b>${state.ui.aiStatus.remaining}</b> / ${state.ui.aiStatus.limit} 次，所有账号都能用，不用自己填 Key。</p>`
-          : '<p class="hint">官方模型还没配置。</p>')
+          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>${state.ui.aiStatus.official ? `今日还剩 <b>${state.ui.aiStatus.remaining}</b> / ${state.ui.aiStatus.limit} 次${state.ui.aiStatus.tokenPlan ? '（应用内每日上限，套餐用量以百炼控制台为准）。' : '，所有账号都能用，不用自己填 Key。'}` : '使用你自己的 Key，不占官方每日额度。'}</p>`
+          : '<p class="hint">AI 模型还没有配置。添加单品时手动选类别、颜色和厚薄就能保存；也可以展开下方，填自己的模型。</p>')
         : '<p class="hint">正在加载…</p>'}
       ${state.ui.myAiConfig && state.ui.myAiConfig.configured
         ? `<p class="hint"><b>当前：我的模型</b>（Key …${esc(state.ui.myAiConfig.keyHint)}）</p>`
-        : '<p class="hint">当前：官方模型（不消耗自己的 Key）</p>'}
+        : `<p class="hint">${state.ui.aiStatus && state.ui.aiStatus.ready ? (state.ui.aiStatus.tokenPlan ? '当前：Token Plan 套餐（走套餐额度，不消耗按量余额）' : '当前：官方模型（不消耗自己的 Key）') : '当前：还没有可用模型'}</p>`}
       <details class="ai-config">
         <summary>${state.ui.myAiConfig && state.ui.myAiConfig.configured ? '修改自己的模型' : '添加自己的模型（千问 / 百炼 API Key）'}</summary>
-        <label class="field-label">Base URL（百炼 workspace 根地址 / 完整 compatible-mode/v1，或任意 OpenAI 兼容 .../v1）
+        <label class="field-label">Base URL（百炼 workspace / Token Plan 根地址、完整 compatible-mode/v1，或任意 OpenAI 兼容 .../v1）
           <input id="aiBaseUrl" class="text-input" placeholder="https://ws-xxxx.cn-beijing.maas.aliyuncs.com" value="${esc(state.ui.myAiConfig?.baseUrl || '')}">
         </label>
         <label class="field-label">API Key
@@ -562,7 +603,7 @@ function renderAdmin() {
       <div class="card-top"><span class="kicker">${icon('sparkle', 15)} 官方模型</span><span class="hint">Key …${esc(ai.keyHint || '无')}</span></div>
       <details class="ai-config">
         <summary>官方模型设置（所有用户共用）</summary>
-        <label class="field-label">Base URL（百炼 workspace 根地址或完整的 .../compatible-mode/v1；也支持 OpenAI 兼容 .../v1）<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
+        <label class="field-label">Base URL（百炼 workspace / Token Plan 根地址、完整的 .../compatible-mode/v1；也支持 OpenAI 兼容 .../v1）<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
         <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key"></label>
         <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}"></label>
         <label class="field-label">抠图 / 试穿模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>
@@ -607,7 +648,7 @@ function renderToday() {
     ${hasItems ? renderTempCard() : renderStarter()}
     ${hasItems ? renderPlanCard() : ''}
     ${hasItems ? renderQuickStats() : ''}
-    ${renderLifeTip(tip)}
+    ${hasItems ? renderLifeTip(tip) : ''}
   `;
 }
 
@@ -686,7 +727,7 @@ function renderQuickStats() {
     <div class="quick-stats">
       <a href="#/closet" class="stat"><strong>${state.items.length}</strong><span>件单品</span></a>
       <a href="#/looks" class="stat"><strong>${state.outfits.length}</strong><span>套图鉴</span></a>
-      <div class="stat"><strong>${days}</strong><span>天穿过</span></div>
+      <a href="#/calendar" class="stat"><strong>${days}</strong><span>天穿过</span></a>
     </div>`;
 }
 
@@ -698,6 +739,221 @@ function renderLifeTip(tip) {
       <p>${esc(tip.body)}</p>
       <div class="life-tip-foot"><span>${esc(tip.source)}</span><button type="button" class="link-btn" data-action="next-tip">换一条 ${icon('refresh', 13)}</button></div>
     </article>`;
+}
+
+/* ---------- 穿搭日历 ---------- */
+
+function calendarPlan() {
+  return Array.isArray(state.meta.calendarPlan) ? state.meta.calendarPlan : [];
+}
+
+function calendarWeekStart() {
+  const base = state.ui.calendarWeek ? dateFromKey(state.ui.calendarWeek) : new Date();
+  return weekStartDate(base);
+}
+
+function calendarWeekRangeText(start) {
+  const end = addDays(start, 6);
+  const left = `${start.getFullYear()}年${start.getMonth() + 1}月${start.getDate()}日`;
+  const right = end.getFullYear() === start.getFullYear()
+    ? `${end.getMonth() + 1}月${end.getDate()}日`
+    : `${end.getFullYear()}年${end.getMonth() + 1}月${end.getDate()}日`;
+  return `${left} – ${right}`;
+}
+
+function calendarEntryForDate(date) {
+  const worn = wearLog().find((x) => x.date === date);
+  if (worn) {
+    const outfit = worn.outfitId ? state.outfits.find((o) => o.id === worn.outfitId) : null;
+    if (outfit) return { kind: 'worn', outfit };
+    const items = itemsByIds(worn.itemIds);
+    if (items.length) return { kind: 'worn', items };
+  }
+  const plan = calendarPlan().find((x) => x.date === date);
+  const outfit = plan ? state.outfits.find((o) => o.id === plan.outfitId) : null;
+  if (outfit) return { kind: 'plan', outfit };
+  return null;
+}
+
+function calendarCoverHtml(outfit, itemsOverride = null) {
+  const items = itemsOverride || itemsByIds(outfit?.itemIds || []);
+  const renderUrl = outfit ? tryonRenderUrl(outfit) : '';
+  if (renderUrl) {
+    return `<div class="cal-cover is-render"><img src="${esc(renderUrl)}" alt="" loading="lazy"></div>`;
+  }
+  if (!items.length) return `<div class="cal-cover cal-cover-empty">${icon('shirt', 22)}</div>`;
+  const covers = items.slice(0, 4);
+  return `<div class="cal-cover c${Math.min(covers.length, 4)}">${covers
+    .map((it) => `<span class="cal-cover-cell">${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : icon('shirt', 18)}</span>`)
+    .join('')}</div>`;
+}
+
+function calendarOutfitName(items, fallback = '一套搭配') {
+  const names = items.slice(0, 3).map((i) => i.name).filter(Boolean);
+  return names.length ? `${names.join('、')}${items.length > 3 ? '…' : ''}` : fallback;
+}
+
+function renderCalendar() {
+  const start = calendarWeekStart();
+  const startKey = dateKey(start);
+  const todayKey = dateKey();
+  const currentWeek = dateKey(weekStartDate()) === startKey;
+  const days = Array.from({ length: 7 }, (_, i) => addDays(start, i));
+  const entries = days.map((d) => calendarEntryForDate(dateKey(d)));
+  const plannedDays = entries.filter((e, i) => e?.kind === 'plan' && dateKey(days[i]) >= todayKey).length;
+  const wornDays = entries.filter((e) => e?.kind === 'worn').length;
+  return `
+    <header class="page-head">
+      <div class="page-head-top">
+        <p class="kicker">OUTFIT CALENDAR</p>
+        <a class="link-btn" href="#/looks">图鉴 →</a>
+      </div>
+      <h1>穿搭日历</h1>
+      <p class="page-sub">把图鉴里的套装排到某一天；到那天点「今天就穿」，才会留下穿着记录。</p>
+    </header>
+    <section class="card calendar-card" aria-label="本周穿搭日历">
+      <div class="cal-week-nav">
+        <button type="button" class="icon-btn" data-action="cal-prev-week" aria-label="上一周">${icon('arrow-left', 20)}</button>
+        <button type="button" class="cal-week-title" data-action="cal-this-week" title="回到本周">
+          <b>${calendarWeekRangeText(start)}</b>
+          <small>${currentWeek ? '本周' : '点一下回到本周'}${plannedDays ? ` · ${plannedDays} 天待穿` : ''}${wornDays ? ` · 已穿 ${wornDays} 天` : ''}</small>
+        </button>
+        <button type="button" class="icon-btn" data-action="cal-next-week" aria-label="下一周">${icon('arrow-right', 20)}</button>
+      </div>
+      <div class="calendar-days">${days.map((d) => renderCalendarDay(d, todayKey)).join('')}</div>
+    </section>
+    ${renderCalendarShelf()}
+    ${!state.outfits.length
+      ? `<div class="empty small"><p>图鉴里还没有套装，先去搭一套再来排日历。</p><a class="btn btn-outline btn-sm" href="#/today">去搭一套</a></div>`
+      : `<p class="tiny-note center cal-footnote">排期只是计划，不会计入「穿过」；真正在那天点了「今天就穿」，才会记进穿着记录和统计。${aiAvailable() ? '没有 AI 封面时，可以点那天的「AI 封面」按需生成；同一套同一模特会复用缓存。' : '当前没有配置 AI，日历用单品抠图封面展示。'}</p>`}`;
+}
+
+function renderCalendarDay(date, todayKey) {
+  const key = dateKey(date);
+  const isToday = key === todayKey;
+  const entry = calendarEntryForDate(key);
+  const dow = '一二三四五六日'[(date.getDay() + 6) % 7];
+  const items = entry?.outfit ? itemsByIds(entry.outfit.itemIds) : (entry?.items || []);
+  const renderUrl = entry?.outfit ? tryonRenderUrl(entry.outfit) : '';
+  let body;
+  if (!entry) {
+    body = `<button type="button" class="cal-empty-btn" data-action="cal-open-pick" data-date="${key}">${icon('plus', 18)}<span>排一套</span></button>`;
+  } else {
+    const names = calendarOutfitName(items);
+    const isWorn = entry.kind === 'worn';
+    const outfitId = entry.outfit?.id || '';
+    body = `
+      <div class="cal-entry">
+        ${outfitId
+          ? `<button type="button" class="cal-cover-btn" data-action="view-outfit" data-id="${esc(outfitId)}" aria-label="查看这套搭配">${calendarCoverHtml(entry.outfit)}</button>`
+          : `<span class="cal-cover-btn">${calendarCoverHtml(null, items)}</span>`}
+        <div class="cal-info">
+          <div class="cal-info-top">
+            <span class="cal-kind ${isWorn ? 'is-worn' : 'is-plan'}">${isWorn ? '已穿' : '计划'}</span>
+            ${renderUrl ? `<span class="cal-ai-tag">${icon('sparkle', 10)} AI 上身</span>` : ''}
+            ${entry.outfit?.scene ? `<span class="cal-scene">${esc(entry.outfit.scene)}</span>` : ''}
+          </div>
+          ${outfitId
+            ? `<button type="button" class="cal-outfit-name" data-action="view-outfit" data-id="${esc(outfitId)}">${esc(names)}</button>`
+            : `<div class="cal-outfit-name">${esc(names)}</div>`}
+          <div class="cal-actions">
+            ${!isWorn && isToday && outfitId ? `<button type="button" class="btn btn-primary btn-sm" data-action="wear-outfit" data-id="${esc(outfitId)}">今天就穿</button>` : ''}
+            ${!isWorn ? `<button type="button" class="btn btn-outline btn-sm" data-action="cal-open-pick" data-date="${key}">换一套</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-action="cal-clear-day" data-date="${key}">取消</button>` : ''}
+            ${aiAvailable() && !renderUrl && outfitId ? `<button type="button" class="btn btn-outline btn-sm" data-action="cal-generate" data-id="${esc(outfitId)}">${icon('sparkle', 14)} AI 封面</button>` : ''}
+          </div>
+        </div>
+      </div>`;
+  }
+  return `<div class="cal-day ${isToday ? 'is-today' : ''} ${entry ? `has-${entry.kind}` : 'is-empty'}" data-cal-date="${key}">
+    <div class="cal-date">
+      <span class="cal-dow">周${dow}</span>
+      <b class="cal-num">${date.getDate()}</b>
+      <small>${date.getMonth() + 1}月</small>
+      ${isToday ? '<span class="cal-today-tag">今天</span>' : ''}
+    </div>
+    <div class="cal-body">${body}</div>
+  </div>`;
+}
+
+function renderCalendarShelf() {
+  if (!state.outfits.length) return '';
+  const looks = [...state.outfits].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return `<section class="cal-shelf" aria-label="图鉴套装">
+    <div class="cal-shelf-head"><span class="kicker">图鉴套装</span><span class="hint">拖到日期；手机点日期里的「排一套」</span></div>
+    <div class="cal-shelf-rail">${looks.map((o) => {
+      const items = itemsByIds(o.itemIds);
+      return `<button type="button" class="cal-shelf-card" draggable="true" data-calendar-look="${esc(o.id)}" data-action="view-outfit" data-id="${esc(o.id)}">
+        ${calendarCoverHtml(o)}
+        <span class="cal-shelf-name">${esc(calendarOutfitName(items))}</span>
+        <small>${o.temp}℃${o.scene ? ` · ${esc(o.scene)}` : ''}</small>
+      </button>`;
+    }).join('')}</div>
+  </section>`;
+}
+
+function renderCalendarPicker() {
+  const date = state.ui.calendarPickDate || dateKey();
+  const d = dateFromKey(date);
+  const looks = [...state.outfits].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return `
+    <section class="screen" role="dialog" aria-modal="true" aria-label="给这一天排一套">
+      <header class="screen-top">
+        <button type="button" class="icon-btn" data-action="close-screen" aria-label="返回">${icon('arrow-left', 24)}</button>
+        <span class="screen-title">给 ${d.getMonth() + 1}月${d.getDate()}日排一套</span>
+        <span class="icon-btn invisible"></span>
+      </header>
+      <div class="screen-body">
+        <p class="hint">点一套放进去；如果那天已经排了别的，会换成这套。</p>
+        ${looks.length
+          ? `<div class="cal-pick-list">${looks.map(renderCalendarPickCard).join('')}</div>`
+          : `<div class="empty small"><p>图鉴里还没有套装。</p><a class="btn btn-outline btn-sm" href="#/today">去搭一套</a></div>`}
+      </div>
+    </section>`;
+}
+
+function renderCalendarPickCard(o) {
+  const items = itemsByIds(o.itemIds);
+  const renderUrl = tryonRenderUrl(o);
+  return `<button type="button" class="cal-pick-row" data-action="cal-pick-outfit" data-id="${esc(o.id)}">
+    ${calendarCoverHtml(o)}
+    <span class="cal-pick-info">
+      <b>${esc(calendarOutfitName(items))}</b>
+      <small>${o.temp}℃${o.scene ? ` · ${esc(o.scene)}` : ''} · ${items.length} 件${renderUrl ? ' · 有 AI 上身' : ''}</small>
+    </span>
+    ${icon('chevron-right', 16)}
+  </button>`;
+}
+
+function shiftCalendarWeek(delta) {
+  const start = calendarWeekStart();
+  state.ui.calendarWeek = dateKey(addDays(start, delta * 7));
+  render();
+}
+
+function openCalendarPick(date) {
+  state.ui.calendarPickDate = date;
+  state.ui.screen = 'calendar-pick';
+  state.ui.batch = null;
+  render({ newScreen: true });
+}
+
+async function scheduleOutfit(date, outfitId) {
+  if (!state.outfits.some((o) => o.id === outfitId)) return;
+  const r = await setCalendarPlan(date, outfitId);
+  if (r?.meta) state.meta = r.meta;
+  if (state.ui.screen === 'calendar-pick') state.ui.screen = null;
+  state.ui.calendarPickDate = '';
+  render();
+  const d = dateFromKey(date);
+  toast(`已排到 ${d.getMonth() + 1}月${d.getDate()}日`);
+}
+
+async function clearCalendarDay(date) {
+  const r = await setCalendarPlan(date, '');
+  if (r?.meta) state.meta = r.meta;
+  render();
+  toast('已取消这一天的排期');
 }
 
 /* ---------- 衣橱 ---------- */
@@ -726,6 +982,7 @@ function renderCloset() {
         <h3>衣橱还是空的</h3>
         <p>先把最常穿的 20 件录进来。<br>系统知道你有些什么，才搭得出来。</p>
         <button type="button" class="btn btn-primary btn-lg" data-action="add-item">${icon('plus', 18)} 添加第一件</button>
+        <button type="button" class="btn btn-outline btn-sm" data-action="batch-add">${icon('image', 16)} 批量添加（一次最多 9 张）</button>
         <button type="button" class="link-btn center" data-action="load-sample">先载入示例衣橱试试</button>
       </div>`;
   }
@@ -739,7 +996,10 @@ function renderCloset() {
     <header class="page-head">
       <div class="page-head-top">
         <p class="kicker">MY WARDROBE</p>
-        <button type="button" class="text-btn" data-action="add-item">${icon('plus', 17)} 添加</button>
+        <div class="page-head-actions">
+          <button type="button" class="text-btn" data-action="batch-add">${icon('image', 17)} 批量</button>
+          <button type="button" class="text-btn" data-action="add-item">${icon('plus', 17)} 添加</button>
+        </div>
       </div>
       <h1>我的衣橱</h1>
       <p class="page-sub">已录入 <b>${state.items.length}</b> 件，想到一件加一件。</p>
@@ -779,9 +1039,14 @@ function renderClosetList() {
 
 /* ---------- 添加 / 编辑单品 ---------- */
 
+function aiAvailable() {
+  return Boolean(state.ui.aiStatus && state.ui.aiStatus.ready);
+}
+
 function renderEditor() {
   const e = state.ui.edit;
   if (!e) return '';
+  const aiReady = aiAvailable();
   const chip = (value, label, field) =>
     `<button type="button" class="chip ${e[field] === value ? 'is-active' : ''}" data-action="pick-${field}" data-value="${esc(value)}">${label}</button>`;
   const warmth = WARMTHS.map(
@@ -811,12 +1076,12 @@ function renderEditor() {
           </div>
         </div>
 
-        ${e.photo ? `<p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : (state.ui.aiStatus && state.ui.aiStatus.ready ? `点「放进衣橱」会立刻保存；AI 随后在后台识别并抠图 · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '')}</p>
-        <details class="ai-manual" ${state.ui.aiBusy ? 'open' : ''}>
+        ${e.photo ? `<p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : (aiReady ? `点「放进衣橱」会立刻保存；AI 随后在后台识别并抠图${state.ui.aiStatus.official ? ` · 今日还剩 ${state.ui.aiStatus.remaining} 次` : ''}` : 'AI 未配置：填好类别和厚薄再保存，衣服照样能进推荐和试衣。')}</p>
+        <details class="ai-manual" ${state.ui.aiBusy ? 'open' : ''} ${aiReady ? '' : 'hidden'}>
           <summary>手动 AI 工具（一般不点，保存后会自动处理）</summary>
           <div class="ai-tools">
-            <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : state.ui.aiFilled ? '重新识别' : 'AI 帮我填'}</button>
-            <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : state.ui.aiFilled ? '重新抠图' : 'AI 抠透明底'}</button>
+            <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(!aiReady || state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : state.ui.aiFilled ? '重新识别' : 'AI 帮我填'}</button>
+            <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(!aiReady || state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : state.ui.aiFilled ? '重新抠图' : 'AI 抠透明底'}</button>
           </div>
         </details>
         ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
@@ -855,14 +1120,354 @@ function renderEditor() {
     </section>`;
 }
 
-/* ---------- 3D 试衣间 ---------- */
+/* ---------- 批量添加 1–9 张 ---------- */
+
+function batchStatusText(entry, ai) {
+  switch (entry.status) {
+    case 'recognizing': return 'AI 正在识别名称、类别和颜色…';
+    case 'cutout': return '正在抠透明底…';
+    case 'saving': return '正在保存…';
+    case 'done': return entry.warning ? '已加入衣橱 · 抠图没成功，暂时保留原图' : '已加入衣橱';
+    case 'error': return '这张没处理成功';
+    case 'queued': return '排队中';
+    default: return ai ? '等待开始' : (entry.category && entry.warmth ? '已填好，可以加入' : '请选类别和厚薄');
+  }
+}
+
+function renderBatchEntry(entry, index, ai, b) {
+  const canRemove = !b.started && entry.status === 'ready' && !b.busy;
+  const locked = b.busy || b.started;
+  return `<div class="batch-row ${entry.status === 'done' ? 'is-done' : ''} ${entry.status === 'error' ? 'is-error' : ''}">
+    <div class="batch-thumb">
+      ${entry.photo ? `<img src="${esc(entry.photo)}" alt="">` : icon('image', 24)}
+      <span class="batch-index">${index + 1}</span>
+    </div>
+    <div class="batch-main">
+      <div class="batch-row-top">
+        <b>${esc(entry.name || (ai ? '等待识别' : `新单品 ${index + 1}`))}</b>
+        ${entry.status === 'done' ? `<span class="batch-badge">${icon('check', 12)} 已加入</span>` : ''}
+        ${canRemove ? `<button type="button" class="batch-remove" data-action="batch-remove" data-key="${esc(entry.key)}" aria-label="移除这张照片">${icon('x', 16)}</button>` : ''}
+      </div>
+      <div class="batch-status">${batchStatusText(entry, ai)}</div>
+      ${!ai && entry.status !== 'done' ? `<div class="batch-fields">
+        <select class="batch-select" data-batch-field="category" data-key="${esc(entry.key)}" aria-label="类别" ${locked ? 'disabled' : ''}>
+          <option value="">选类别</option>
+          ${CATS.map((c) => `<option value="${c.id}" ${entry.category === c.id ? 'selected' : ''}>${c.label}</option>`).join('')}
+        </select>
+        <select class="batch-select" data-batch-field="warmth" data-key="${esc(entry.key)}" aria-label="厚薄" ${locked ? 'disabled' : ''}>
+          <option value="">选厚薄</option>
+          ${WARMTHS.map((w) => `<option value="${w.v}" ${Number(entry.warmth) === w.v ? 'selected' : ''}>${w.label}</option>`).join('')}
+        </select>
+      </div>` : ''}
+      ${entry.status === 'error' ? `<div class="batch-error">
+        <span>${esc(entry.error || '处理失败')}</span>
+        <button type="button" class="btn btn-outline btn-sm" data-action="batch-retry" data-key="${esc(entry.key)}" ${b.busy ? 'disabled' : ''}>${icon('refresh', 14)} 重试这张</button>
+      </div>` : ''}
+      ${entry.status === 'done' && entry.warning ? `<div class="batch-error batch-warning">
+        <span>${esc(entry.warning)}</span>
+        <button type="button" class="btn btn-outline btn-sm" data-action="batch-retry" data-key="${esc(entry.key)}" ${b.busy ? 'disabled' : ''}>${icon('refresh', 14)} 重试抠图</button>
+      </div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderBatch() {
+  const b = state.ui.batch;
+  if (!b) return '';
+  const ai = aiAvailable();
+  const entries = b.entries;
+  const done = entries.filter((e) => e.status === 'done').length;
+  const remaining = entries.length - done;
+  const failed = entries.filter((e) => e.status === 'error').length;
+  const started = done > 0;
+  return `
+    <section class="screen" role="dialog" aria-modal="true" aria-label="批量添加单品">
+      <header class="screen-top">
+        <button type="button" class="icon-btn" data-action="close-screen" aria-label="返回">${icon('arrow-left', 24)}</button>
+        <span class="screen-title">批量添加</span>
+        <span class="screen-code">${entries.length}/9</span>
+      </header>
+      <div class="screen-body">
+        <p class="hint">一次最多 9 张，每张照片当作一件单品。${ai ? 'AI 会逐张识别并抠图，失败的那张可以单独重试。' : '当前没有配置 AI：给每张选好类别和厚薄，再一起放进衣橱。'}</p>
+        ${ai ? `<p class="batch-quota">${icon('sparkle', 14)} 识别和抠图会消耗今日额度${state.ui.aiStatus?.remaining != null ? `，还剩 ${state.ui.aiStatus.remaining} 次` : ''}${state.ui.aiStatus?.tokenPlan ? '（应用内上限，套餐用量以百炼控制台为准）' : ''}。</p>` : ''}
+        ${!entries.length
+          ? `<label class="photo-empty batch-upload">${icon('image', 30)}<span>选 1–9 张衣物照片</span><small>可以一次多选，之后还能再加</small><input id="batchPhotos" type="file" accept="image/*" multiple hidden></label>`
+          : `<div class="batch-list">${entries.map((e, i) => renderBatchEntry(e, i, ai, b)).join('')}</div>`}
+        ${entries.length && entries.length < 9 && !b.busy
+          ? `<label class="btn btn-outline btn-block batch-more">${icon('plus', 16)} 再加几张<input id="batchPhotos" type="file" accept="image/*" multiple hidden></label>`
+          : ''}
+        ${entries.length && remaining > 0
+          ? `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="batch-start" ${b.busy ? 'disabled' : ''}>${b.busy ? `${icon('refresh', 16)} 正在逐张处理…` : (failed ? `继续处理失败项（${remaining} 件）` : (ai ? `开始识别并加入（${remaining} 件）` : `全部放进衣橱（${remaining} 件）`))}</button>`
+          : ''}
+        ${failed ? `<p class="hint center batch-summary">${done} 件已加入，${failed} 张失败；点失败那张的「重试这张」就好，已加入的不会重复。</p>` : ''}
+        ${started && remaining === 0 ? `<button type="button" class="btn btn-outline btn-block" data-action="close-screen">完成，回衣橱</button>` : ''}
+        ${b.busy ? `<p class="hint center">正在逐张处理，先别关页面；也可以离开，处理会在后台继续。</p>` : ''}
+        ${!b.busy && !entries.length ? `<p class="tiny-note center">照片会压缩后存进你的衣橱，别的账号看不到。</p>` : ''}
+        ${!ai && entries.length && !b.busy && remaining > 0 ? `<p class="tiny-note center">名称会先用「颜色 + 类别」自动起，加入后可以点开单品改名称、颜色和场合。</p>` : ''}
+      </div>
+    </section>`;
+}
+
+function rerenderBatch() {
+  if (state.ui.screen === 'batch') render();
+}
+
+function openBatch() {
+  if (state.ui.savingEdit) return;
+  const existing = state.ui.batch;
+  if (existing && (existing.busy || existing.entries.some((e) => e.status === 'error'))) {
+    state.ui.screen = 'batch';
+    state.ui.edit = null;
+    render({ newScreen: true });
+    return;
+  }
+  state.ui.batch = { entries: [], busy: false, started: false };
+  state.ui.screen = 'batch';
+  state.ui.edit = null;
+  state.ui.bodyDraft = null;
+  state.ui.calendarPickDate = '';
+  render({ newScreen: true });
+}
+
+async function addBatchPhotos(files) {
+  const b = state.ui.batch;
+  if (!b || b.busy) return;
+  const list = [...files];
+  if (!list.length) return;
+  const room = 9 - b.entries.length;
+  if (room <= 0) { toast('一批最多 9 张，先处理完这一批'); return; }
+  if (list.length > room) toast(`一批最多 9 张，先读取前 ${room} 张`);
+  const selected = list.slice(0, room);
+  b.started = false;
+  let failed = 0;
+  for (const file of selected) {
+    try {
+      const data = await shrinkImage(file);
+      b.entries.push({
+        key: newId(), id: newId(), photo: data,
+        name: '', category: '', color: '其他', warmth: 0, occasions: ['日常'], note: '',
+        status: 'ready', error: '', stage: '', createdAt: Date.now(),
+      });
+    } catch (err) {
+      failed += 1;
+      console.warn('batch photo', err);
+    }
+    rerenderBatch();
+  }
+  if (failed) toast(`${failed} 张图片读不出来，已跳过`);
+}
+
+async function processBatchEntry(entry) {
+  const b = state.ui.batch;
+  if (b?.cancelled) return { ok: false };
+  if (!aiAvailable()) {
+    entry.status = 'saving';
+    entry.error = '';
+    rerenderBatch();
+    try {
+      let item = state.items.find((x) => x.id === entry.id);
+      if (!item) {
+        entry.code ||= nextCode();
+        item = {
+          id: entry.id,
+          code: entry.code,
+          name: `${entry.color || ''}${CAT_LABEL[entry.category] || '单品'}`,
+          category: entry.category,
+          color: entry.color || '其他',
+          warmth: Number(entry.warmth) || 3,
+          occasions: [...(entry.occasions || ['日常'])],
+          note: entry.note || '',
+          photo: entry.photo,
+          createdAt: entry.createdAt || Date.now(),
+          updatedAt: Date.now(),
+          aiPending: '',
+        };
+      }
+      const saved = await saveItem(item);
+      replaceItem(saved);
+      entry.name = saved.name;
+      entry.code = saved.code;
+      entry.savedId = saved.id;
+      entry.status = 'done';
+      rerenderBatch();
+      return { ok: true };
+    } catch (err) {
+      entry.status = 'error';
+      entry.error = err instanceof ApiError ? err.message : '保存失败，再试一次';
+      rerenderBatch();
+      return { ok: false, error: err };
+    }
+  }
+
+  // AI 模式：先把这件以「识别中」存下来，再逐张识别、抠图；失败时保留已识别字段，单独重试。
+  let item = state.items.find((x) => x.id === entry.id);
+  if (!item) {
+    entry.status = 'saving';
+    entry.error = '';
+    rerenderBatch();
+    entry.code ||= nextCode();
+    item = {
+      id: entry.id,
+      code: entry.code,
+      name: '识别中…',
+      category: '',
+      color: '其他',
+      warmth: 3,
+      occasions: ['日常'],
+      note: '',
+      photo: entry.photo,
+      createdAt: entry.createdAt || Date.now(),
+      updatedAt: Date.now(),
+      aiPending: 'recognize',
+    };
+    try {
+      const saved = await saveItem(item);
+      replaceItem(saved);
+      item = saved;
+      entry.savedId = saved.id;
+    } catch (err) {
+      entry.status = 'error';
+      entry.error = err instanceof ApiError ? err.message : '保存失败，再试一次';
+      rerenderBatch();
+      return { ok: false, error: err };
+    }
+  }
+
+  if (!item.aiPending) {
+    // 上次失败时后台流程把 aiPending 清掉了；重试要接着失败的阶段继续。
+    const stage = entry.stage === 'cutout' ? 'cutout' : 'recognize';
+    entry.status = stage === 'cutout' ? 'cutout' : 'recognizing';
+    entry.error = '';
+    rerenderBatch();
+    try {
+      const saved = await saveItem({ ...item, aiPending: stage });
+      replaceItem(saved);
+      item = saved;
+    } catch (err) {
+      entry.status = 'error';
+      entry.error = err instanceof ApiError ? err.message : '保存失败，再试一次';
+      rerenderBatch();
+      return { ok: false, error: err };
+    }
+  }
+
+  entry.status = item.aiPending === 'cutout' ? 'cutout' : 'recognizing';
+  entry.error = '';
+  rerenderBatch();
+  let res = await kickAiEnrichment(item.id, { silent: true });
+  if (!res && aiEnriching.has(item.id)) {
+    // 极少数情况下已有后台任务在跑，等它结束再读结果。
+    for (let i = 0; i < 120 && aiEnriching.has(item.id); i++) await new Promise((r) => setTimeout(r, 500));
+    const final = state.items.find((x) => x.id === entry.id);
+    res = final && !final.aiPending ? { ok: true, item: final } : { ok: false, stage: 'cutout', error: new Error('AI 处理中断') };
+  }
+  if (res?.ok) {
+    const final = state.items.find((x) => x.id === entry.id);
+    entry.name = final?.name || entry.name;
+    entry.code = final?.code || entry.code;
+    entry.savedId = entry.id;
+    entry.stage = '';
+    entry.warning = '';
+    entry.status = 'done';
+    rerenderBatch();
+    return { ok: true };
+  }
+  // 识别已经成功、只是透明底没抠出来：这件已经可用，先按原图加入衣橱，
+  // 不让一次抠图失败把整件单品说成「失败」；行内仍保留「重试抠图」。
+  const final = state.items.find((x) => x.id === entry.id);
+  if (res?.stage === 'cutout' && final && !final.aiPending && final.category
+    && final.name && !['待识别', '识别中…'].includes(final.name)) {
+    entry.name = final.name;
+    entry.category = final.category;
+    entry.code = final.code;
+    entry.savedId = entry.id;
+    entry.stage = 'cutout';
+    entry.warning = '识别好了，但透明底没抠出来，暂时保留原图；可以点「重试抠图」。';
+    entry.status = 'done';
+    entry.error = '';
+    rerenderBatch();
+    return { ok: true, warning: true };
+  }
+  entry.status = 'error';
+  entry.stage = res?.stage || entry.stage || 'recognize';
+  entry.error = res?.error instanceof Error ? res.error.message : (res?.error || 'AI 处理失败');
+  rerenderBatch();
+  return { ok: false, error: res?.error };
+}
+
+async function startBatch() {
+  const b = state.ui.batch;
+  if (!b || b.busy || !b.entries.length) return;
+  const pending = b.entries.filter((e) => e.status !== 'done');
+  if (!pending.length) return;
+  if (!aiAvailable()) {
+    const incomplete = pending.find((e) => !CAT_LABEL[e.category] || !Number(e.warmth));
+    if (incomplete) { toast('先给每张照片选好类别和厚薄'); return; }
+  }
+  b.busy = true;
+  b.started = true;
+  b.cancelled = false;
+  rerenderBatch();
+  let added = 0;
+  let failed = 0;
+  try {
+    for (const entry of b.entries) {
+      if (b.cancelled) break;
+      if (entry.status === 'done') continue;
+      const res = await processBatchEntry(entry);
+      if (res.ok) added += 1;
+      else failed += 1;
+    }
+  } finally {
+    b.busy = false;
+    rerenderBatch();
+    if (!state.ui.screen) render();
+    if (failed) toast(`已加入 ${added} 件，${failed} 张失败；可以点失败那张重试`);
+    else if (added) toast(`已加入 ${added} 件，衣橱准备好了`);
+  }
+}
+
+async function retryBatchEntry(key) {
+  const b = state.ui.batch;
+  const entry = b?.entries.find((e) => e.key === key);
+  if (!b || !entry || b.busy || (entry.status === 'done' && !entry.warning)) return;
+  b.busy = true;
+  b.started = true;
+  entry.warning = '';
+  rerenderBatch();
+  try {
+    const res = await processBatchEntry(entry);
+    if (res.ok) toast(`「${entry.name || '单品'}」已加入衣橱`);
+  } finally {
+    b.busy = false;
+    rerenderBatch();
+  }
+}
+
+function removeBatchEntry(key) {
+  const b = state.ui.batch;
+  if (!b || b.busy || b.started) return;
+  b.entries = b.entries.filter((e) => e.key !== key);
+  render();
+}
+
+function setBatchField(key, field, value) {
+  const b = state.ui.batch;
+  const entry = b?.entries.find((e) => e.key === key);
+  if (!b || !entry || b.busy || b.started) return;
+  if (field === 'category') entry.category = CAT_LABEL[value] ? value : '';
+  else if (field === 'warmth') entry.warmth = Number(value) || 0;
+  render();
+}
+
+/* ---------- 试衣间 ---------- */
 
 function seedAvatarFromResult() {
   const ids = state.ui.result?.itemIds || [];
   if (!ids.length) return;
   const sel = {};
   for (const it of itemsByIds(ids)) {
-    if (!it || it.aiPending || !CAT_LABEL[it.category]) continue;
+    if (!it || it.aiPending || !it.photo || !CAT_LABEL[it.category]) continue;
     if (it.category === 'accessory') { if (!sel.accessory) sel.accessory = it.id; continue; }
     if (!sel[it.category]) sel[it.category] = it.id;
   }
@@ -883,16 +1488,150 @@ function openAvatarFromResult() {
 
 function avatarPicked(cat) {
   const id = state.ui.avatar.selection[cat];
-  return state.items.find((it) => it.id === id && it.category === cat && !it.aiPending);
+  return state.items.find((it) => it.id === id && it.category === cat && !it.aiPending && it.photo);
+}
+
+function avatarReadyItems() {
+  return state.items.filter((it) => it.category && !it.aiPending && it.photo);
+}
+
+function avatarCurrentSlot() {
+  return CAT_LABEL[state.ui.avatar.slot] ? state.ui.avatar.slot : 'top';
+}
+
+function avatarPool(cat) {
+  return avatarReadyItems()
+    .filter((it) => it.category === cat)
+    .sort((a, b) => (Number(a.code) || 0) - (Number(b.code) || 0));
+}
+
+function avatarTabsHtml(slot) {
+  return `<div class="avatar-tabs" role="tablist" aria-label="服装分类">${CATS.map((c) => `<button type="button" class="avatar-tab ${c.id === slot ? 'is-active' : ''}" role="tab" aria-selected="${c.id === slot}" data-action="avatar-slot" data-cat="${c.id}">${c.label}</button>`).join('')}</div>`;
+}
+
+function avatarRailHtml(slot) {
+  const pool = avatarPool(slot);
+  if (!pool.length) {
+    return `<div class="avatar-rail" id="avatarRail" role="tabpanel" aria-label="${CAT_LABEL[slot]}"><p class="avatar-empty">这个分类还没有带照片的单品。<a href="#/closet" class="link-btn">去衣橱添加</a></p></div>`;
+  }
+  const selectedId = state.ui.avatar.selection[slot] || '';
+  const none = `<button type="button" class="avatar-none ${selectedId ? '' : 'is-active'}" data-action="avatar-clear" data-cat="${slot}" aria-pressed="${!selectedId}">
+    <span class="avatar-none-icon">${icon('x', 16)}</span><span>不穿</span>
+  </button>`;
+  const options = pool.map((it) => {
+    const active = selectedId === it.id;
+    return `<button type="button" class="avatar-option ${active ? 'is-active' : ''}" draggable="true" data-avatar-option="${esc(it.id)}" data-action="avatar-item" data-id="${esc(it.id)}" aria-pressed="${active}" title="拖入人台，或点一下">
+      <span class="avatar-option-thumb"><img src="${esc(it.photo)}" alt="" loading="lazy"></span>
+      <span class="avatar-option-name">${esc(it.name || CAT_LABEL[slot] || '单品')}</span>
+    </button>`;
+  }).join('');
+  return `<div class="avatar-rail" id="avatarRail" role="tabpanel" aria-label="${CAT_LABEL[slot]}">${none}${options}</div>`;
+}
+
+function avatarPickerHtml() {
+  const slot = avatarCurrentSlot();
+  return `<section class="avatar-picker" id="avatarPicker" aria-label="选择单品">
+    ${avatarTabsHtml(slot)}
+    ${avatarRailHtml(slot)}
+  </section>`;
+}
+
+function avatarHasLayer() {
+  return Object.keys(state.ui.avatar.selection).some((cat) => avatarPicked(cat));
+}
+
+function avatarAiRowHtml() {
+  if (!aiAvailable()) return '<p class="avatar-ai-note">配置 AI 后，可把当前搭配生成真人上身图。</p>';
+  if (!avatarHasLayer()) return '<p class="avatar-ai-note">选至少一件单品，就能让真人模特穿上这套。</p>';
+  return `<div class="avatar-ai-row">
+    <button type="button" class="btn btn-primary btn-block" data-action="open-tryon-avatar">${icon('sparkle', 18)} 让真人模特穿上这套</button>
+    <p class="avatar-ai-note">AI 会重新生成真人上身图，不是把下面的人台贴图截下来</p>
+  </div>`;
+}
+
+// 「试衣」优先展示 AI 真人试衣；快速叠穿只作为选衣/看版型的辅助预览。
+// 旧预览里的「3D 写实试衣」只是把透明图层贴在 3D 人台上，并不是真的穿上。
+function avatarMode() {
+  const want = state.ui.avatar?.mode;
+  if (want === 'quick') return 'quick';
+  return aiAvailable() ? 'ai' : 'quick';
+}
+
+function avatarModeSwitchHtml() {
+  if (!aiAvailable()) return '';
+  const mode = avatarMode();
+  return `<div class="avatar-mode-switch" role="tablist" aria-label="试衣方式">
+    <button type="button" class="avatar-mode-btn ${mode === 'ai' ? 'is-active' : ''}" role="tab" aria-selected="${mode === 'ai'}" data-action="avatar-mode" data-mode="ai">${icon('sparkle', 15)} AI 真人试衣</button>
+    <button type="button" class="avatar-mode-btn ${mode === 'quick' ? 'is-active' : ''}" role="tab" aria-selected="${mode === 'quick'}" data-action="avatar-mode" data-mode="quick">快速叠穿</button>
+  </div>`;
+}
+
+function avatarAiHeroHtml() {
+  const picked = avatarSelectionItemIds()
+    .map((id) => state.items.find((it) => it.id === id))
+    .filter(Boolean);
+  const model = getVirtualModel(state.ui.renderModel || recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL);
+  const chips = picked.map((it) => `<span class="avatar-ai-chip">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : ''}<span>${esc(it.name || CAT_LABEL[it.category] || '单品')}</span></span>`).join('');
+  const outfit = picked.length
+    ? `<div class="avatar-ai-outfit"><span class="avatar-ai-outfit-label">这套要穿</span><div class="avatar-ai-chips">${chips}</div></div>`
+    : '<div class="avatar-ai-outfit"><span class="avatar-ai-outfit-label">这套要穿</span><p class="avatar-ai-empty">先从下面挑单品：上装、下装、连衣裙、外套、鞋或配饰都可以。</p></div>';
+  return `<section class="avatar-ai-hero" id="avatarAiHero" aria-label="AI 真人试衣">
+    <div class="avatar-ai-hero-top">
+      <div class="avatar-ai-hero-copy">
+        <span class="kicker">AI REAL TRY-ON</span>
+        <h2>让真人模特<br>真正穿上这套</h2>
+        <p>不是把衣服图片贴到人台上：AI 会按你选的清单重新生成真人上身效果。</p>
+      </div>
+      <div class="avatar-ai-hero-model"><img src="${esc(model.asset)}" alt="AI 虚拟模特 ${esc(model.name)}"><span>AI 模特 · ${esc(model.name)}</span></div>
+    </div>
+    ${outfit}
+    <button type="button" class="btn btn-primary btn-lg btn-block" data-action="open-tryon-avatar" ${picked.length ? '' : 'disabled'}>${icon('sparkle', 18)} ${picked.length ? '让真人模特穿上这套' : '先在下面选至少一件单品'}</button>
+    <p class="avatar-ai-note">下一步可选虚拟模特或换成你的全身照；同一套同一模特会复用缓存。</p>
+  </section>`;
+}
+
+function refreshAvatarAiHero() {
+  const el = document.getElementById('avatarAiHero');
+  if (el) el.outerHTML = avatarAiHeroHtml();
+}
+
+function refreshAvatarHint() {
+  const hint = document.getElementById('avatarHint');
+  if (hint) hint.hidden = !avatarHasLayer();
+  const aiRow = document.getElementById('avatarAiRow');
+  if (aiRow) aiRow.innerHTML = avatarAiRowHtml();
+  refreshAvatarAiHero();
+}
+
+function refreshAvatarPicker({ focus = false } = {}) {
+  const picker = document.getElementById('avatarPicker');
+  if (!picker) return;
+  picker.outerHTML = avatarPickerHtml();
+  refreshAvatarHint();
+  if (!focus) return;
+  requestAnimationFrame(() => {
+    const rail = document.getElementById('avatarRail');
+    const active = rail?.querySelector('.avatar-option.is-active');
+    if (!rail || !active) return;
+    rail.scrollLeft = Math.max(0, active.offsetLeft - (rail.clientWidth - active.offsetWidth) / 2);
+  });
+}
+
+function syncAvatarView() {
+  refreshAvatarHint();
+  if (!avatarView) return;
+  avatarView.setSelection(state.ui.avatar.selection);
+  avatarView.setActive(state.ui.avatar.slot);
 }
 
 function wearAvatarItem(id) {
-  const it = state.items.find((x) => x.id === id && !x.aiPending);
+  const it = state.items.find((x) => x.id === id && !x.aiPending && x.photo);
   if (!it || !CAT_LABEL[it.category]) return false;
-  const sel = state.ui.avatar.selection;
-  const transforms = state.ui.avatar.transforms || (state.ui.avatar.transforms = {});
+  const av = state.ui.avatar;
+  const sel = av.selection;
+  const transforms = av.transforms || (av.transforms = {});
   sel[it.category] = it.id;
-  state.ui.avatar.slot = it.category;
+  av.slot = it.category;
   delete transforms[it.category];
   if (it.category === 'dress') {
     delete sel.top; delete sel.bottom;
@@ -902,83 +1641,71 @@ function wearAvatarItem(id) {
     delete sel.dress;
     delete transforms.dress;
   }
-  render();
+  syncAvatarView();
+  refreshAvatarPicker({ focus: true });
   return true;
 }
 
-function renderAvatar() {
+function clearAvatarSlot(cat) {
+  if (!CAT_LABEL[cat]) return;
   const av = state.ui.avatar;
-  const ready = state.items.filter((it) => it.category && !it.aiPending);
-  const head = `<header class="page-head">
-    <p class="kicker">3D REALISTIC FITTING ROOM</p>
-    <h1>3D 写实试衣</h1>
-    <p class="page-sub">模特穿着白 Polo、藏青百褶裙和白袜运动鞋。把衣橱里的衣服拖到她身上（手机上点一下），会按上衣、裤装、外套自动对齐，还能微调位置、大小和显示。</p>
+  delete av.selection[cat];
+  if (av.transforms) delete av.transforms[cat];
+  syncAvatarView();
+  refreshAvatarPicker();
+}
+
+function setAvatarSlot(cat) {
+  if (!CAT_LABEL[cat]) return;
+  state.ui.avatar.slot = cat;
+  refreshAvatarPicker();
+  avatarView?.setActive(cat);
+}
+
+function resetAvatarAll() {
+  const av = state.ui.avatar;
+  av.selection = {};
+  av.transforms = {};
+  syncAvatarView();
+  refreshAvatarPicker();
+}
+
+function renderAvatar() {
+  const mode = avatarMode();
+  const sub = mode === 'ai' ? 'AI 真人试衣 · 衣服穿在模特身上，不是贴图' : '快速叠穿 · 只是版型预览，不会真的上身';
+  const head = `<header class="avatar-head">
+    <div>
+      <h1>试衣间</h1>
+      <p class="avatar-head-sub">${sub}</p>
+    </div>
+    <button type="button" class="avatar-reset-all" data-action="avatar-reset-all" aria-label="重置整套试衣" title="重置整套">${icon('refresh', 19)}</button>
   </header>`;
-  if (!ready.length) {
-    return `${head}<div class="empty"><div class="empty-icon">${icon('user', 40)}</div><h3>还没有可以试穿的衣服</h3><p>先去衣橱添加几件，再回来拖着试。</p><a class="btn btn-primary btn-lg" href="#/closet">${icon('hanger', 18)} 去衣橱加衣服</a></div>`;
+  if (!avatarReadyItems().length) {
+    return `${head}<div class="empty avatar-empty-state"><div class="empty-icon">${icon('hanger', 36)}</div><h3>还没有可以试穿的单品</h3><p>先到衣橱里添加带照片的衣服。</p><a class="btn btn-primary btn-lg" href="#/closet">${icon('hanger', 18)} 去衣橱添加</a></div>`;
   }
-
-  const slot = CAT_LABEL[av.slot] ? av.slot : 'top';
-  const slots = CATS.map((c) => {
-    const it = avatarPicked(c.id);
-    return `<button type="button" class="avatar-slot ${slot === c.id ? 'is-active' : ''} ${it ? 'is-filled' : ''}" data-action="avatar-slot" data-cat="${c.id}">
-      <span class="avatar-slot-thumb">${it?.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 18)}</span>
-      <span class="avatar-slot-text"><small>${c.label}</small><b>${it ? esc(it.name) : '未穿'}</b></span>
-    </button>`;
-  }).join('');
-
-  const pool = state.items
-    .filter((it) => it.category === slot && !it.aiPending)
-    .sort((a, b) => (Number(a.code) || 0) - (Number(b.code) || 0));
-  const selectedId = av.selection[slot] || '';
-  const selected = selectedId ? avatarPicked(slot) : null;
-  const adjust = selected
-    ? `<section class="avatar-adjust" aria-label="微调当前图层">
-        <div class="avatar-adjust-head">
-          <b>微调${CAT_LABEL[slot]}</b>
-          <span class="tiny-note">${esc(selected.name)}</span>
-        </div>
-        <div class="avatar-adjust-grid">
-          <button type="button" class="avatar-adjust-btn" data-action="avatar-nudge" data-dx="0" data-dy="0.05">上移</button>
-          <button type="button" class="avatar-adjust-btn" data-action="avatar-nudge" data-dx="0" data-dy="-0.05">下移</button>
-          <button type="button" class="avatar-adjust-btn" data-action="avatar-nudge" data-dx="-0.05" data-dy="0">左移</button>
-          <button type="button" class="avatar-adjust-btn" data-action="avatar-nudge" data-dx="0.05" data-dy="0">右移</button>
-          <button type="button" class="avatar-adjust-btn" data-action="avatar-scale" data-delta="-0.07">缩小</button>
-          <button type="button" class="avatar-adjust-btn" data-action="avatar-scale" data-delta="0.07">放大</button>
-          <button type="button" class="avatar-adjust-btn is-wide" data-action="avatar-align">居中对齐</button>
-        </div>
-        <p class="tiny-note avatar-adjust-tip">用鼠标可以直接在她身上拖动这层；手机上用上面的按钮微调。</p>
-      </section>`
-    : `<p class="tiny-note avatar-adjust-empty">选中一件衣服后，可以在这里微调位置、大小，或把这一层隐藏。</p>`;
-  const options = pool.length
-    ? pool.map((it) => `<button type="button" class="avatar-option ${selectedId === it.id ? 'is-active' : ''}" draggable="true" data-avatar-option="${esc(it.id)}" data-action="avatar-item" data-id="${esc(it.id)}" title="拖到她身上，或点一下">
-        <span class="avatar-option-thumb">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 24)}</span>
-        <b>${esc(it.name)}</b><small>${esc(it.color || '')}</small>
-      </button>`).join('')
-    : `<p class="hint avatar-empty">这一栏还没有单品。<a href="#/closet" class="link-btn">去衣橱添一件 →</a></p>`;
-
+  const av = state.ui.avatar;
+  const hasLayer = avatarHasLayer();
+  const switchHtml = avatarModeSwitchHtml();
+  if (mode === 'ai') {
+    return `${head}
+      ${switchHtml}
+      ${avatarAiHeroHtml()}
+      ${avatarPickerHtml()}
+      <p class="avatar-ai-foot">想要边选边拖位置？可切到“快速叠穿”看人台预览。真正出片请用上面的 AI 真人试衣。</p>`;
+  }
   return `${head}
-    <section class="avatar-card">
+    ${switchHtml}
+    <section class="avatar-card" aria-label="快速叠穿预览">
       <div class="avatar-stage" id="avatarDrop">
-        <canvas id="avatarCanvas" aria-label="穿着白色 Polo、藏青百褶裙和白袜运动鞋的 3D 写实女生"></canvas>
-        <div class="avatar-loading" id="avatarLoading">正在为写实模特换装…</div>
+        <div id="avatarCanvas" class="avatar-mannequin" role="img" aria-label="风格化虚拟人台，穿着暖白色圆领短袖 T 恤和深色直筒长裤"></div>
+        <div class="avatar-layers"></div>
+        <button type="button" class="avatar-realign" data-avatar-realign hidden aria-label="恢复当前服装图层对齐">回正</button>
+        <div class="avatar-loading" id="avatarLoading">正在准备试衣台…</div>
       </div>
-      <div class="avatar-toolbar">
-        <span class="avatar-layer-status">当前图层：${CAT_LABEL[slot]} · ${selected ? '已穿' : '未穿'}</span>
-        <button type="button" class="avatar-chip" data-action="avatar-reset-all">全部对齐</button>
-      </div>
-      <p class="tiny-note center avatar-note">模特固定穿着白 Polo + 藏青百褶裙 + 白袜运动鞋；衣橱单品会按分类叠到对应位置，可拖拽、缩放、移位或隐藏。</p>
+      <p class="avatar-hint" id="avatarHint" ${hasLayer ? '' : 'hidden'}>拖动衣服微调 · 双击回正</p>
+      <div id="avatarAiRow">${avatarAiRowHtml()}</div>
     </section>
-    <div class="avatar-slots">${slots}</div>
-    ${adjust}
-    <section class="avatar-picker">
-      <div class="avatar-picker-head">
-        <b>${CAT_LABEL[slot]}：拖到她身上</b>
-        <button type="button" class="link-btn" data-action="avatar-remove" data-cat="${slot}" ${selectedId ? '' : 'disabled'}>隐藏这件</button>
-      </div>
-      <div class="avatar-options">${options}</div>
-    </section>
-    <p class="tiny-note center">人体是 MakeHuman 写实模型，脸型为近似；固定正面视角。衣橱单品是透明底 2D 抠图图层，重点看版型和叠穿搭配。</p>`;
+    ${avatarPickerHtml()}`;
 }
 
 function disposeAvatarView() {
@@ -994,19 +1721,7 @@ async function mountAvatarView() {
   if (!canvas || (avatarView && avatarView.canvas === canvas)) return;
   const seq = ++avatarImportSeq;
   try {
-    const THREE = await import('./vendor/three.module.min.js');
-    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
-    const hf = await import('./js/humanforge.js');
-    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
-    if (!avatarHumanPkgPromise) {
-      avatarHumanPkgPromise = hf.loadHumanPackage('/vendor/human').catch((err) => {
-        avatarHumanPkgPromise = null;
-        throw err;
-      });
-    }
-    const humanPkg = await avatarHumanPkgPromise;
-    if (seq !== avatarImportSeq || document.getElementById('avatarCanvas') !== canvas) return;
-    const view = await createAvatarView(THREE, hf, humanPkg, canvas, {
+    const view = await createAvatarView(canvas, {
       items: state.items,
       selection: state.ui.avatar.selection,
       avatarState: state.ui.avatar,
@@ -1016,13 +1731,16 @@ async function mountAvatarView() {
       return;
     }
     avatarView = view;
+    view.setSelection(state.ui.avatar.selection);
+    view.setActive(state.ui.avatar.slot);
     document.getElementById('avatarLoading')?.remove();
     canvas.classList.add('is-ready');
+    refreshAvatarHint();
   } catch (err) {
-    console.warn('avatar 3d', err);
+    console.warn('avatar stage', err);
     if (seq === avatarImportSeq) {
       const el = document.getElementById('avatarLoading');
-      if (el) el.textContent = '写实模特没加载出来，刷新页面或换个浏览器试试';
+      if (el) el.textContent = '试衣台暂时没加载出来，刷新页面再试';
     }
   }
 }
@@ -1074,11 +1792,17 @@ function renderResult() {
           <button type="button" class="btn btn-outline ${saved ? 'is-done' : ''}" data-action="save-result">${icon(saved ? 'check' : 'book', 18)} ${saved ? '已在图鉴' : '存进图鉴'}</button>
         </div>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-result">${icon('check', 18)} 今天就穿这套</button>
-        <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 3D 写实试衣试穿这套</button>
-        <button type="button" class="btn btn-outline btn-block" data-action="open-tryon">${icon('sparkle', 18)} AI 试穿这套</button>
+        <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 去试衣间试穿这套</button>
+        ${aiAvailable() ? `<button type="button" class="btn btn-primary btn-block" data-action="open-tryon">${icon('sparkle', 18)} 生成真人上身图</button>` : ''}
         <p class="tiny-note center">不喜欢某一件？点图片上的「换」。</p>
       </div>
     </section>`;
+}
+
+function tryonRenderUrl(o) {
+  const key = String(o?.renderKey || '');
+  if (!/^[a-f0-9]{32,64}$/.test(key)) return '';
+  return `/api/ai/renders/${key}?v=${Number(o.renderAt) || 0}`;
 }
 
 function renderSavedOutfit() {
@@ -1087,6 +1811,8 @@ function renderSavedOutfit() {
   const items = itemsByIds(o.itemIds);
   const worn = (o.wornDates || []).length;
   const isToday = wearLog().some((x) => x.date === dateKey() && x.outfitId === o.id);
+  const renderUrl = tryonRenderUrl(o);
+  const renderModel = o.renderModel ? getVirtualModel(o.renderModel) : null;
   return `
     <section class="screen" role="dialog" aria-modal="true" aria-label="图鉴里的这套搭配">
       <header class="screen-top">
@@ -1102,6 +1828,11 @@ function renderSavedOutfit() {
         </div>
         <h2 class="result-h">${titleForTemp(o.temp)}</h2>
         <p class="result-sub">${esc(describeOutfit(items, o.temp, o.scene || ''))}</p>
+        ${renderUrl ? `<div class="saved-render">
+          <img src="${esc(renderUrl)}" alt="这套搭配的 AI 真人上身图">
+          <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${renderModel ? ` · ${esc(renderModel.name)}` : ''}</span>
+        </div>
+        <a class="btn btn-outline btn-block" href="${esc(renderUrl)}" download="yishen-look.png">保存真人上身图</a>` : ''}
         <div class="outfit-grid">${items.map((it) => `<div class="look-item"><div class="look-photo">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}</div><div class="look-info"><div class="look-name">${esc(it.name)}</div><div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div></div></div>`).join('')}</div>
         <p class="tiny-note center">${shortDate(o.createdAt)} 收藏 · 最近穿：${(o.wornDates || []).slice(-1)[0] || '还没穿过'}</p>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-outfit" data-id="${esc(o.id)}" ${isToday ? 'disabled' : ''}>${isToday ? '今天已经穿这套了' : '今天穿这套'}</button>
@@ -1149,32 +1880,56 @@ function renderTryon() {
   const t = state.ui.tryon;
   if (!t) return '';
   const items = itemsByIds(t.itemIds);
+  const model = getVirtualModel(t.modelId || state.ui.renderModel);
+  const own = !!t.useOwnPhoto;
+  const ai = state.ui.aiStatus;
+  const recommended = recommendedModelForProfile(state.meta.bodyProfile);
+  const quotaText = ai && ai.official === false && ai.ownConfigured
+    ? '当前使用我的模型，不占官方额度'
+    : (ai?.tokenPlan ? `今日应用额度还剩 ${ai?.remaining ?? '—'} 次（套餐用量以百炼控制台为准）` : `今日官方额度还剩 ${ai?.remaining ?? '—'} 次`);
   return `
-    <section class="screen" role="dialog" aria-modal="true" aria-label="AI 试穿">
+    <section class="screen" role="dialog" aria-modal="true" aria-label="AI 真人上身图">
       <header class="screen-top">
         <button type="button" class="icon-btn" data-action="close-screen" aria-label="返回">${icon('arrow-left', 24)}</button>
-        <span class="screen-title">AI 试穿</span>
+        <span class="screen-title">AI 真人上身图</span>
         <span class="icon-btn invisible"></span>
       </header>
       <div class="screen-body">
-        <p class="hint">上传一张你的全身照，AI 会把这一套试到你身上。这是生成的示意图，不一定完全准确。</p>
+        <p class="hint">选一个 AI 虚拟模特，或换成你自己的全身照，把这一套生成真人上身图。这是穿搭示意，不一定完全准确。</p>
         <div class="tryon-set">${items.map((it) => `<div class="tryon-item"><span>${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 22)}</span><b>${esc(it.name)}</b></div>`).join('')}</div>
-        ${t.person
-          ? `<div class="tryon-person"><img src="${esc(t.person)}" alt="你的人像"><label class="btn btn-outline btn-sm">换一张照片<input id="tryonPhoto" type="file" accept="image/*" hidden></label></div>`
-          : `<label class="photo-empty tryon-upload">${icon('user', 30)}<span>点这里选一张你的全身照</span><input id="tryonPhoto" type="file" accept="image/*" hidden></label>`}
+        <div class="tryon-model-grid" role="group" aria-label="选择人物">
+          ${VIRTUAL_MODELS.map((m) => `<button type="button" class="tryon-model ${!own && model.id === m.id ? 'is-active' : ''}" data-action="tryon-model" data-model="${esc(m.id)}" aria-pressed="${!own && model.id === m.id}">
+            <span class="tryon-model-photo"><img src="${esc(m.asset)}" alt="${esc(m.name)}"></span>
+            <b>${esc(m.name)}</b><small>${esc(m.note)}</small>${recommended === m.id ? '<span class="tryon-model-rec">档案推荐</span>' : ''}
+          </button>`).join('')}
+          <button type="button" class="tryon-model tryon-model-own ${own ? 'is-active' : ''}" data-action="tryon-model" data-model="own" aria-pressed="${own}">
+            <span class="tryon-model-photo">${t.person ? `<img src="${esc(t.person)}" alt="我的照片">` : icon('user', 30)}</span>
+            <b>用我的照片</b><small>${t.person ? '已选择' : '上传全身照'}</small>
+          </button>
+        </div>
+        ${own
+          ? (t.person
+            ? `<div class="tryon-person"><img src="${esc(t.person)}" alt="你的人像"><label class="btn btn-outline btn-sm">换一张照片<input id="tryonPhoto" type="file" accept="image/*" hidden></label></div>`
+            : `<label class="photo-empty tryon-upload">${icon('user', 30)}<span>点这里选一张你的全身照</span><input id="tryonPhoto" type="file" accept="image/*" hidden></label>`)
+          : `<div class="tryon-model-preview"><img src="${esc(model.asset)}" alt="${esc(model.name)}"><div><b>${esc(model.name)}</b><p>${esc(model.note)} · ${esc(model.tagline)}</p><small>AI 虚拟模特，仅作穿搭参考</small></div></div>`}
         ${t.result
-          ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 试穿结果"></div>
-             <a class="btn btn-primary btn-block" href="${esc(t.result)}" download="yishen-tryon.png">保存试穿图</a>
-             <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" ${t.busy ? 'disabled' : ''}>${t.busy ? 'AI 正在试穿…' : '再试一次'}</button>`
-          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || !t.person ? 'disabled' : ''}>${t.busy ? 'AI 正在试穿，可能要几十秒…' : '开始 AI 试穿'}</button>`}
+          ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 真人上身图"></div>
+             <div class="tryon-result-actions">
+               ${t.renderKey ? `<button type="button" class="btn btn-primary btn-block" data-action="tryon-save" ${t.saving || t.savedId ? 'disabled' : ''}>${t.savedId ? '已存进图鉴' : '存进图鉴'}</button>` : ''}
+               <a class="btn btn-outline btn-block" href="${esc(t.result)}" download="yishen-look.png">保存图片</a>
+               <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" data-force="1" ${t.busy ? 'disabled' : ''}>${t.busy ? 'AI 正在生成…' : '换一张'}</button>
+             </div>`
+          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? 'AI 正在生成，可能要几十秒…' : '生成真人上身图'}</button>`}
         ${t.busy ? '<p class="hint center">正在生成，别离开这个页面…</p>' : ''}
-        <p class="tiny-note center">今日官方额度还剩 ${state.ui.aiStatus?.remaining ?? '—'} 次</p>
+        <p class="tryon-privacy">${own ? '你的照片只用于本次生成，不会保存在衣橱数据里；生成时会发送给 AI 模型服务。' : '虚拟模特由 AI 生成，仅作穿搭参考；同一套搭配同一个模特会复用缓存，不重复扣额度。'}</p>
+        <p class="tiny-note center">${quotaText}</p>
       </div>
     </section>`;
 }
 
 async function runAiRecognize() {
   if (state.ui.aiBusy) return;
+  if (!aiAvailable()) { toast('AI 模型还没有配置，可以手动填写'); return; }
   const e = state.ui.edit;
   if (!e) return;
   if (!e.photo) { toast('先选一张衣服照片'); return; }
@@ -1264,6 +2019,7 @@ async function cutoutAndTrim(photo, name) {
 
 async function runAiCutout() {
   if (state.ui.aiBusy) return;
+  if (!aiAvailable()) { toast('AI 模型还没有配置，先手动填好再保存'); return; }
   const e = state.ui.edit;
   if (!e) return;
   if (!e.photo) { toast('先选一张衣服照片'); return; }
@@ -1283,9 +2039,70 @@ async function runAiCutout() {
 function openTryon() {
   const r = state.ui.result;
   if (!r) return;
-  state.ui.tryon = { itemIds: [...r.itemIds], person: '', result: '', busy: false };
+  if (!aiAvailable()) { toast('AI 模型还没有配置，先用试衣间试穿'); return; }
+  state.ui.tryon = {
+    itemIds: [...r.itemIds], person: '', result: '', busy: false,
+    modelId: state.ui.renderModel || DEFAULT_VIRTUAL_MODEL, useOwnPhoto: false,
+    renderKey: '', outfitId: r.savedId || '', savedId: '', saving: false,
+  };
   state.ui.screen = 'tryon';
   render({ newScreen: true });
+}
+
+function avatarSelectionItemIds() {
+  const sel = state.ui.avatar.selection || {};
+  const out = [];
+  for (const cat of ['dress', 'top', 'bottom', 'outer', 'shoes', 'accessory']) {
+    if (sel[cat] && avatarPicked(cat)) out.push(sel[cat]);
+  }
+  return out;
+}
+
+function openTryonFromAvatar() {
+  if (!aiAvailable()) { toast('AI 模型还没有配置'); return; }
+  const ids = avatarSelectionItemIds();
+  if (!ids.length) { toast('先在试衣间选至少一件单品'); return; }
+  const r = state.ui.result;
+  const sameSet = r && [...r.itemIds].sort().join('|') === [...ids].sort().join('|');
+  state.ui.tryon = {
+    itemIds: ids, person: '', result: '', busy: false,
+    modelId: state.ui.renderModel || DEFAULT_VIRTUAL_MODEL, useOwnPhoto: false,
+    renderKey: '', outfitId: sameSet && r.savedId ? r.savedId : '', savedId: '', saving: false,
+  };
+  state.ui.screen = 'tryon';
+  render({ newScreen: true });
+}
+
+function openTryonForOutfit(outfitId) {
+  const o = state.outfits.find((x) => x.id === outfitId);
+  if (!o) return;
+  if (!aiAvailable()) { toast('AI 模型还没有配置，先用试衣间试穿'); return; }
+  state.ui.tryon = {
+    itemIds: [...o.itemIds], person: '', result: '', busy: false,
+    modelId: o.renderModel || state.ui.renderModel || recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL,
+    useOwnPhoto: false,
+    renderKey: '', outfitId: o.id, savedId: '', saving: false,
+  };
+  state.ui.screen = 'tryon';
+  render({ newScreen: true });
+}
+
+function setTryonModel(id) {
+  const t = state.ui.tryon;
+  if (!t) return;
+  if (id === 'own') {
+    t.useOwnPhoto = true;
+  } else {
+    const m = VIRTUAL_MODELS.find((x) => x.id === id);
+    if (!m) return;
+    t.useOwnPhoto = false;
+    t.modelId = m.id;
+    state.ui.renderModel = m.id;
+  }
+  t.result = '';
+  t.renderKey = '';
+  t.savedId = '';
+  render();
 }
 
 async function handleTryonPhoto(file) {
@@ -1294,27 +2111,43 @@ async function handleTryonPhoto(file) {
   const data = await shrinkImage(file, 1200, 0.85);
   if (!state.ui.tryon) return;
   state.ui.tryon.person = data;
+  state.ui.tryon.useOwnPhoto = true;
   state.ui.tryon.result = '';
+  state.ui.tryon.renderKey = '';
+  state.ui.tryon.savedId = '';
   render();
 }
 
 // 示例单品用 SVG 图，Qwen 图片接口不收 SVG；在浏览器里转成 PNG，鞋子等示例单品才能参与试穿。
-async function toRasterPicture(photo) {
-  if (/^data:image\/(jpeg|jpg|png|webp);base64,/.test(photo)) return photo;
+async function toRasterPicture(photo, { minSide = 0 } = {}) {
   const img = await loadImageForCanvas(photo);
   const w = img.naturalWidth || img.width || 512;
   const h = img.naturalHeight || img.height || 512;
+  const raster = /^data:image\/(jpeg|jpg|png|webp);base64,/.test(photo);
+  // Token Plan 的 Wan 图像模型要求输入图宽高都至少 240px；示例衣橱的 SVG
+  // 商品图有些只有 189px，直接发会被网关以 "Error validating image" 拒绝。
+  if (raster && (!minSide || Math.min(w, h) >= minSide)) return photo;
+  let outW = w;
+  let outH = h;
+  if (minSide && Math.min(outW, outH) < minSide) {
+    const scale = minSide / Math.min(outW, outH);
+    outW = Math.max(1, Math.round(outW * scale));
+    outH = Math.max(1, Math.round(outH * scale));
+  }
   const c = document.createElement('canvas');
-  c.width = w; c.height = h;
+  c.width = outW;
+  c.height = outH;
   const ctx = c.getContext('2d');
-  ctx.drawImage(img, 0, 0, w, h);
+  ctx.drawImage(img, 0, 0, outW, outH);
   return c.toDataURL('image/png');
 }
 
-async function runTryon() {
+async function runTryon(force = false) {
   const t = state.ui.tryon;
   if (!t || t.busy) return;
-  if (!t.person) { toast('先上传一张你的全身照'); return; }
+  if (!aiAvailable()) { toast('AI 模型还没有配置'); t.busy = false; render(); return; }
+  if (t.useOwnPhoto && !t.person) { toast('先上传一张你的全身照'); return; }
+  if (!t.useOwnPhoto && !t.modelId) t.modelId = state.ui.renderModel || DEFAULT_VIRTUAL_MODEL;
   t.busy = true;
   render();
   try {
@@ -1323,17 +2156,82 @@ async function runTryon() {
     for (const id of t.itemIds) {
       const it = state.items.find((x) => x.id === id);
       if (!it || !it.photo) continue;
-      try { garments.push(await toRasterPicture(it.photo)); } catch (e) { console.warn('skip garment', e); }
+      try { garments.push(await toRasterPicture(it.photo, { minSide: 384 })); } catch (e) { console.warn('skip garment', e); }
       if (garments.length >= 8) break;
     }
     if (!garments.length) { toast('这套里没有可以试穿的单品照片'); t.busy = false; render(); return; }
-    const r = await aiTryon(t.person, t.itemIds, garments);
+    const person = t.useOwnPhoto ? await toRasterPicture(t.person, { minSide: 384 }) : '';
+    const r = await aiTryon(person, t.itemIds, garments, {
+      modelId: t.useOwnPhoto ? '' : t.modelId,
+      force: !!force,
+    });
     if (state.ui.tryon !== t) return;
     state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
     t.result = r.image;
-    toast('试穿图好了');
+    t.renderKey = r.renderKey || '';
+    t.savedId = '';
+    // 虚拟模特会返回 modelId；用户自己的照片没有 renderKey，不进入图鉴缓存。
+    if (!t.useOwnPhoto && r.modelId) t.modelId = r.modelId;
+    toast(r.cached ? '这套已经生成过，直接用了上次的上身图' : '真人上身图好了');
   } finally {
     t.busy = false;
+    if (state.ui.screen === 'tryon') render();
+  }
+}
+
+async function saveTryonToLooks() {
+  const t = state.ui.tryon;
+  if (!t || t.saving || !t.result) return;
+  if (!t.renderKey) { toast('用自己的照片生成的图不存档，可以直接保存图片'); return; }
+  t.saving = true;
+  render();
+  try {
+    let outfitId = t.outfitId || state.ui.result?.savedId || '';
+    let outfit = outfitId ? state.outfits.find((o) => o.id === outfitId) : null;
+    if (!outfit && state.ui.result) {
+      state.ui.result.renderKey = t.renderKey;
+      state.ui.result.renderModel = t.modelId || '';
+      state.ui.result.renderAt = Date.now();
+      outfitId = await saveResult();
+      outfit = outfitId ? state.outfits.find((o) => o.id === outfitId) : null;
+    } else if (outfit) {
+      const updated = await saveOutfit({
+        ...outfit,
+        renderKey: t.renderKey,
+        renderModel: t.modelId || '',
+        renderAt: Date.now(),
+      });
+      const i = state.outfits.findIndex((o) => o.id === outfitId);
+      if (i >= 0) state.outfits[i] = updated;
+      if (state.ui.result?.savedId === outfitId) {
+        state.ui.result.renderKey = updated.renderKey;
+        state.ui.result.renderModel = updated.renderModel;
+        state.ui.result.renderAt = updated.renderAt;
+      }
+    } else {
+      const temp = state.ui.result?.temp ?? state.ui.temp ?? DEFAULT_TEMP;
+      const scene = state.ui.result?.scene ?? state.ui.scene ?? '';
+      const saved = await saveOutfit({
+        id: newId(),
+        itemIds: [...t.itemIds],
+        temp,
+        scene,
+        createdAt: Date.now(),
+        wornDates: [],
+        signature: '',
+        renderKey: t.renderKey,
+        renderModel: t.modelId || '',
+        renderAt: Date.now(),
+      });
+      state.outfits.unshift(saved);
+      outfitId = saved.id;
+    }
+    if (!outfitId) return;
+    t.outfitId = outfitId;
+    t.savedId = true;
+    toast('已存进图鉴，封面用了这张真人上身图');
+  } finally {
+    t.saving = false;
     if (state.ui.screen === 'tryon') render();
   }
 }
@@ -1355,10 +2253,14 @@ function renderLooks() {
 function renderOutfitCard(o) {
   const items = itemsByIds(o.itemIds);
   const covers = items.slice(0, 4);
+  const renderUrl = tryonRenderUrl(o);
   return `<button type="button" class="look-card" data-action="view-outfit" data-id="${esc(o.id)}">
-    <div class="look-cover c${Math.min(covers.length, 4)}">
-      ${covers.map((it) => `<span class="cover-cell">${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : icon('shirt', 24)}</span>`).join('')}
-      ${items.length > 4 ? `<span class="cover-more">+${items.length - 4}</span>` : ''}
+    <div class="look-cover ${renderUrl ? 'is-render' : `c${Math.min(covers.length, 4)}`}">
+      ${renderUrl
+        ? `<img src="${esc(renderUrl)}" alt="${esc(items.slice(0, 3).map((i) => i.name).join('、'))} 的 AI 真人上身图" loading="lazy">
+           <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${o.renderModel ? ` · ${esc(getVirtualModel(o.renderModel).name)}` : ''}</span>`
+        : `${covers.map((it) => `<span class="cover-cell">${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : icon('shirt', 24)}</span>`).join('')}
+           ${items.length > 4 ? `<span class="cover-more">+${items.length - 4}</span>` : ''}`}
     </div>
     <div class="look-card-body">
       <div class="look-card-top"><span class="look-temp">${o.temp}℃</span>${o.scene ? `<span class="look-scene">${esc(o.scene)}</span>` : ''}<span class="look-date">${shortDate(o.createdAt)}</span></div>
@@ -1368,11 +2270,135 @@ function renderOutfitCard(o) {
   </button>`;
 }
 
+/* ---------- 身材档案（可选、私有） ---------- */
+
+function hasBodyProfile(p = state.meta.bodyProfile) {
+  return !!(p && (p.height || p.shape || p.fit));
+}
+
+function bodyProfileSummary(p = state.meta.bodyProfile) {
+  const parts = [];
+  if (p?.height) parts.push(`${p.height}cm`);
+  const shape = BODY_SHAPES.find((s) => s.id === p?.shape);
+  if (shape) parts.push(shape.label);
+  const fit = BODY_FITS.find((f) => f.id === p?.fit);
+  if (fit) parts.push(fit.label);
+  return parts.join(' · ') || '还没填写';
+}
+
+function bodyModelHintHtml(draft) {
+  const modelId = recommendedModelForProfile(draft);
+  if (!modelId) return '<p class="hint">填一点身高或选一个体型，就会给你一个更接近的虚拟模特参考。</p>';
+  const model = getVirtualModel(modelId);
+  return `<div class="body-preview-inner">
+    <img src="${esc(model.asset)}" alt="${esc(model.name)}">
+    <div><span class="kicker">更接近的参考</span><b>${esc(model.name)}</b><p>${esc(model.note)} · ${esc(model.tagline)}</p></div>
+  </div>
+  <p class="tiny-note">只是选一个固定参考立绘，不代表真实身材，也不做评价。</p>`;
+}
+
+function renderBodyProfile() {
+  const d = state.ui.bodyDraft || {};
+  const shape = BODY_SHAPES.find((s) => s.id === d.shape);
+  const fit = BODY_FITS.find((f) => f.id === d.fit);
+  const saved = hasBodyProfile();
+  return `
+    <section class="screen" role="dialog" aria-modal="true" aria-label="身材档案">
+      <header class="screen-top">
+        <button type="button" class="icon-btn" data-action="close-screen" aria-label="返回">${icon('arrow-left', 24)}</button>
+        <span class="screen-title">身材档案</span>
+        <span class="screen-code">可选</span>
+      </header>
+      <div class="screen-body">
+        <p class="hint">完全可选。只用来推荐一个更接近的虚拟模特，以及推荐里一点点版型偏好；不做身材评分，不公开，也不收体重。</p>
+        <label class="form-label" for="bodyHeight">身高 <em>cm · 可不填</em></label>
+        <input id="bodyHeight" class="text-input" type="number" inputmode="numeric" min="120" max="220" step="1" placeholder="比如 163" value="${esc(d.height ?? '')}">
+
+        <div class="form-block">
+          <span class="form-label">体型自述 <em>选一个最接近的，也可以不选</em></span>
+          <div class="chips wrap">
+            ${BODY_SHAPES.map((s) => `<button type="button" class="chip ${d.shape === s.id ? 'is-active' : ''}" data-action="body-shape" data-value="${s.id}">${s.label}</button>`).join('')}
+          </div>
+          <p class="hint">${shape ? shape.hint : '这只是你自己选的参考，不是测量或评判。'}</p>
+        </div>
+
+        <div class="form-block">
+          <span class="form-label">版型偏好 <em>只影响推荐里的小权重</em></span>
+          <div class="chips wrap">
+            ${BODY_FITS.map((f) => `<button type="button" class="chip ${d.fit === f.id ? 'is-active' : ''}" data-action="body-fit" data-value="${f.id}">${f.label}</button>`).join('')}
+          </div>
+          <p class="hint">${fit ? fit.hint : '温度仍然优先，不会因为体型限制穿什么。'}</p>
+        </div>
+
+        <div class="body-preview" id="bodyModelHint">${bodyModelHintHtml(d)}</div>
+        <p class="tiny-note">只存在你的账号里，管理员后台不展示。导出备份会包含它；清除档案、清空数据或删除账号时会一起删掉。</p>
+        <div class="edit-actions">
+          ${saved ? `<button type="button" class="btn btn-ghost danger" data-action="clear-body-profile">清除档案</button>` : ''}
+          <button type="button" class="btn btn-primary btn-lg grow" data-action="save-body-profile">保存档案</button>
+        </div>
+      </div>
+    </section>`;
+}
+
+function openBodyProfile() {
+  const p = state.meta.bodyProfile || {};
+  state.ui.bodyDraft = { height: p.height ?? '', shape: p.shape || '', fit: p.fit || '' };
+  state.ui.screen = 'body';
+  state.ui.batch = null;
+  state.ui.calendarPickDate = '';
+  render({ newScreen: true });
+}
+
+function updateBodyProfilePreview() {
+  const hint = document.getElementById('bodyModelHint');
+  if (hint) hint.innerHTML = bodyModelHintHtml(state.ui.bodyDraft || {});
+}
+
+async function saveBodyProfile() {
+  const d = state.ui.bodyDraft || {};
+  const raw = String(d.height ?? '').trim();
+  const payload = {};
+  if (raw) {
+    const height = Number(raw);
+    if (!Number.isFinite(height) || height < 120 || height > 220) {
+      toast('身高请填 120–220cm 之间的数字');
+      return;
+    }
+    payload.height = Math.round(height);
+  }
+  if (BODY_SHAPE_IDS.has(d.shape)) payload.shape = d.shape;
+  if (BODY_FIT_IDS.has(d.fit)) payload.fit = d.fit;
+  const r = await patchMeta('bodyProfile', payload);
+  state.meta.bodyProfile = r?.bodyProfile || {};
+  state.ui.renderModel = recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL;
+  state.ui.bodyDraft = null;
+  state.ui.screen = null;
+  render();
+  const rec = recommendedModelForProfile(state.meta.bodyProfile);
+  if (!Object.keys(payload).length) toast('身材档案已清空');
+  else toast(rec ? `已保存；更接近的参考是${getVirtualModel(rec).name}` : '已保存');
+}
+
+async function clearBodyProfile() {
+  if (!confirm('清除身材档案？虚拟模特会回到默认，已保存的身高和体型信息会删掉。')) return;
+  const r = await patchMeta('bodyProfile', {});
+  state.meta.bodyProfile = r?.bodyProfile || {};
+  state.ui.renderModel = DEFAULT_VIRTUAL_MODEL;
+  state.ui.bodyDraft = null;
+  state.ui.screen = null;
+  render();
+  toast('身材档案已清除');
+}
+
 /* ---------- 我的 ---------- */
 
 function renderMe() {
   const w = state.meta.weather;
   const days = new Set(wearLog().map((x) => x.date)).size;
+  const bp = state.meta.bodyProfile || {};
+  const hasBp = hasBodyProfile(bp);
+  const recModel = recommendedModelForProfile(bp) ? getVirtualModel(recommendedModelForProfile(bp)) : null;
+  const fitLabel = BODY_FITS.find((f) => f.id === bp.fit)?.label || '';
   return `
     <header class="page-head">
       <p class="kicker">JUST FOR ME</p>
@@ -1384,6 +2410,20 @@ function renderMe() {
       <div class="card-top"><span class="kicker">${icon('user', 15)} 已登录</span><a class="link-btn" href="#/settings">设置 →</a></div>
       <p class="account-name">${esc(state.auth.name)}</p>
       <p class="account-email">${esc(state.auth.email)}${state.auth.isSuper ? ' · 超级管理员' : state.auth.role === 'admin' ? ' · 管理员' : ''}</p>
+    </section>
+
+    <section class="card me-card body-card">
+      <div class="card-top"><span class="kicker">${icon('sliders', 15)} 身材档案 <span class="soft-tag">可选</span></span><button type="button" class="link-btn" data-action="open-body-profile">${hasBp ? '编辑' : '填写'} →</button></div>
+      ${hasBp
+        ? `<div class="body-card-row">
+            ${recModel ? `<img class="body-model-thumb" src="${esc(recModel.asset)}" alt="${esc(recModel.name)}">` : ''}
+            <div>
+              <b>${esc(bodyProfileSummary(bp))}</b>
+              <p>${recModel ? `更接近的参考：${esc(recModel.name)} · ${esc(recModel.note)}` : '还没有可推荐的虚拟模特'}</p>
+              ${fitLabel ? `<small>推荐时的版型偏好：${esc(fitLabel)}</small>` : ''}
+            </div>
+          </div>`
+        : '<p class="hint">可选填写。用来选一个更接近的虚拟模特，也给推荐加一点版型偏好；不做身材评分，不收体重。</p>'}
     </section>
 
     <section class="card me-card">
@@ -1414,8 +2454,8 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.6</span></p>
-      <p class="hint">现在这版是规则搭配：按温度、厚薄、场合，从你的衣橱里挑一套。还没接大模型，所以录入要手动选一下类别。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。记得保管好密码，偶尔「导出备份」。</p>
+      <p class="about-title">一身 <span>v0.5</span></p>
+      <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
       <p class="tiny-note">下一步：今天吃什么 · 今晚怎么睡 · 生活小百科</p>
     </section>
 
@@ -1466,7 +2506,46 @@ document.addEventListener('drop', (e) => {
   e.preventDefault();
   zone.classList.remove('is-dragover');
   const id = e.dataTransfer?.getData('application/x-yishen-avatar-item') || e.dataTransfer?.getData('text/plain') || '';
-  if (id && wearAvatarItem(id)) toast('已经穿到她身上了');
+  if (id) wearAvatarItem(id);
+});
+
+// 穿搭日历：桌面端可以把图鉴套装拖到日期；手机端点日期里的「排一套」。
+document.addEventListener('dragstart', (e) => {
+  const el = e.target instanceof Element ? e.target.closest('[data-calendar-look]') : null;
+  if (!el || state.route !== 'calendar') return;
+  e.dataTransfer.effectAllowed = 'copy';
+  e.dataTransfer.setData('application/x-yishen-outfit', el.dataset.calendarLook || '');
+  e.dataTransfer.setData('text/plain', el.dataset.calendarLook || '');
+});
+
+document.addEventListener('dragover', (e) => {
+  const day = e.target instanceof Element ? e.target.closest('.cal-day[data-cal-date]') : null;
+  if (!day || state.route !== 'calendar') return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  day.classList.add('is-dragover');
+});
+
+document.addEventListener('dragleave', (e) => {
+  const day = e.target instanceof Element ? e.target.closest('.cal-day[data-cal-date]') : null;
+  if (day && !(e.relatedTarget instanceof Element && day.contains(e.relatedTarget))) day.classList.remove('is-dragover');
+});
+
+document.addEventListener('drop', (e) => {
+  const day = e.target instanceof Element ? e.target.closest('.cal-day[data-cal-date]') : null;
+  if (!day || state.route !== 'calendar') return;
+  e.preventDefault();
+  day.classList.remove('is-dragover');
+  const id = e.dataTransfer?.getData('application/x-yishen-outfit') || '';
+  if (!id) return;
+  scheduleOutfit(day.dataset.calDate || '', id).catch((err) => {
+    console.error(err);
+    toast(err instanceof ApiError ? err.message : '排期失败，再试一次');
+  });
+});
+
+document.addEventListener('dragend', () => {
+  document.querySelectorAll('.cal-day.is-dragover').forEach((el) => el.classList.remove('is-dragover'));
 });
 
 document.addEventListener('submit', (e) => {
@@ -1497,6 +2576,9 @@ document.addEventListener('input', (e) => {
     state.ui.edit.name = t.value;
   } else if (t.id === 'itemNote' && state.ui.edit) {
     state.ui.edit.note = t.value;
+  } else if (t.id === 'bodyHeight' && state.ui.bodyDraft) {
+    state.ui.bodyDraft.height = t.value;
+    updateBodyProfilePreview();
   }
 });
 
@@ -1508,6 +2590,12 @@ document.addEventListener('change', (e) => {
     const file = t.files && t.files[0];
     t.value = '';
     if (file) handlePhotoFile(file).catch((err) => { console.error(err); toast('这张图片读不出来，换一张试试'); });
+  } else if (t.id === 'batchPhotos') {
+    const files = t.files ? [...t.files] : [];
+    t.value = '';
+    if (files.length) addBatchPhotos(files).catch((err) => { console.error(err); toast('这些照片读不出来，换几张试试'); });
+  } else if (t.dataset && t.dataset.batchField) {
+    setBatchField(t.dataset.key || '', t.dataset.batchField, t.value);
   } else if (t.id === 'tryonPhoto') {
     const file = t.files && t.files[0];
     t.value = '';
@@ -1527,6 +2615,9 @@ window.addEventListener('hashchange', () => {
   state.ui.outfitView = null;
   state.ui.swap = null;
   state.ui.tryon = null;
+  if (!state.ui.batch?.busy) state.ui.batch = null;
+  state.ui.bodyDraft = null;
+  state.ui.calendarPickDate = '';
   state.ui.aiBusy = '';
   render({ resetScroll: true });
   if (state.auth) afterRouteEnter();
@@ -1666,6 +2757,61 @@ async function handleAction(action, el) {
     case 'add-item':
       openEditor(null);
       break;
+    case 'batch-add':
+      openBatch();
+      break;
+    case 'batch-start':
+      await startBatch();
+      break;
+    case 'batch-remove':
+      removeBatchEntry(el.dataset.key || '');
+      break;
+    case 'batch-retry':
+      await retryBatchEntry(el.dataset.key || '');
+      break;
+    case 'open-body-profile':
+      openBodyProfile();
+      break;
+    case 'save-body-profile':
+      await saveBodyProfile();
+      break;
+    case 'clear-body-profile':
+      await clearBodyProfile();
+      break;
+    case 'body-shape':
+      if (state.ui.bodyDraft) {
+        state.ui.bodyDraft.shape = state.ui.bodyDraft.shape === (el.dataset.value || '') ? '' : (el.dataset.value || '');
+        render();
+      }
+      break;
+    case 'body-fit':
+      if (state.ui.bodyDraft) {
+        state.ui.bodyDraft.fit = state.ui.bodyDraft.fit === (el.dataset.value || '') ? '' : (el.dataset.value || '');
+        render();
+      }
+      break;
+    case 'cal-prev-week':
+      shiftCalendarWeek(-1);
+      break;
+    case 'cal-next-week':
+      shiftCalendarWeek(1);
+      break;
+    case 'cal-this-week':
+      state.ui.calendarWeek = dateKey(weekStartDate());
+      render();
+      break;
+    case 'cal-open-pick':
+      openCalendarPick(el.dataset.date || dateKey());
+      break;
+    case 'cal-pick-outfit':
+      await scheduleOutfit(state.ui.calendarPickDate || dateKey(), el.dataset.id || '');
+      break;
+    case 'cal-clear-day':
+      await clearCalendarDay(el.dataset.date || '');
+      break;
+    case 'cal-generate':
+      openTryonForOutfit(el.dataset.id || '');
+      break;
     case 'open-item': {
       const it = state.items.find((x) => x.id === el.dataset.id);
       if (it) openEditor(it);
@@ -1703,48 +2849,35 @@ async function handleAction(action, el) {
       openAvatarFromResult();
       break;
     case 'avatar-slot':
-      state.ui.avatar.slot = el.dataset.cat || 'top';
-      render();
+      setAvatarSlot(el.dataset.cat || 'top');
       break;
     case 'avatar-item':
       wearAvatarItem(el.dataset.id || '');
       break;
-    case 'avatar-remove':
-      {
-        const cat = el.dataset.cat || state.ui.avatar.slot;
-        delete state.ui.avatar.selection[cat];
-        if (state.ui.avatar.transforms) delete state.ui.avatar.transforms[cat];
-      }
-      render();
-      break;
-    case 'avatar-nudge': {
-      const av = state.ui.avatar;
-      if (!avatarPicked(av.slot)) break;
-      av.transforms = av.transforms || {};
-      const t = av.transforms[av.slot] || (av.transforms[av.slot] = { dx: 0, dy: 0, scale: 1 });
-      t.dx = Math.max(-0.6, Math.min(0.6, (Number(t.dx) || 0) + Number(el.dataset.dx || 0)));
-      t.dy = Math.max(-0.9, Math.min(0.9, (Number(t.dy) || 0) + Number(el.dataset.dy || 0)));
-      break;
-    }
-    case 'avatar-scale': {
-      const av = state.ui.avatar;
-      if (!avatarPicked(av.slot)) break;
-      av.transforms = av.transforms || {};
-      const t = av.transforms[av.slot] || (av.transforms[av.slot] = { dx: 0, dy: 0, scale: 1 });
-      t.scale = Math.max(0.55, Math.min(1.8, (Number(t.scale) || 1) + Number(el.dataset.delta || 0)));
-      break;
-    }
-    case 'avatar-align':
-      if (state.ui.avatar.transforms) delete state.ui.avatar.transforms[state.ui.avatar.slot];
+    case 'avatar-clear':
+      clearAvatarSlot(el.dataset.cat || state.ui.avatar.slot);
       break;
     case 'avatar-reset-all':
-      state.ui.avatar.transforms = {};
+      resetAvatarAll();
+      break;
+    case 'avatar-mode':
+      state.ui.avatar.mode = el.dataset.mode === 'quick' ? 'quick' : 'ai';
+      render();
       break;
     case 'open-tryon':
       openTryon();
       break;
+    case 'open-tryon-avatar':
+      openTryonFromAvatar();
+      break;
+    case 'tryon-model':
+      setTryonModel(el.dataset.model || '');
+      break;
     case 'tryon-run':
-      await runTryon();
+      await runTryon(el.dataset.force === '1');
+      break;
+    case 'tryon-save':
+      await saveTryonToLooks();
       break;
     case 'close-screen':
       closeScreen();
@@ -1847,6 +2980,13 @@ function updateTempDisplay() {
 }
 
 function closeScreen() {
+  const b = state.ui.batch;
+  if (state.ui.screen === 'batch') {
+    // 批量处理还在跑时保留队列，方便回来继续看进度；空闲时关掉就清空。
+    if (!b?.busy) state.ui.batch = null;
+  }
+  if (state.ui.screen === 'body') state.ui.bodyDraft = null;
+  if (state.ui.screen === 'calendar-pick') state.ui.calendarPickDate = '';
   state.ui.screen = null;
   state.ui.result = null;
   state.ui.edit = null;
@@ -1860,6 +3000,9 @@ function closeScreen() {
 /* ---------- 添加 / 编辑 ---------- */
 
 function openEditor(item) {
+  if (!state.ui.batch?.busy) state.ui.batch = null;
+  state.ui.bodyDraft = null;
+  state.ui.calendarPickDate = '';
   state.ui.edit = item
     ? { ...item, occasions: [...(item.occasions || [])] }
     : { id: null, code: null, name: '', category: '', color: '', warmth: 0, occasions: ['日常'], note: '', photo: '', createdAt: null };
@@ -1892,43 +3035,59 @@ function queuePendingAi() {
 }
 
 // 保存后立刻显示在衣橱；这里不阻塞界面，一步步把识别结果、透明底写回。
-function kickAiEnrichment(itemId) {
-  if (!itemId || aiEnriching.has(itemId)) return;
-  if (!state.items.some((x) => x.id === itemId && x.aiPending)) return;
+function renderAfterAiJob() {
+  // 用户正在编辑别的单品时，不要用整页重绘把输入中的表单清掉。
+  if (state.ui.screen === 'item') return;
+  // 批量添加在后台跑时，不打断用户正在看的其他页面；批量页可见时才刷新进度。
+  if (state.ui.batch?.busy) {
+    if (state.ui.screen === 'batch') render();
+    return;
+  }
+  render();
+}
+
+function kickAiEnrichment(itemId, { silent = false } = {}) {
+  if (!itemId || aiEnriching.has(itemId)) return null;
+  if (!state.items.some((x) => x.id === itemId && x.aiPending)) return null;
   aiEnriching.add(itemId);
-  void (async () => {
+  return (async () => {
+    let stage = '';
     try {
       let cur = state.items.find((x) => x.id === itemId);
-      if (!cur || !cur.aiPending) return;
+      if (!cur || !cur.aiPending) return { ok: true, item: cur };
       if (cur.aiPending === 'recognize') {
+        stage = 'recognize';
         const r = await aiRecognize(cur.photo);
         const target = state.items.find((x) => x.id === itemId);
-        if (!target || !target.aiPending) return;
+        if (!target || !target.aiPending) return { ok: true, item: target };
+        // 只补空字段，别覆盖用户已经手动填好的内容。
         Object.assign(target, {
-          name: r.name,
-          category: r.category,
-          color: r.color,
-          warmth: r.warmth,
+          name: target.name && !['识别中…', '待识别'].includes(target.name) ? target.name : r.name,
+          category: target.category || r.category,
+          color: target.color && target.color !== '其他' ? target.color : r.color,
+          warmth: target.category ? target.warmth : r.warmth,
           occasions: Array.isArray(r.occasions) && r.occasions.length ? r.occasions : target.occasions,
           aiPending: 'cutout',
         });
         state.ui.aiStatus = state.ui.aiStatus ? { ...state.ui.aiStatus, remaining: r.remaining } : state.ui.aiStatus;
         const saved = await saveItem(target);
         replaceItem(saved);
-        render();
-        toast(`已识别为「${saved.name}」，正在自动抠图…`);
+        renderAfterAiJob();
+        if (!silent) toast(`已识别为「${saved.name}」，正在自动抠图…`);
         cur = saved;
       }
-      if (cur.aiPending !== 'cutout') return;
+      if (cur.aiPending !== 'cutout') return { ok: true, item: cur };
+      stage = 'cutout';
       const trimmed = await cutoutAndTrim(cur.photo, cur.name || '');
       const target = state.items.find((x) => x.id === itemId);
-      if (!target || !target.aiPending) return;
+      if (!target || !target.aiPending) return { ok: true, item: target };
       target.photo = trimmed;
       target.aiPending = '';
       const saved = await saveItem(target);
       replaceItem(saved);
-      render();
-      toast(`「${saved.name}」识别并抠好了`);
+      renderAfterAiJob();
+      if (!silent) toast(`「${saved.name}」识别并抠好了`);
+      return { ok: true, item: saved };
     } catch (err) {
       console.warn('background ai', err);
       const target = state.items.find((x) => x.id === itemId);
@@ -1939,10 +3098,11 @@ function kickAiEnrichment(itemId) {
         try {
           const saved = await saveItem(target);
           replaceItem(saved);
-          render();
+          renderAfterAiJob();
         } catch {}
       }
-      toast(err instanceof ApiError ? err.message : 'AI 后台处理失败，点开单品可以手动填');
+      if (!silent) toast(err instanceof ApiError ? err.message : 'AI 后台处理失败，点开单品可以手动填');
+      return { ok: false, stage: stage || 'recognize', error: err };
     } finally {
       aiEnriching.delete(itemId);
     }
@@ -1986,8 +3146,9 @@ async function saveEdit() {
   if (state.ui.savingEdit) return;
   const isNew = !e.id;
   const hasPhoto = !!e.photo;
-  // 新单品有照片就可以先存：字段不全也没关系，后台 AI 会补齐。
-  const quickAdd = isNew && hasPhoto;
+  // 只有 AI 真的可用时才“先存后补”；否则必须手动填类别和厚薄，
+  // 避免未配置模型时生成一批“未分类 / 待识别”的废单品。
+  const quickAdd = isNew && hasPhoto && aiAvailable();
   if (!e.category && !quickAdd) {
     toast('先选一个类别');
     return;
@@ -2073,6 +3234,7 @@ function onRecommend() {
     scene: state.ui.scene,
     requirement: state.ui.requirement,
     recentItemIds: recentItemIdSet(),
+    fit: state.meta.bodyProfile?.fit || '',
   });
   if (!r.ok) {
     toast(r.message);
@@ -2095,6 +3257,7 @@ function onReroll() {
     requirement: state.ui.requirement ? r.requirement : undefined,
     excludeSignatures: [r.signature],
     recentItemIds: recentItemIdSet(),
+    fit: state.meta.bodyProfile?.fit || '',
   });
   if (!next.ok) {
     toast(next.message);
@@ -2119,6 +3282,9 @@ async function saveResult() {
       createdAt: Date.now(),
       wornDates: [],
       signature: r.signature,
+      renderKey: r.renderKey || '',
+      renderModel: r.renderModel || '',
+      renderAt: r.renderAt || 0,
     };
     const saved = await saveOutfit(outfit);
     state.outfits.unshift(saved);
@@ -2260,14 +3426,28 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
 }
 
 async function addSample() {
+  if (sampleBusy) return;
   if (state.items.length && !confirm('把 26 件示例单品加进衣橱？之后可以逐个删。')) return;
-  let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
-  const items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
-  const r = await addSampleItems(items);
-  useServerState(r.state);
-  state.ui.catFilter = 'all';
-  render();
-  toast(r.added ? `已加入 ${r.added} 件示例单品` : '这 26 件示例已经在衣橱里了');
+  sampleBusy = true;
+  document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
+    b.disabled = true;
+    b.setAttribute('aria-busy', 'true');
+  });
+  try {
+    let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
+    const items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
+    const r = await addSampleItems(items);
+    useServerState(r.state);
+    state.ui.catFilter = 'all';
+    render();
+    toast(r.added ? `已加入 ${r.added} 件示例单品` : '这 26 件示例已经在衣橱里了');
+  } finally {
+    sampleBusy = false;
+    document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
+      b.disabled = false;
+      b.removeAttribute('aria-busy');
+    });
+  }
 }
 
 function exportBackup() {
@@ -2357,7 +3537,7 @@ async function boot() {
     }
   }
 
-  if (!/^#\/(today|closet|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
+  if (!/^#\/(today|calendar|closet|avatar|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
   state.route = routeFromHash();
   state.ready = true;
   render({ resetScroll: true });

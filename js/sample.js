@@ -1,4 +1,5 @@
-// 示例衣橱：26 件用 SVG 画的扁平单品图，方便第一次打开就试「今天穿什么」。
+// 示例衣橱：26 件按名称区分版型的商品插画，方便第一次打开就试「今天穿什么」。
+import { svgPhoto as garmentSvgPhoto } from './garments.js';
 
 const HEX = {
   米色: '#D7C3A4',
@@ -130,7 +131,7 @@ export function makeSampleItems(prefix = 'smp') {
     warmth: b.warmth,
     occasions: b.occasions,
     note: '',
-    photo: svgPhoto(b.category, b.color),
+    photo: garmentSvgPhoto({ category: b.category, color: b.color, name: b.name, code: b.code }),
     isSample: true,
     createdAt: Date.now() - (BASE.length - i) * 1000,
   }));

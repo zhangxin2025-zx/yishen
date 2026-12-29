@@ -2,6 +2,9 @@
 
 const P = {
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+  ruler: '<path d="M4 16L16 4l4 4L8 20z"/><path d="M8 12l2 2M11 9l2 2M14 6l2 2"/>',
+  sliders: '<path d="M4 7h8M16 7h4M4 17h4M12 17h8"/><circle cx="14" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   hanger: '<path d="M12 9a2.2 2.2 0 1 1 2.2-2.2"/><path d="M12 9v2.4L3.6 17a1 1 0 0 0 .6 1.9h15.6a1 1 0 0 0 .6-1.9L12 11.4"/>',
   book: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v14.5H6.5A2.5 2.5 0 0 0 4 20z"/><path d="M4 20a2.5 2.5 0 0 1 2.5-2.5H20"/>',
   user: '<circle cx="12" cy="8" r="3.6"/><path d="M4.5 21c.6-4.1 3.5-6.2 7.5-6.2s6.9 2.1 7.5 6.2"/>',

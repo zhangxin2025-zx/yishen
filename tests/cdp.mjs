@@ -36,8 +36,14 @@ export async function launchChrome({ port = 9333, profile = '/tmp/ys-e2e-profile
   const pending = new Map();
   const logs = [];
   const errors = [];
+  const handlers = new Map();
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
+    if (!msg.id && handlers.has(msg.method)) {
+      for (const fn of handlers.get(msg.method)) {
+        try { fn(msg.params); } catch (err) { console.error('cdp handler', err); }
+      }
+    }
     if (msg.id) {
       const p = pending.get(msg.id);
       if (p) { pending.delete(msg.id); msg.error ? p.reject(new Error(JSON.stringify(msg.error))) : p.resolve(msg.result); }
@@ -102,7 +108,18 @@ export async function launchChrome({ port = 9333, profile = '/tmp/ys-e2e-profile
     try { child.kill('SIGKILL'); } catch {}
   };
 
-  return { send, evaluate, goto, screenshot, waitFor, close, logs, errors, child };
+  // 订阅 CDP 事件（例如 Fetch.requestPaused），给需要拦截/模拟网络请求的测试用。
+  const on = (method, fn) => {
+    const list = handlers.get(method) || [];
+    list.push(fn);
+    handlers.set(method, list);
+    return () => {
+      const cur = handlers.get(method) || [];
+      handlers.set(method, cur.filter((x) => x !== fn));
+    };
+  };
+
+  return { send, on, evaluate, goto, screenshot, waitFor, close, logs, errors, child };
 }
 
 export const assert = (cond, msg) => { if (!cond) throw new Error('ASSERT: ' + msg); };
