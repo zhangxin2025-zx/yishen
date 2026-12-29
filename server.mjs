@@ -769,7 +769,19 @@ function writeState(userId, state) {
 }
 
 function stateRecord(userId) {
-  return readState(userId);
+  const row = DB.prepare('SELECT data, version FROM states WHERE user_id = ?').get(userId);
+  if (!row) return { ...emptyState(), version: 0 };
+  try {
+    const d = JSON.parse(row.data);
+    return {
+      items: d.items || [],
+      outfits: d.outfits || [],
+      meta: d.meta || {},
+      version: Number(row.version) || 0,
+    };
+  } catch {
+    return { ...emptyState(), version: Number(row.version) || 0 };
+  }
 }
 
 function deleteItemFromState(state, itemId) {
@@ -1142,7 +1154,21 @@ async function handleApi(req, res, url) {
   }
 
   if (m === 'GET' && p === '/api/state') {
-    return sendJson(req, res, 200, stateRecord(auth.user.id));
+    const rec = stateRecord(auth.user.id);
+    const etag = `"s-${rec.version}"`;
+    const seen = String(req.headers['if-none-match'] || '')
+      .split(',')
+      .map((x) => x.trim().replace(/^W\//, ''));
+    if (seen.includes(etag)) {
+      res.writeHead(304, {
+        ...commonHeaders(req),
+        'Cache-Control': 'no-store',
+        ETag: etag,
+      });
+      res.end();
+      return;
+    }
+    return sendJson(req, res, 200, rec, { ETag: etag });
   }
 
   if (m === 'GET' && p === '/api/security/audit') {

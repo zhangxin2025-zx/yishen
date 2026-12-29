@@ -8,6 +8,10 @@ export function setCsrfToken(token) {
   csrfToken = token || '';
 }
 
+export function getCsrfToken() {
+  return csrfToken;
+}
+
 export function onUnauthorized(fn) {
   unauthorizedHandler = fn;
 }
@@ -20,26 +24,37 @@ export class ApiError extends Error {
   }
 }
 
-export async function apiRequest(path, { method = 'GET', body } = {}) {
+export async function apiRequest(path, { method = 'GET', body, timeoutMs = 15000, ifNoneMatch = '' } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   const verb = String(method).toUpperCase();
   if (verb !== 'GET' && verb !== 'HEAD' && csrfToken) headers['X-CSRF-Token'] = csrfToken;
+  if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
 
   let res;
+  let data = null;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), Math.max(1000, Number(timeoutMs) || 15000)) : null;
   try {
     res = await fetch(path, {
       method: verb,
       headers,
       credentials: 'same-origin',
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller?.signal,
     });
-  } catch {
-    throw new ApiError(0, '连不上服务器，检查网络后再试');
+    if (res.status === 304) return { __notModified: true };
+    try {
+      data = await res.json();
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+    }
+  } catch (err) {
+    const aborted = err?.name === 'AbortError';
+    throw new ApiError(0, aborted ? '网络有点慢，请求超时了，再试一次' : '连不上服务器，检查网络后再试');
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-
-  let data = null;
-  try { data = await res.json(); } catch {}
 
   if (!res.ok) {
     const message = data && data.message ? data.message : `请求失败（${res.status}）`;
@@ -49,12 +64,16 @@ export async function apiRequest(path, { method = 'GET', body } = {}) {
   return data;
 }
 
-export const getMe = () => apiRequest('/api/auth/me');
+export const getMe = (opts = {}) => apiRequest('/api/auth/me', opts);
 export const login = (email, password) => apiRequest('/api/auth/login', { method: 'POST', body: { email, password } });
 export const register = (email, password, name) => apiRequest('/api/auth/register', { method: 'POST', body: { email, password, name } });
 export const logout = () => apiRequest('/api/auth/logout', { method: 'POST', body: {} });
 
-export const getState = () => apiRequest('/api/state');
+export const getState = (version = '') =>
+  apiRequest('/api/state', {
+    timeoutMs: 30000,
+    ifNoneMatch: version ? `"s-${version}"` : '',
+  });
 export const saveItem = async (item) => (await apiRequest('/api/items', { method: 'POST', body: { item } })).item;
 export const addSampleItems = (items) => apiRequest('/api/items/sample', { method: 'POST', body: { items } });
 export const deleteItem = async (id) => (await apiRequest(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE' })).state;
@@ -80,7 +99,8 @@ export const setUserDisabled = (id, disabled) =>
 
 // 官方 AI 模型（服务端统一调用，浏览器只传图片、拿结果）。
 export const getAiStatus = () => apiRequest('/api/ai/status');
-export const aiRecognize = (image) => apiRequest('/api/ai/recognize', { method: 'POST', body: { image } });
+export const aiRecognize = (image) =>
+  apiRequest('/api/ai/recognize', { method: 'POST', body: { image }, timeoutMs: 60000 });
 
 // 抠图 / 试穿可能要 60–90 秒，Cloudflare/Safari 会在结果出来前掐断长请求。
 // 每次调用都带一个 jobId：请求断了不影响服务端继续算；前端用短请求把结果取回来。

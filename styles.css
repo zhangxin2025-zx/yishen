@@ -51,6 +51,35 @@ img { max-width: 100%; }
   box-sizing: border-box;
 }
 
+.net-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 10px 12px 10px 14px;
+  border: 1px solid #ecd3a8;
+  border-radius: 16px;
+  background: #fff4dd;
+  color: #6b4a1f;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.net-retry {
+  flex: none;
+  padding: 5px 12px;
+  border: 1px solid #d6b47c;
+  border-radius: 999px;
+  background: #fffaf0;
+  color: #7a4d17;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.net-retry:disabled { opacity: 0.6; cursor: default; }
+
 /* ---------- 底部导航 ---------- */
 
 .tabbar {

@@ -2,7 +2,7 @@
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
-  ApiError, setCsrfToken, onUnauthorized,
+  ApiError, setCsrfToken, getCsrfToken, onUnauthorized,
   getMe, login, register, logout,
   getState, saveItem, addSampleItems, deleteItem as deleteItemApi,
   saveOutfit, wearOutfit as wearOutfitApi, setCalendarPlan, deleteOutfit as deleteOutfitApi,
@@ -30,6 +30,7 @@ const ROUTES = ['today', 'calendar', 'closet', 'avatar', 'looks', 'me', 'setting
 const state = {
   ready: false,
   auth: null,
+  cacheVersion: '',
   route: 'today',
   items: [],
   outfits: [],
@@ -40,6 +41,8 @@ const state = {
     authLoginEmail: '',
     authError: '',
     bootError: '',
+    offline: false,
+    syncing: false,
     settingsLoaded: false,
     sessions: [],
     audits: [],
@@ -162,7 +165,70 @@ function routeFromHash() {
 
 /* ---------- 账号状态 ---------- */
 
+const STATE_CACHE_KEY = 'yishen.state.v1';
+
+function readStateCache() {
+  try {
+    const raw = localStorage.getItem(STATE_CACHE_KEY);
+    if (!raw) return null;
+    const c = JSON.parse(raw);
+    if (!c || !c.user || !c.user.id || !c.state) return null;
+    if (!Array.isArray(c.state.items) || !Array.isArray(c.state.outfits) || !c.state.meta || typeof c.state.meta !== 'object') return null;
+    return c;
+  } catch {
+    return null;
+  }
+}
+
+function saveStateCache(version = state.cacheVersion) {
+  if (!state.auth) return;
+  try {
+    const v = version == null ? '' : String(version);
+    localStorage.setItem(STATE_CACHE_KEY, JSON.stringify({
+      v: 1,
+      user: state.auth,
+      csrfToken: getCsrfToken(),
+      state: { items: state.items, outfits: state.outfits, meta: state.meta },
+      version: v,
+      savedAt: Date.now(),
+    }));
+    state.cacheVersion = v;
+  } catch {
+    // 本地存储满了或不可用：不影响在线使用。
+  }
+}
+
+function clearStateCache() {
+  state.cacheVersion = '';
+  try { localStorage.removeItem(STATE_CACHE_KEY); } catch {}
+}
+
+// 把服务端 state 里的展示相关设置同步到界面；silent 时不重置用户正在看的页面。
+function hydrateUiFromState({ reset = false } = {}) {
+  const w = state.meta.weather;
+  state.ui.temp = w && w.temp != null && Number.isFinite(Number(w.temp))
+    ? Math.round(w.temp)
+    : Number.isFinite(Number(state.meta.lastTemp))
+      ? Number(state.meta.lastTemp)
+      : DEFAULT_TEMP;
+  state.ui.scene = state.meta.lastScene ?? '日常';
+  state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
+  state.ui.cityDraft = w?.city || '';
+  state.ui.renderModel = recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL;
+  if (reset) {
+    state.ui.search = '';
+    state.ui.catFilter = 'all';
+    state.ui.requirement = '';
+    state.ui.screen = null;
+    state.ui.batch = null;
+    state.ui.bodyDraft = null;
+    state.ui.calendarWeek = dateKey(weekStartDate());
+    state.ui.calendarPickDate = '';
+  }
+}
+
 function dropAuth() {
+  clearStateCache();
   state.auth = null;
   state.items = [];
   state.outfits = [];
@@ -189,39 +255,30 @@ function dropAuth() {
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.bootError = '';
+  state.ui.offline = false;
+  state.ui.syncing = false;
   aiEnriching.clear();
   setCsrfToken('');
 }
 
-function useServerState(st) {
+function useServerState(st, { version } = {}) {
   state.items = Array.isArray(st.items) ? st.items : [];
   state.outfits = Array.isArray(st.outfits) ? st.outfits : [];
   state.meta = st.meta && typeof st.meta === 'object' ? st.meta : {};
+  // 只有拿到服务端 version 时才允许用它做条件请求；本地改过数据后先失效，
+  // 避免下次启动拿旧 version 换回 304 而看不到新数据。
+  state.cacheVersion = version == null ? '' : String(version);
+  saveStateCache();
 }
 
-async function loadAccountState() {
-  const [st, ai] = await Promise.all([getState(), getAiStatus().catch(() => null)]);
-  useServerState(st);
+async function loadAccountState({ version = '', silent = false } = {}) {
+  const [st, ai] = await Promise.all([getState(version), getAiStatus().catch(() => null)]);
   if (ai) state.ui.aiStatus = ai;
-  const w = state.meta.weather;
-  state.ui.temp = w && w.temp != null && Number.isFinite(Number(w.temp))
-    ? Math.round(w.temp)
-    : Number.isFinite(Number(state.meta.lastTemp))
-      ? Number(state.meta.lastTemp)
-      : DEFAULT_TEMP;
-  state.ui.scene = state.meta.lastScene ?? '日常';
-  state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
-  state.ui.cityDraft = w?.city || '';
-  state.ui.search = '';
-  state.ui.catFilter = 'all';
-  state.ui.requirement = '';
-  state.ui.screen = null;
-  state.ui.batch = null;
-  state.ui.bodyDraft = null;
-  state.ui.calendarWeek = dateKey(weekStartDate());
-  state.ui.calendarPickDate = '';
-  state.ui.renderModel = recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL;
-  queuePendingAi();
+  if (st && st.__notModified) return { notModified: true };
+  useServerState(st, { version: st.version });
+  hydrateUiFromState({ reset: !silent });
+  if (!silent) queuePendingAi();
+  return { notModified: false };
 }
 
 function maybeRefreshWeather() {
@@ -335,7 +392,10 @@ function render(opts = {}) {
   else html = renderMe();
 
   const screenHtml = state.ui.screen ? renderScreen() : '';
-  app.innerHTML = `<main class="page">${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}`;
+  const netBanner = state.ui.offline
+    ? `<div class="net-banner" role="status"><span>${state.ui.syncing ? '正在重新连接…' : '网络较慢，当前显示上次同步的数据'}</span><button type="button" class="net-retry" data-action="retry-sync" ${state.ui.syncing ? 'disabled' : ''}>${state.ui.syncing ? '稍等' : '重试'}</button></div>`
+    : '';
+  app.innerHTML = `<main class="page">${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}`;
 
   window.scrollTo(0, opts.resetScroll ? 0 : winY);
   const newScreen = document.querySelector('.screen');
@@ -2636,6 +2696,9 @@ async function handleAction(action, el) {
     case 'retry-boot':
       await boot();
       break;
+    case 'retry-sync':
+      await refreshSession();
+      break;
     case 'save-profile': {
       const name = (document.getElementById('settingsName')?.value || '').trim();
       if (!name) { toast('昵称不能为空'); break; }
@@ -3379,7 +3442,8 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
     render();
   }
   try {
-    const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=zh&format=json`);
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined;
+    const geoRes = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=zh&format=json`, signal ? { signal } : undefined);
     if (!geoRes.ok) throw new Error('geocoding http ' + geoRes.status);
     const geo = await geoRes.json();
     const place = geo?.results?.[0];
@@ -3387,7 +3451,7 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
       if (!silent) toast('没找到这个城市，换个写法试试');
       return;
     }
-    const wRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,weather_code&timezone=auto`);
+    const wRes = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,weather_code&timezone=auto`, signal ? { signal } : undefined);
     if (!wRes.ok) throw new Error('forecast http ' + wRes.status);
     const w = await wRes.json();
     const cur = w?.current;
@@ -3515,12 +3579,98 @@ async function clearAllData() {
 
 /* ---------- 启动 ---------- */
 
+async function refreshSession() {
+  if (state.ui.syncing) return;
+  state.ui.syncing = true;
+  if (state.ui.offline && state.ready) render();
+  try {
+    const me = await getMe({ timeoutMs: 10000 });
+    if (!me) {
+      if (state.auth) {
+        clearStateCache();
+        dropAuth();
+        state.route = routeFromHash();
+        render({ resetScroll: true });
+        toast('登录已过期，请重新登录');
+      }
+      return;
+    }
+    const sameUser = state.auth && state.auth.id === me.user.id;
+    const version = sameUser ? state.cacheVersion : '';
+    if (!sameUser) {
+      clearStateCache();
+      state.ui.screen = null;
+      state.ui.edit = null;
+      state.ui.result = null;
+    }
+    setCsrfToken(me.csrfToken);
+    state.auth = me.user;
+    const wasOffline = state.ui.offline;
+    const res = await loadAccountState({ version, silent: true });
+    state.ui.offline = false;
+    saveStateCache();
+    if (state.ready && (wasOffline || (!res.notModified && !state.ui.screen))) {
+      render({ resetScroll: false });
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      if (state.auth) {
+        clearStateCache();
+        dropAuth();
+        state.route = routeFromHash();
+        render({ resetScroll: true });
+        toast('登录已过期，请重新登录');
+      }
+      return;
+    }
+    if (state.ready) {
+      const changed = !state.ui.offline;
+      state.ui.offline = true;
+      state.ui.syncing = false;
+      render({ resetScroll: false });
+      if (changed) {
+        toast('网络较慢，先显示上次同步的数据');
+      }
+    }
+  } finally {
+    state.ui.syncing = false;
+  }
+}
+
 async function boot() {
   state.ready = false;
   state.ui.bootError = '';
-  app.innerHTML = `<main class="page"><div class="empty"><div class="empty-icon">${icon('hanger', 40)}</div><h3>正在打开你的衣橱…</h3></div></main>`;
+  state.ui.offline = false;
+  state.ui.syncing = false;
+
+  // 先用上次成功同步的数据把界面打开，再在后台核对账号和最新数据。
+  // 这样隧道慢或短暂断网时不会一直停在“正在打开你的衣橱…”。
+  const cached = readStateCache();
+  if (cached) {
+    setCsrfToken(cached.csrfToken || '');
+    state.auth = cached.user;
+    useServerState(cached.state, { version: cached.version });
+    hydrateUiFromState({ reset: true });
+    if (!/^#\/(today|calendar|closet|avatar|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
+    state.route = routeFromHash();
+    state.ready = true;
+    render({ resetScroll: true });
+    if (state.auth) {
+      afterRouteEnter();
+      maybeRefreshWeather();
+    }
+    void refreshSession();
+    return;
+  }
+
+  const loading = `<main class="page"><div class="empty"><div class="empty-icon">${icon('hanger', 40)}</div><h3>正在打开你的衣橱…</h3></div></main>`;
+  app.innerHTML = loading;
+  const slowTimer = setTimeout(() => {
+    if (state.ready) return;
+    app.innerHTML = `<main class="page"><div class="empty"><div class="empty-icon">${icon('hanger', 40)}</div><h3>网络有点慢</h3><p>还在加载你的衣橱。可以再等等，或点下面重试。</p><button type="button" class="btn btn-primary" data-action="retry-boot">重试</button></div></main>`;
+  }, 7000);
   try {
-    const me = await getMe();
+    const me = await getMe({ timeoutMs: 10000 });
     if (me) {
       setCsrfToken(me.csrfToken);
       state.auth = me.user;
@@ -3532,9 +3682,12 @@ async function boot() {
     if (err instanceof ApiError && err.status === 401) {
       state.auth = null;
       setCsrfToken('');
+      clearStateCache();
     } else {
       state.ui.bootError = err.message || '请检查网络后再试';
     }
+  } finally {
+    clearTimeout(slowTimer);
   }
 
   if (!/^#\/(today|calendar|closet|avatar|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
@@ -3560,6 +3713,17 @@ onUnauthorized(() => {
   state.route = routeFromHash();
   render({ resetScroll: true });
   toast('登录已过期，请重新登录');
+});
+
+// 页面被切走/关闭前把当前数据落一份到本地，下次启动可以先用它打开。
+window.addEventListener('pagehide', () => {
+  if (state.auth) saveStateCache();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && state.auth) saveStateCache();
+});
+window.addEventListener('online', () => {
+  if (state.auth && state.ui.offline) void refreshSession();
 });
 
 // PWA：只在 HTTPS / localhost 下注册。局域网 http:// 打开时不注册，但页面照常可用。

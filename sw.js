@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
 // 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.14.0';
+const CACHE = 'yishen-v0.15.0';
 const CORE = [
   './',
   './index.html',
@@ -51,15 +51,27 @@ self.addEventListener('fetch', (event) => {
   const apiPath = new URL('./api/', self.registration.scope).pathname;
   if (url.pathname.startsWith(apiPath)) return; // 账号 / 衣橱数据永远走网络，不缓存
 
+  // /reset 必须走网络，否则会被缓存里的旧 index.html 拦住。
+  const resetPath = new URL('./reset', self.registration.scope).pathname;
+  if (url.pathname === resetPath || url.pathname === resetPath + '/') return;
+
   if (req.mode === 'navigate') {
+    // 页面导航也优先用本地缓存：隧道慢/断开时仍能立刻打开应用，
+    // 数据由应用自己从 /api/state 用网络同步（离线时用上次本地数据）。
+    // 新版本由 CACHE 版本号 + sw.js 更新触发；/reset 已单独排除。
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((cache) => cache.put('./index.html', copy));
-          return res;
-        })
-        .catch(() => caches.match('./index.html')),
+      caches.match('./index.html').then((hit) => {
+        const network = fetch(req)
+          .then((res) => {
+            if (res && res.ok) {
+              const copy = res.clone();
+              caches.open(CACHE).then((cache) => cache.put('./index.html', copy));
+            }
+            return res;
+          })
+          .catch(() => hit || Response.error());
+        return hit || network;
+      }),
     );
     return;
   }
