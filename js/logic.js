@@ -175,8 +175,34 @@ function scored(itemsOfCat, target, opts) {
     .sort((a, b) => b.score - a.score);
 }
 
+// 温标硬约束的容差：内搭/下装/连衣裙可比 core 低 0.8，外套可比 outer 低 0.8。
+// 留一点余量，让「4 档厚外套 + 3 档内搭」这类常见组合在 9℃ 仍然可行；
+// 同时 2 档的薄针织连衣裙不会混进 9℃ 的方案。
+const WARMTH_TOLERANCE = { core: 0.8, outer: 0.8 };
+
+function minWarmthFor(category, plan) {
+  if (category === 'outer') return plan.outer - WARMTH_TOLERANCE.outer;
+  if (category === 'top' || category === 'bottom' || category === 'dress') {
+    return plan.core - WARMTH_TOLERANCE.core;
+  }
+  return null;
+}
+
+function warmthOf(item) {
+  return Number(item && item.warmth) || 3;
+}
+
 /**
  * 生成一套搭配。
+ *
+ * 约束优先级（非 must 单品）：
+ *  1. 场合硬过滤：只从 occasions 包含 scene 的单品里选。
+ *  2. 温标硬过滤：内搭/下装/连衣裙 >= core - 0.8，外套 >= outer - 0.8。
+ *  3. 某个品类没有候选时才放宽：先放宽厚薄（保留场合，且只取现有最厚的一档），
+ *     没有符合场合的单品时再放宽场合；连衣裙只有在上装+下装都搭不出来时才放宽厚薄。
+ * 用户明确指定的 must 单品始终保留，并在 requestNotes 中提示它与场合/温标不符。
+ * 发生的放宽会写进 explanation，同时在 relaxNotes / relaxed 中返回。
+ *
  * @param {object[]} items
  * @param {{temp?:number, scene?:string, requirement?:string,
  *          excludeSignatures?:string[], recentItemIds?:Iterable<string>,
@@ -213,8 +239,48 @@ export function recommend(items, options = {}) {
   const mustTop = mustByCat.top && mustByCat.top.length > 0;
   const mustBottom = mustByCat.bottom && mustByCat.bottom.length > 0;
 
-  const canDress = (byCat.dress || []).length > 0;
-  const canTopBottom = (byCat.top || []).length > 0 && (byCat.bottom || []).length > 0;
+  const plan = tempPlan(temp);
+
+  // 为每个品类建立候选池，并记录是否放宽了场合 / 厚薄。
+  const buildPool = (category, { relaxWarmth = true } = {}) => {
+    const list = byCat[category] || [];
+    const meta = { sceneRelaxed: false, warmthRelaxed: false, warmthShort: false };
+    if (!list.length) return { pool: [], meta };
+
+    let base = list;
+    if (scene) {
+      const inScene = list.filter((it) => (it.occasions || []).includes(scene));
+      if (inScene.length) base = inScene;
+      else meta.sceneRelaxed = true;
+    }
+
+    const min = minWarmthFor(category, plan);
+    if (min === null) return { pool: base, meta };
+    const warm = base.filter((it) => warmthOf(it) >= min);
+    if (warm.length) return { pool: warm, meta };
+
+    meta.warmthShort = true;
+    if (!relaxWarmth) return { pool: [], meta };
+    meta.warmthRelaxed = true;
+    // 放宽时只保留现有最厚的一档，避免「放宽」变成随便拿一件薄的。
+    const maxWarmth = Math.max(...base.map(warmthOf));
+    return { pool: base.filter((it) => warmthOf(it) >= maxWarmth), meta };
+  };
+
+  const topPool = buildPool('top');
+  const bottomPool = buildPool('bottom');
+  let dressPool = buildPool('dress', { relaxWarmth: false });
+  const outerPool = buildPool('outer');
+  const shoesPool = buildPool('shoes');
+  const accessoryPool = buildPool('accessory');
+
+  const canTopBottom = topPool.pool.length > 0 && bottomPool.pool.length > 0;
+  // 连衣裙是整套替代方案：有上装+下装时，9℃ 不会退而求其次选薄连衣裙；
+  // 只有上装/下装搭不出来时，才放宽连衣裙的厚薄限制。
+  if (!canTopBottom && dressPool.meta.warmthShort && (byCat.dress || []).length) {
+    dressPool = buildPool('dress', { relaxWarmth: true });
+  }
+  const canDress = mustDress || dressPool.pool.length > 0;
 
   if (!mustTop && !mustBottom && !canDress && !canTopBottom) {
     return { ok: false, reason: 'missing', missing: ['top', 'bottom'], message: '还差上装和下装（或者一条连衣裙），去衣橱加两件吧。' };
@@ -232,16 +298,18 @@ export function recommend(items, options = {}) {
     return { ok: false, reason: 'missing', missing: ['top', 'bottom'], message: '还差上装和下装（或者一条连衣裙）。' };
   }
 
-  const plan = tempPlan(temp);
   const useDressByDefault = mustDress || (!mustTop && !mustBottom && rng() < 0.22);
 
   let best = null;
-  const tried = [];
   for (let attempt = 0; attempt < 36; attempt++) {
     const ids = [];
-    let useful = false;
     let warmthError = 0;
     let useDress = useDressByDefault && canDress;
+    const flags = { scene: new Set(), warmth: new Set() };
+    const track = (cat, meta) => {
+      if (meta.sceneRelaxed) flags.scene.add(cat);
+      if (meta.warmthRelaxed) flags.warmth.add(cat);
+    };
 
     if (mustTop || mustBottom) useDress = false;
     if (!canDress) useDress = false;
@@ -250,21 +318,24 @@ export function recommend(items, options = {}) {
     if (useDress) {
       const d = mustDress
         ? mustByCat.dress[0]
-        : weighted(scored(byCat.dress, plan.core, { scene, recentItemIds, rng, fit }), rng);
+        : weighted(scored(dressPool.pool, plan.core, { scene, recentItemIds, rng, fit }), rng);
       if (!d) continue;
       ids.push(d.id);
-      warmthError += Math.abs((Number(d.warmth) || 3) - plan.core);
+      warmthError += Math.abs(warmthOf(d) - plan.core);
+      if (!mustDress) track('dress', dressPool.meta);
     } else {
       if (!canTopBottom) continue;
       const t = mustTop
         ? mustByCat.top[0]
-        : weighted(scored(byCat.top, plan.core, { scene, recentItemIds, rng, fit }), rng);
+        : weighted(scored(topPool.pool, plan.core, { scene, recentItemIds, rng, fit }), rng);
       const b = mustBottom
         ? mustByCat.bottom[0]
-        : weighted(scored(byCat.bottom, plan.core, { scene, recentItemIds, rng, fit }), rng);
+        : weighted(scored(bottomPool.pool, plan.core, { scene, recentItemIds, rng, fit }), rng);
       if (!t || !b) continue;
       ids.push(t.id, b.id);
-      warmthError += Math.abs((Number(t.warmth) || 3) - plan.core) + Math.abs((Number(b.warmth) || 3) - plan.core);
+      warmthError += Math.abs(warmthOf(t) - plan.core) + Math.abs(warmthOf(b) - plan.core);
+      if (!mustTop) track('top', topPool.meta);
+      if (!mustBottom) track('bottom', bottomPool.meta);
     }
 
     // 外套
@@ -273,45 +344,49 @@ export function recommend(items, options = {}) {
     if (wantOuter) {
       if (mustOuter) {
         ids.push(mustOuter.id);
-        warmthError += Math.abs((Number(mustOuter.warmth) || 3) - plan.outer);
-      } else if ((byCat.outer || []).length) {
-        const o = weighted(scored(byCat.outer, plan.outer, { scene, recentItemIds, rng, fit }), rng);
+        warmthError += Math.abs(warmthOf(mustOuter) - plan.outer);
+      } else if (outerPool.pool.length) {
+        const o = weighted(scored(outerPool.pool, plan.outer, { scene, recentItemIds, rng, fit }), rng);
         if (o) {
           ids.push(o.id);
-          warmthError += Math.abs((Number(o.warmth) || 3) - plan.outer) * 0.6;
+          warmthError += Math.abs(warmthOf(o) - plan.outer) * 0.6;
+          track('outer', outerPool.meta);
         }
       }
-    } else if (mustOuter) {
-      ids.push(mustOuter.id);
     }
 
     // 鞋（没有也不阻塞）
-    if ((byCat.shoes || []).length) {
+    if (shoesPool.pool.length) {
       const mustShoes = mustByCat.shoes && mustByCat.shoes.length ? mustByCat.shoes[0] : null;
-      const sh = mustShoes || weighted(scored(byCat.shoes, Math.max(1, plan.core - 0.6), { scene, recentItemIds, rng, fit }), rng);
-      if (sh) ids.push(sh.id);
+      const sh = mustShoes || weighted(scored(shoesPool.pool, Math.max(1, plan.core - 0.6), { scene, recentItemIds, rng, fit }), rng);
+      if (sh) {
+        ids.push(sh.id);
+        if (!mustShoes) track('shoes', shoesPool.meta);
+      }
     }
 
     // 配饰（最多一件，有就顺手加）
-    if ((byCat.accessory || []).length) {
+    if (accessoryPool.pool.length) {
       const mustAcc = mustByCat.accessory && mustByCat.accessory.length ? mustByCat.accessory[0] : null;
-      const acc = mustAcc || (rng() < 0.6 ? weighted(scored(byCat.accessory, 1, { scene, recentItemIds, rng, fit }), rng) : null);
-      if (acc) ids.push(acc.id);
+      const acc = mustAcc || (rng() < 0.6 ? weighted(scored(accessoryPool.pool, 1, { scene, recentItemIds, rng, fit }), rng) : null);
+      if (acc) {
+        ids.push(acc.id);
+        if (!mustAcc) track('accessory', accessoryPool.meta);
+      }
     }
 
-    // 其它被指定、但上面没照顾到的类别（比如想穿某条下装配连衣裙的情况就跳过）
+    // 用户明确指定的单品一律保留，包括与连衣裙/其它 must 冲突的情况。
     for (const it of mustItems) {
-      if (!ids.includes(it.id) && it.category !== 'top' && it.category !== 'bottom' && it.category !== 'dress') ids.push(it.id);
+      if (!ids.includes(it.id)) ids.push(it.id);
     }
 
     const uniqueIds = [...new Set(ids)];
     const sig = outfitSignature(uniqueIds);
     if (excludeSignatures.has(sig)) continue;
-    tried.push(sig);
 
     // 总分 = 越不冷越好；同温档随机微调
     const total = -warmthError * 10 + rng() * 3;
-    if (!best || total > best.total) best = { ids: uniqueIds, total, sig };
+    if (!best || total > best.total) best = { ids: uniqueIds, total, sig, flags };
   }
 
   if (!best) {
@@ -319,14 +394,45 @@ export function recommend(items, options = {}) {
   }
 
   const itemList = best.ids.map((id) => items.find((it) => it.id === id)).filter(Boolean);
+
+  // 放宽说明只在真正用到放宽后的单品时出现。
+  const sceneRelaxedCats = [...best.flags.scene];
+  const warmthRelaxedCats = [...best.flags.warmth];
+  const relaxNotes = [];
+  if (sceneRelaxedCats.length) {
+    const labels = sceneRelaxedCats.map((c) => CAT_LABEL[c] || c).join('、');
+    relaxNotes.push(`已放宽场合限制：${labels}里没有符合「${scene}」场合的单品，临时从其它场合补选。`);
+  }
+  if (warmthRelaxedCats.length) {
+    const labels = warmthRelaxedCats.map((c) => CAT_LABEL[c] || c).join('、');
+    relaxNotes.push(`已放宽厚薄限制：${labels}没有达到 ${temp}℃ 的保暖要求，已从现有单品里选最厚的。`);
+  }
+
+  // 用户指定单品与场合/温标不符时，保留它并说明原因。
+  const mustOverrideNotes = [];
+  for (const it of mustItems) {
+    const reasons = [];
+    if (scene && !(it.occasions || []).includes(scene)) reasons.push(`不符合「${scene}」场合`);
+    const min = minWarmthFor(it.category, plan);
+    if (min !== null && warmthOf(it) < min) reasons.push(`${temp}℃ 下偏薄`);
+    if (reasons.length) {
+      mustOverrideNotes.push(`已按你的要求保留「${it.name}」：${reasons.join('，')}。`);
+    }
+  }
+
+  const explanation = [describeOutfit(itemList, temp, scene), ...relaxNotes].filter(Boolean).join(' ');
   return {
     ok: true,
     itemIds: best.ids,
     signature: best.sig,
     temp,
     scene,
-    explanation: describeOutfit(itemList, temp, scene),
-    requestNotes: parsed.notes,
+    explanation,
+    requestNotes: [...parsed.notes, ...mustOverrideNotes],
+    relaxNotes,
+    // relaxed 只表示「这次有没有放宽」；具体放宽了哪些品类看 relaxedCategories / relaxNotes。
+    relaxed: sceneRelaxedCats.length > 0 || warmthRelaxedCats.length > 0,
+    relaxedCategories: { scene: sceneRelaxedCats, warmth: warmthRelaxedCats },
   };
 }
 

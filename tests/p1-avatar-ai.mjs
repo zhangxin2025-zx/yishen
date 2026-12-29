@@ -100,7 +100,7 @@ try {
   await c.waitFor('!!document.querySelector("#avatarCanvas") && !!document.querySelector(".avatar-stage")', { timeout: 12000 });
   await c.waitFor('!!document.querySelector("[data-action=open-tryon-avatar]")', { timeout: 12000 });
   const quick = await ev('({ active: document.querySelector(".avatar-mode-btn.is-active")?.innerText.trim(), head: document.querySelector(".avatar-head-sub")?.innerText, cta: document.querySelector("#avatarAiRow [data-action=open-tryon-avatar]")?.innerText.trim(), subtitle: document.querySelector(".avatar-ai-note")?.innerText })');
-  ok('“快速叠穿”保留人台预览并明确标注不是真穿', quick.active === '快速叠穿' && quick.head.includes('只是版型预览') && quick.cta === '让真人模特穿上这套' && quick.subtitle.includes('不是把下面的人台贴图截下来'), JSON.stringify(quick));
+  ok('“快速叠穿”保留人台预览并明确标注不是真穿', quick.active === '快速叠穿' && quick.head.includes('只是版型预览') && quick.cta.includes('用 AI 生成真人上身图') && quick.subtitle.includes('才会让 AI 真人穿上这套'), JSON.stringify(quick));
   await c.waitFor('document.querySelector("#avatarCanvas")?.classList.contains("is-ready")', { timeout: 15000 });
   await c.screenshot(path.join(OUT, '03-avatar-quick.png'));
 
@@ -108,6 +108,14 @@ try {
   await click('[data-action="avatar-mode"][data-mode="ai"]');
   await c.waitFor('!!document.querySelector(".avatar-ai-hero") && document.querySelectorAll(".avatar-ai-chip").length >= 1', { timeout: 8000 });
   ok('从快速叠穿切回 AI 后，已选单品没有丢失', (await ev('document.querySelectorAll(".avatar-ai-chip").length')) === picked.chips.length);
+
+  // 审计 U2：离开试衣间再回来，选好的单品不应被清空。
+  await c.evaluate('location.hash = "#/today"');
+  await c.waitFor('!!document.querySelector("#requirement")', { timeout: 8000 });
+  await c.evaluate('location.hash = "#/avatar"');
+  await c.waitFor('!!document.querySelector(".avatar-ai-hero") || !!document.querySelector("#avatarCanvas")', { timeout: 12000 });
+  const keptAfterRoute = await ev('document.querySelectorAll(".avatar-ai-chip").length');
+  ok('离开试衣间再回来，已选单品仍在', keptAfterRoute === picked.chips.length, `kept=${keptAfterRoute}`);
 
   // 点击真人试衣 CTA：进入模特选择页，且带去的是刚选的这一件。
   await click('[data-action="open-tryon-avatar"]');

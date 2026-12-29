@@ -1,4 +1,4 @@
-// 一身 · 电子衣橱 PWA —— v0.5 账号版
+// 一身 · 电子衣橱 PWA —— v0.6 账号版（审计修复）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
@@ -457,7 +457,7 @@ function renderAuth() {
             <input id="authEmail" class="text-input" type="email" inputmode="email" autocomplete="email" value="${esc(state.ui.authLoginEmail)}" placeholder="you@example.com">
           </label>
           <label class="field-label">密码
-            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}" placeholder="${mode === 'register' ? '至少 8 位' : '输入密码'}">
+            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}" placeholder="${mode === 'register' ? '至少 8 位，含字母和数字' : '输入密码'}">
           </label>
           ${mode === 'register' ? '<p class="hint">第一个注册的账号会成为管理员。</p>' : ''}
           ${state.ui.authError ? `<p class="form-error" role="alert">${esc(state.ui.authError)}</p>` : ''}
@@ -591,7 +591,7 @@ function renderSettings() {
     <section class="card me-card">
       <div class="card-top"><span class="kicker">${icon('lock', 15)} 修改密码</span></div>
       <label class="field-label">当前密码<input id="pwCurrent" class="text-input" type="password" autocomplete="current-password"></label>
-      <label class="field-label">新密码<input id="pwNew" class="text-input" type="password" autocomplete="new-password" placeholder="至少 8 位"></label>
+      <label class="field-label">新密码<input id="pwNew" class="text-input" type="password" autocomplete="new-password" placeholder="至少 8 位，含字母和数字"></label>
       <label class="field-label">再输一次<input id="pwConfirm" class="text-input" type="password" autocomplete="new-password"></label>
       <button type="button" class="btn btn-outline btn-block" data-action="change-password">更新密码</button>
       <p class="hint">改完会自动退出其他设备上的登录。</p>
@@ -752,14 +752,14 @@ function renderStarter() {
   return `
     <section class="card starter">
       <p class="kicker">第一次用 · 3 步就好</p>
-      <h2>先把最常穿的<br>20 件衣服录进来</h2>
+      <h2>先把最常穿的<br>5 件衣服录进来</h2>
       <ol class="starter-steps">
         <li><b>1</b><span>拍一张，或从相册选</span></li>
-        <li><b>2</b><span>选类别、厚薄、场合</span></li>
+        <li><b>2</b><span>AI 自动填好，确认或微调</span></li>
         <li><b>3</b><span>回到这里，滑温度 → 搭一套</span></li>
       </ol>
       <a class="btn btn-primary btn-lg btn-block" href="#/closet">去衣橱，添加第一件</a>
-      <button type="button" class="link-btn center" data-action="load-sample">没有照片？先载入 26 件示例试试</button>
+      <button type="button" class="btn btn-outline btn-block" data-action="load-sample">没有照片？先载入 26 件示例试试</button>
     </section>`;
 }
 
@@ -1040,10 +1040,10 @@ function renderCloset() {
       <div class="empty">
         <div class="empty-icon">${icon('hanger', 40)}</div>
         <h3>衣橱还是空的</h3>
-        <p>先把最常穿的 20 件录进来。<br>系统知道你有些什么，才搭得出来。</p>
+        <p>先录 5 件最常穿的，就够搭出第一套了。<br>系统知道你有些什么，才搭得出来。</p>
         <button type="button" class="btn btn-primary btn-lg" data-action="add-item">${icon('plus', 18)} 添加第一件</button>
         <button type="button" class="btn btn-outline btn-sm" data-action="batch-add">${icon('image', 16)} 批量添加（一次最多 9 张）</button>
-        <button type="button" class="link-btn center" data-action="load-sample">先载入示例衣橱试试</button>
+        <button type="button" class="btn btn-outline btn-block" data-action="load-sample">先载入示例衣橱试试</button>
       </div>`;
   }
 
@@ -1103,10 +1103,30 @@ function aiAvailable() {
   return Boolean(state.ui.aiStatus && state.ui.aiStatus.ready);
 }
 
+// 名称里已经带颜色时，不再把颜色拼一遍（避免「米色米色单排三扣羊毛大衣」）。
+function taobaoSearchQuery(e) {
+  const name = String(e?.name || '').trim();
+  const color = String(e?.color || '').trim();
+  if (!name) return color && color !== '其他' ? color : (CAT_LABEL[e?.category] || '衣服');
+  if (!color || color === '其他') return name;
+  const base = color.replace(/色$/, '');
+  if (name.startsWith(color) || (base && name.startsWith(base))) return name;
+  return color + name;
+}
+
 function renderEditor() {
   const e = state.ui.edit;
   if (!e) return '';
   const aiReady = aiAvailable();
+  const quotaSuffix = aiReady && state.ui.aiStatus?.official ? ` · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '';
+  let aiHint = '';
+  if (e.photo) {
+    if (state.ui.aiBusy === 'cutout') aiHint = '正在抠图，大约要等几十秒…';
+    else if (state.ui.aiBusy === 'recognize') aiHint = 'AI 正在识别这件衣服，几秒后自动填好名称、类别、颜色和厚薄…';
+    else if (!aiReady) aiHint = 'AI 未配置：填好类别和厚薄再保存，衣服照样能进推荐和试衣。';
+    else if (state.ui.aiFilled) aiHint = `AI 已帮你填好，确认或微调后点「放进衣橱」；保存后会自动抠透明底${quotaSuffix}`;
+    else aiHint = `选好照片后 AI 会自动填写名称、类别、颜色和厚薄，也可以自己改${quotaSuffix}`;
+  }
   const chip = (value, label, field) =>
     `<button type="button" class="chip ${e[field] === value ? 'is-active' : ''}" data-action="pick-${field}" data-value="${esc(value)}">${label}</button>`;
   const warmth = WARMTHS.map(
@@ -1136,15 +1156,15 @@ function renderEditor() {
           </div>
         </div>
 
-        ${e.photo ? `<p class="hint ai-hint">${state.ui.aiBusy === 'cutout' ? '正在抠图，大约要等几十秒…' : state.ui.aiBusy === 'recognize' ? '正在识别这件衣服，自动选分类和颜色…' : (aiReady ? `点「放进衣橱」会立刻保存；AI 随后在后台识别并抠图${state.ui.aiStatus.official ? ` · 今日还剩 ${state.ui.aiStatus.remaining} 次` : ''}` : 'AI 未配置：填好类别和厚薄再保存，衣服照样能进推荐和试衣。')}</p>
+        ${e.photo ? `<p class="hint ai-hint">${esc(aiHint)}</p>` : ''}
         <details class="ai-manual" ${state.ui.aiBusy ? 'open' : ''} ${aiReady ? '' : 'hidden'}>
-          <summary>手动 AI 工具（一般不点，保存后会自动处理）</summary>
+          <summary>识别不准？手动重新识别 / 抠图</summary>
           <div class="ai-tools">
             <button type="button" class="btn btn-outline btn-sm" data-action="ai-recognize" ${(!aiReady || state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : state.ui.aiFilled ? '重新识别' : 'AI 帮我填'}</button>
             <button type="button" class="btn btn-outline btn-sm" data-action="ai-cutout" ${(!aiReady || state.ui.aiBusy || state.ui.savingEdit) ? 'disabled' : ''}>${icon('sparkle', 16)} ${state.ui.aiBusy === 'cutout' ? 'AI 抠图中…' : state.ui.aiFilled ? '重新抠图' : 'AI 抠透明底'}</button>
           </div>
         </details>
-        ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent((e.color && e.color !== '其他' ? e.color : '') + (e.name || CAT_LABEL[e.category] || '衣服'))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}` : ''}
+        ${(e.name || e.category) ? `<p class="tiny-note ai-search">在别处看到喜欢的？<a href="https://s.taobao.com/search?q=${encodeURIComponent(taobaoSearchQuery(e))}" target="_blank" rel="noopener">去淘宝搜同款</a></p>` : ''}
 
         <label class="form-label" for="itemName">名称</label>
         <input id="itemName" class="text-input" maxlength="24" placeholder="比如：燕麦色圆领毛衣" value="${esc(e.name || '')}">
@@ -1174,7 +1194,7 @@ function renderEditor() {
 
         <div class="edit-actions">
           ${e.id ? `<button type="button" class="btn btn-ghost danger" data-action="delete-edit">删除</button>` : ''}
-          <button type="button" class="btn btn-primary btn-lg grow" data-action="save-edit" ${state.ui.savingEdit ? 'disabled' : ''}>${state.ui.savingEdit ? (e.id ? '保存中…' : '放进衣橱中…') : (e.id ? '保存修改' : '放进衣橱')}</button>
+          <button type="button" class="btn btn-primary btn-lg grow" data-action="save-edit" ${(state.ui.savingEdit || state.ui.aiBusy === 'recognize') ? 'disabled' : ''}>${state.ui.savingEdit ? (e.id ? '保存中…' : '放进衣橱中…') : state.ui.aiBusy === 'recognize' ? 'AI 识别中…' : (e.id ? '保存修改' : '放进衣橱')}</button>
         </div>
       </div>
     </section>`;
@@ -1601,6 +1621,14 @@ function avatarHasLayer() {
 }
 
 function avatarAiRowHtml() {
+  if (avatarMode() === 'quick') {
+    if (!aiAvailable()) return '<p class="avatar-ai-note">当前是快速叠穿版型预览；配置 AI 后可生成真人上身图。</p>';
+    if (!avatarHasLayer()) return '<p class="avatar-ai-note">先在下面选一件单品看版型；想要真人上身，切回上面的「AI 真人试衣」。</p>';
+    return `<div class="avatar-ai-row">
+      <button type="button" class="btn btn-primary btn-block" data-action="open-tryon-avatar">${icon('sparkle', 18)} 用 AI 生成真人上身图</button>
+      <p class="avatar-ai-note">当前是快速叠穿版型预览；点这里才会让 AI 真人穿上这套。</p>
+    </div>`;
+  }
   if (!aiAvailable()) return '<p class="avatar-ai-note">配置 AI 后，可把当前搭配生成真人上身图。</p>';
   if (!avatarHasLayer()) return '<p class="avatar-ai-note">选至少一件单品，就能让真人模特穿上这套。</p>';
   return `<div class="avatar-ai-row">
@@ -1892,7 +1920,7 @@ function renderSavedOutfit() {
           <img src="${esc(renderUrl)}" alt="这套搭配的 AI 真人上身图">
           <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${renderModel ? ` · ${esc(renderModel.name)}` : ''}</span>
         </div>
-        <a class="btn btn-outline btn-block" href="${esc(renderUrl)}" download="yishen-look.png">保存真人上身图</a>` : ''}
+        <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存真人上身图</button>` : ''}
         <div class="outfit-grid">${items.map((it) => `<div class="look-item"><div class="look-photo">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}</div><div class="look-info"><div class="look-name">${esc(it.name)}</div><div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div></div></div>`).join('')}</div>
         <p class="tiny-note center">${shortDate(o.createdAt)} 收藏 · 最近穿：${(o.wornDates || []).slice(-1)[0] || '还没穿过'}</p>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-outfit" data-id="${esc(o.id)}" ${isToday ? 'disabled' : ''}>${isToday ? '今天已经穿这套了' : '今天穿这套'}</button>
@@ -1907,6 +1935,12 @@ function renderSwap() {
   const cur = itemsByIds(r.itemIds).find((x) => x.id === state.ui.swap);
   if (!cur) return '';
   const target = cur.category === 'outer' ? tempPlan(r.temp).outer : cur.category === 'shoes' ? Math.max(1, tempPlan(r.temp).core - 0.6) : tempPlan(r.temp).core;
+  const plan = tempPlan(r.temp);
+  const minWarmth = (cat) => {
+    if (cat === 'outer') return plan.outer - 0.8;
+    if (cat === 'top' || cat === 'bottom' || cat === 'dress') return plan.core - 0.8;
+    return 0;
+  };
   const cands = state.items
     .filter((it) => it.category === cur.category && it.id !== cur.id)
     .sort((a, b) => Math.abs((Number(a.warmth) || 3) - target) - Math.abs((Number(b.warmth) || 3) - target));
@@ -1922,11 +1956,14 @@ function renderSwap() {
         ${cands.length
           ? `<div class="swap-list">${cands
               .map(
-                (it) => `<button type="button" class="swap-row" data-action="swap-pick" data-id="${esc(it.id)}">
+                (it) => {
+                  const thin = Number(it.warmth || 3) < minWarmth(it.category);
+                  return `<button type="button" class="swap-row ${thin ? 'is-thin' : ''}" data-action="swap-pick" data-id="${esc(it.id)}">
                   <span class="swap-thumb">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 24)}</span>
-                  <span class="swap-main"><b>${esc(it.name)}</b><small>${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''} · ${esc((it.occasions || []).join(' / '))}</small></span>
+                  <span class="swap-main"><b>${esc(it.name)}</b><small>${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''} · ${esc((it.occasions || []).join(' / '))}${thin ? ` · ${r.temp}℃ 偏薄` : ''}</small></span>
                   <span class="swap-go">${icon('chevron-right', 18)}</span>
-                </button>`,
+                </button>`;
+                },
               )
               .join('')}</div>`
           : `<div class="empty small"><p>这个类别还没有别的单品，去衣橱再加一件吧。</p></div>`}
@@ -1976,7 +2013,7 @@ function renderTryon() {
           ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 真人上身图"></div>
              <div class="tryon-result-actions">
                ${t.renderKey ? `<button type="button" class="btn btn-primary btn-block" data-action="tryon-save" ${t.saving || t.savedId ? 'disabled' : ''}>${t.savedId ? '已存进图鉴' : '存进图鉴'}</button>` : ''}
-               <a class="btn btn-outline btn-block" href="${esc(t.result)}" download="yishen-look.png">保存图片</a>
+               <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存图片</button>
                <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" data-force="1" ${t.busy ? 'disabled' : ''}>${t.busy ? 'AI 正在生成…' : '换一张'}</button>
              </div>`
           : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? 'AI 正在生成，可能要几十秒…' : '生成真人上身图'}</button>`}
@@ -1987,25 +2024,31 @@ function renderTryon() {
     </section>`;
 }
 
-async function runAiRecognize() {
+async function runAiRecognize({ auto = false } = {}) {
   if (state.ui.aiBusy) return;
   if (!aiAvailable()) { toast('AI 模型还没有配置，可以手动填写'); return; }
   const e = state.ui.edit;
   if (!e) return;
   if (!e.photo) { toast('先选一张衣服照片'); return; }
+  const photo = e.photo;
   state.ui.aiBusy = 'recognize';
   render();
   try {
-    const r = await aiRecognize(e.photo);
+    const r = await aiRecognize(photo);
     state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
-    if (!state.ui.edit) return;
+    // 识别期间换了照片或关掉了编辑页：不要用旧结果覆盖新内容。
+    if (!state.ui.edit || state.ui.edit.photo !== photo) return;
     state.ui.edit.name = r.name || state.ui.edit.name;
     state.ui.edit.category = r.category;
     state.ui.edit.color = r.color;
     state.ui.edit.warmth = r.warmth;
     state.ui.edit.occasions = r.occasions && r.occasions.length ? r.occasions : ['日常'];
     state.ui.aiFilled = true;
-    toast('AI 识别好了，检查一下再保存');
+    toast(auto ? 'AI 已填好，确认或微调后点「放进衣橱」' : 'AI 识别好了，检查一下再保存');
+  } catch (err) {
+    if (state.ui.edit && state.ui.edit.photo === photo) {
+      toast(err instanceof ApiError ? err.message : 'AI 没识别成功，手动填一下也能保存');
+    }
   } finally {
     state.ui.aiBusy = '';
     if (state.ui.screen === 'item') render();
@@ -2019,6 +2062,40 @@ function loadImageForCanvas(src) {
     img.onerror = () => reject(new Error('图片加载失败'));
     img.src = src;
   });
+}
+
+// 下载默认转成 JPEG：AI 生成的是 1024×1536 PNG，单张 2–5MB，手机上存图太浪费。
+async function downloadCurrentLookImage() {
+  const src = state.ui.tryon?.result
+    || document.querySelector('.saved-render img')?.getAttribute('src')
+    || document.querySelector('.tryon-result img')?.getAttribute('src')
+    || '';
+  if (!src) { toast('现在没有可保存的图片'); return; }
+  try {
+    const img = await loadImageForCanvas(src);
+    const w = img.naturalWidth || img.width;
+    const h = img.naturalHeight || img.height;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.86));
+    if (!blob) throw new Error('toBlob failed');
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'yishen-look.jpg';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    toast(`已保存为 JPEG（约 ${Math.round(blob.size / 1024)}KB）`);
+  } catch {
+    toast('保存失败，长按图片试试');
+  }
 }
 
 // 把 AI 给的透明底大图裁到内容边界 + 缩到最长边 900，并转成 WebP（带透明通道）。
@@ -2514,7 +2591,7 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.5</span></p>
+      <p class="about-title">一身 <span>v0.6</span></p>
       <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
       <p class="tiny-note">下一步：今天吃什么 · 今晚怎么睡 · 生活小百科</p>
     </section>
@@ -2712,7 +2789,7 @@ async function handleAction(action, el) {
       const cur = document.getElementById('pwCurrent')?.value || '';
       const next = document.getElementById('pwNew')?.value || '';
       const again = document.getElementById('pwConfirm')?.value || '';
-      if (next.length < 8) { toast('新密码至少 8 位'); break; }
+      if (next.length < 8 || !/[A-Za-z]/.test(next) || !/\d/.test(next)) { toast('新密码至少 8 位，且要同时有字母和数字'); break; }
       if (next !== again) { toast('两次输入的新密码不一样'); break; }
       const r = await changePassword(cur, next);
       toast(r.revokedSessions ? `密码已更新，已退出其他 ${r.revokedSessions} 个设备` : '密码已更新');
@@ -2942,6 +3019,9 @@ async function handleAction(action, el) {
     case 'tryon-save':
       await saveTryonToLooks();
       break;
+    case 'download-image':
+      await downloadCurrentLookImage();
+      break;
     case 'close-screen':
       closeScreen();
       break;
@@ -3084,7 +3164,11 @@ async function handlePhotoFile(file) {
   state.ui.edit.photo = data;
   state.ui.aiFilled = false;
   render();
-  // 不再让用户等识别/抠图：点「放进衣橱」后先保存，AI 在后台继续补齐。
+  // 选图后默认让 AI 先识别并填好；用户确认后再保存，保存后继续后台抠图。
+  const e = state.ui.edit;
+  if (!e.id && aiAvailable() && !state.ui.aiBusy && !e.name && !e.category && !e.warmth) {
+    void runAiRecognize({ auto: true });
+  }
 }
 
 function replaceItem(saved) {
@@ -3207,6 +3291,10 @@ async function saveEdit() {
   const e = state.ui.edit;
   if (!e) return;
   if (state.ui.savingEdit) return;
+  if (state.ui.aiBusy === 'recognize') {
+    toast('AI 正在识别，稍等一下再保存');
+    return;
+  }
   const isNew = !e.id;
   const hasPhoto = !!e.photo;
   // 只有 AI 真的可用时才“先存后补”；否则必须手动填类别和厚薄，
@@ -3317,7 +3405,7 @@ function onReroll() {
   const next = recommend(state.items, {
     temp: r.temp,
     scene: r.scene,
-    requirement: state.ui.requirement ? r.requirement : undefined,
+    requirement: state.ui.requirement || undefined,
     excludeSignatures: [r.signature],
     recentItemIds: recentItemIdSet(),
     fit: state.meta.bodyProfile?.fit || '',

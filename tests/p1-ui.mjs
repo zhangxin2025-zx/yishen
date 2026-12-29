@@ -244,6 +244,36 @@ try {
   await click('[data-action="close-screen"]');
   await c.waitFor('!document.querySelector(".screen")');
 
+  // 审计 P1：「换一套」不能丢掉文字要求，也不能重新出现被排除的裙子。
+  await ev('location.hash = "#/today"');
+  await c.waitFor('!!document.querySelector("#requirement")', { timeout: 10000 });
+  await ev(`(() => { const t = document.querySelector('#requirement'); t.value = '12号；不要裙子'; t.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  await click('[data-action="recommend"]');
+  await c.waitFor('!!document.querySelector(".screen[aria-label=搭配结果]")', { timeout: 10000 });
+  const now = await getState();
+  const mustName = now.items.find((it) => Number(it.code) === 12)?.name || '';
+  const dressNames = now.items.filter((it) => it.category === 'dress').map((it) => it.name);
+  let rerollOk = true;
+  let rerollDetail = '';
+  for (let i = 0; i < 3; i++) {
+    const r = await ev(`({ names: [...document.querySelectorAll('.look-name')].map(x => x.innerText.trim()), notes: [...document.querySelectorAll('.req-notes .note-chip')].map(x => x.innerText.trim()), pills: [...document.querySelectorAll('.result-tags .pill')].map(x => x.innerText.trim()) })`);
+    const keeps = r.names.includes(mustName) && !r.names.some((n) => dressNames.includes(n)) && r.notes.some((n) => n.includes('No.12')) && r.notes.some((n) => n.includes('不要裙子'));
+    if (!keeps) { rerollOk = false; rerollDetail = JSON.stringify({ i, ...r }); break; }
+    if (i < 2) { await click('[data-action="reroll"]'); await sleep(250); }
+  }
+  ok('输入「12号；不要裙子」后换一套 3 次，要求与 No.12 都保留且不出现裙子', rerollOk, rerollDetail || `must=${mustName}`);
+
+  // 审计 P3：「换一件」列表对不满足当前温标的单品标灰，并注明温度偏薄。
+  await click('.look-item .swap-dot');
+  await c.waitFor('!!document.querySelector(".swap-row")', { timeout: 8000 });
+  const swapRows = await ev('[...document.querySelectorAll(".swap-row")].map(x => ({ thin: x.classList.contains("is-thin"), text: x.innerText.trim() }))');
+  const thinRows = swapRows.filter((x) => x.thin);
+  ok('换一件列表会标灰偏薄单品并注明温度', thinRows.length >= 1 && thinRows.every((x) => x.text.includes('℃ 偏薄')), JSON.stringify(thinRows));
+  await click('[data-action="swap-back"]');
+  await c.waitFor('!!document.querySelector(".screen[aria-label=搭配结果]")', { timeout: 8000 });
+  await click('[data-action="close-screen"]');
+  await c.waitFor('!document.querySelector(".screen")', { timeout: 8000 });
+
   ok('无 JS 运行时错误', c.errors.length === 0, JSON.stringify(c.errors.slice(0, 3)));
   const failed = results.filter((r) => !r.pass).length;
   console.log(`\nP1 UI RESULT ${results.length - failed}/${results.length}`);

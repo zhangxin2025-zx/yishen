@@ -1,4 +1,4 @@
-# 一身 · 今天穿什么（v0.5 批量录入 · 可选身材档案 · 穿搭日历）
+# 一身 · 今天穿什么（v0.6 审计修复 · 批量录入 · 穿搭日历）
 
 电子衣橱 PWA。v0.2 从「本地单机」改成了有账号、有服务端隔离的版本：
 
@@ -11,9 +11,21 @@
 - 批量添加 1–9 张、可选且私有的身材档案、周穿搭日历（v0.5）
 
 > ⚠️ GitHub Pages `https://zhangxin2025-zx.github.io/yishen/` 仍是 **v0.1 纯静态版**（没有账号）。
-> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.5 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
+> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.6 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
 
 ![v0.2：登录 / 今天 / 设置 / 管理后台](screenshots/v0.2/overview.png)
+
+### v0.6 对照审计报告的修复
+
+2026-12-29 的体验与安全审查列了 34 条。v0.6 先修了影响「能用」和「可信」的部分，没有宣称全部解决：
+
+- **推荐不再把场景和温标当加分项**：先按场合过滤，再按当前温度要求最低厚薄；某类没有合格单品才逐级放宽，并在结果里写明「已放宽场合 / 厚薄」。明确指定的单品会保留，同时提示它和场合或温度不符。9℃ 面试不会默认给卫衣、工装裤、运动鞋或薄连衣裙。
+- **「换一套」保留文字要求**：输入「12号；不要裙子」后连续换 3 次，No.12 仍在、裙子仍不出现，要求提示也还在。「换一件」列表会把当前温度下偏薄的单品标灰并注明「℃ 偏薄」。
+- **录入默认由 AI 填表**：配置 AI 后，选一张单品照就会自动填好名称、类别、颜色、厚薄和场合；确认或微调后一次点击保存，保存后只在后台抠图，不再重复识别。手填和「识别不准？手动重新识别 / 抠图」作为降级仍保留。
+- **试衣与素材相关的小修**：快速叠穿模式下不再用「让真人模特穿上这套」的文案；下载 AI 上身图改为 JPEG，不再直接下载 2–5MB 的 PNG；淘宝搜同款不再重复拼接颜色；首次使用引导从「20 件」降到 5 件，示例入口改为次按钮。
+- **开放注册与 AI 额度收紧**：同一 IP 每小时最多 5 次注册请求（失败/重复也计数）；注册和改密拒绝纯数字、纯字母、常见弱口令，要求至少 8 位且同时含字母和数字；服务端 AI 额度改为全局 100 次/天 + 普通账号 15 次/天 + 新注册 24 小时内 5 次/天，调用前原子预占、失败退回，管理员只受全局上限约束。以上均可用环境变量调整。
+- **接口与编号**：`/api/health` 不再返回版本号；服务端统一发单一的 `X-Robots-Tag: noindex, nofollow`；`POST /api/items` 创建时立即分配稳定且不重复的编号，更新不改编号，导入/示例会补全冲突或缺失的编号。
+- **仍然没修的大项**：`/api/state` 仍下发原图 base64、AI 生图的人脸保持、示例素材重画与图层对位、原生 `prompt()/confirm()` 替换、邮箱验证与找回密码、示例一键移除、图鉴深链等。入口稳定性问题在服务端之外（80/443 安全组），仍需要单独处理。
 
 ### v0.5 批量添加、可选身材档案与穿搭日历
 
@@ -72,10 +84,10 @@ node server.mjs
   `~/.../node/bin/node server.mjs`
 
 - 默认：`http://localhost:5173/`，同一 Wi-Fi 下的手机用启动日志里的地址
-- 如果浏览器/手机 PWA 还停留在旧 UI：打开 `/reset`（例如 `https://你的地址/reset`），会清掉旧 Service Worker 和离线缓存后自动回到最新版（只清缓存，不会退出登录）。新版页面导航和静态资源都优先用缓存，重复打开不再每次穿过网络重新下载；Service Worker 更新时逐个下载资源并自动重试，避免隧道抖动导致安装失败、旧版一直留着。上次同步的衣橱数据也会存在本机，启动时先用本地数据立即打开，再在后台核对最新版本，断网/慢网时会显示提示和重试按钮。
+- 如果浏览器/手机 PWA 还停留在旧 UI：打开 `/reset`（例如 `https://你的地址/reset`），会清掉旧 Service Worker 和离线缓存后自动回到最新版（只清缓存，不会退出登录）。新版页面导航和静态资源都优先用缓存，重复打开不再每次穿过网络重新下载；Service Worker 更新时分小批下载资源并自动重试，避免隧道抖动导致安装失败、旧版一直留着。上次同步的衣橱数据也会存在本机，启动时先用本地数据立即打开，再在后台核对最新版本，断网/慢网时会显示提示和重试按钮。
 - 数据文件：`data/yishen.sqlite`（已 gitignore，不会进 Git）
 - **第一个注册的账号自动成为管理员**（后面的是普通用户）
-- 环境变量：`PORT`、`HOST`、`YISHEN_DB`（数据库路径）、`YISHEN_ADMIN_EMAIL`（额外指定管理员邮箱）
+- 环境变量：`PORT`、`HOST`、`YISHEN_DB`（数据库路径）、`YISHEN_ADMIN_EMAIL`（额外指定管理员邮箱）、`YISHEN_REG_LIMIT_PER_HOUR`（同 IP 每小时注册请求上限，默认 `5`，`0` 关闭）、`YISHEN_AI_USER_DAILY_LIMIT`（普通账号每日官方 AI 上限，默认 `15`，`0` 不额外限制）、`YISHEN_AI_NEW_USER_DAILY_LIMIT`（注册 24 小时内新账号的每日上限，默认 `5`，`0` 沿用普通账号上限）
 - AI（可选）：`YISHEN_AI_BASE_URL`、`YISHEN_AI_KEY`、`YISHEN_AI_VISION_MODEL`、`YISHEN_AI_IMAGE_MODEL`、`YISHEN_AI_DAILY_LIMIT`；
   Token Plan 套餐另有 `QWEN_TOKEN_PLAN_CN_API_KEY`、`TOKEN_PLAN_BASE_URL`，启动脚本会自动优先使用套餐。
   不配置也能用：添加单品时手动选类别/颜色/厚薄，AI 按钮会隐藏；配置后或用户在设置里填自己的模型，才会自动识别、抠图、AI 试穿和生成真人上身图。识别/抠图需要视觉模型，试穿/真人上身图需要图片模型。
@@ -108,31 +120,34 @@ node server.mjs
 - **审计**：登录/失败/改密/改设备/增删改单品/图鉴/穿着/档案更新与清除/日历排期/导入清空/管理员操作都写 `audit_logs`
   - 普通用户看自己的安全日志；管理员在 `#/admin` 看全站日志
   - 没有修改/删除审计的接口
+- **开放注册**：同一 IP 每小时最多 5 次注册请求（失败/重复邮箱也计数）；密码至少 8 位且同时含字母和数字，拒绝纯数字、纯字母和常见弱口令；老用户仍可用旧密码登录
+- **AI 额度**：全局每日上限（生产 100）+ 普通账号 15/天 + 新注册 24 小时内 5/天；调用前在 SQLite 事务里预占，失败退回，并发不超发；管理员只受全局上限约束，自配 Key 不占官方额度
 - **限流**：每 IP 令牌桶；同一邮箱 10 分钟内失败 10 次锁定登录；登录失败也进审计
 - **账号停用**：管理员可停用/恢复；停用会立刻删掉该用户所有会话
-- **安全头**：CSP、X-Content-Type-Options、X-Frame-Options、Referrer-Policy、Permissions-Policy；
-  HTTPS 时带 HSTS
+- **安全头**：CSP、X-Content-Type-Options、X-Frame-Options、Referrer-Policy、Permissions-Policy、单一的 `X-Robots-Tag: noindex, nofollow`；HTTPS 时带 HSTS
 - **静态文件白名单**：`server.mjs`、`data/`、`.git/`、`tests/` 等通过 HTTP 拿不到
 - **请求体上限** 30 MB；照片 data URL 上限约 2 MB；每人最多 2000 件单品
 
-已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理）。
+已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、AI 额度、单品编号）。
 还有浏览器冒烟 `tests/smoke.mjs`（注册 → 添加 → 设置 → 后台 → 退出登录 → 第二个账号隔离）。
 P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据：
 
-- `tests/p1-ui.mjs`：无 AI 环境下的批量 1–9 张、可选身材档案、周穿搭日历排期/已穿/拖拽（24 项）
+- `tests/p1-ui.mjs`：无 AI 环境下的批量 1–9 张、可选身材档案、周穿搭日历排期/已穿/拖拽，以及「换一套」保留要求、偏薄单品标灰（26 项）
 - `tests/p1-batch-ai.mjs`：假 AI 配置 + CDP 本地拦截，验证识别失败逐张重试、抠图失败先保留原图、不产生重复（13 项，不消耗真实额度）
-- `tests/p1-avatar-ai.mjs`：假 AI 配置下验证试衣间默认 AI 真人试衣、单品清单联动、快速叠穿切换、进入模特选择页（10 项，不触发真实生成）
+- `tests/p1-avatar-ai.mjs`：假 AI 配置下验证试衣间默认 AI 真人试衣、单品清单联动、快速叠穿切换、离开再回来保留选择、进入模特选择页（11 项，不触发真实生成）
+- `tests/p1-editor-ai.mjs`：假 AI 配置下验证选图后自动填表、一次保存、保存后只抠图不重复识别、创建即拿到编号、淘宝搜同款不重复颜色（7 项，不消耗真实额度）
 - `tests/p1-reset-cache.mjs`：验证 `/reset` 能清掉旧缓存、切到新版并保留登录态（5 项）
 - `tests/p1-boot-cache.mjs`：验证 `/api/state` 的 ETag/304、启动缓存、断网打开与恢复后重试同步（9 项）
 
 ```bash
-node tests/logic.test.mjs        # 14 条搭配逻辑单测（含版型偏好小权重）
+node tests/logic.test.mjs        # 20 条搭配逻辑单测（场景/温标硬约束、放宽提示、版型偏好）
 node tests/overlay-layout.test.mjs  # 10 条试衣图层锚点 / 缩放 / 基础装规则
 node tests/assets.test.mjs       # 离线资源、人台/虚拟模特素材、示例衣橱与档案推荐（5 条）
-node tests/security.test.mjs     # API/隔离/会话/审计/档案/日历（13 条，自己起临时 server）
-node tests/p1-ui.mjs             # v0.5 无 AI 浏览器：批量/档案/日历（自己起临时 server + Chrome）
+node tests/security.test.mjs     # API/隔离/会话/审计/档案/日历/注册限流/弱密码/AI 额度/编号（18 条，自己起临时 server）
+node tests/p1-ui.mjs             # 无 AI 浏览器：批量/档案/日历/换一套与换一件（自己起临时 server + Chrome）
 node tests/p1-batch-ai.mjs       # v0.5 批量 AI 失败重试/抠图降级（本地 mock，不耗额度）
-node tests/p1-avatar-ai.mjs      # v0.5 试衣间 AI 优先模式（本地 mock，不触发真实生成）
+node tests/p1-avatar-ai.mjs      # 试衣间 AI 优先模式与选择保留（本地 mock，不触发真实生成）
+node tests/p1-editor-ai.mjs      # 录入选图自动填表、一次保存、后台抠图（本地 mock，不耗额度）
 node tests/p1-reset-cache.mjs    # /reset 清旧缓存但保留登录态（自己起临时 server + Chrome）
 node tests/p1-boot-cache.mjs     # 启动缓存 / 断网打开 / 恢复同步（自己起临时 server + Chrome）
 # 先起 server.mjs，再：

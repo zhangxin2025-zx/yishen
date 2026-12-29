@@ -8,6 +8,7 @@ import {
   recommend,
   outfitSignature,
 } from '../js/logic.js';
+import { makeSampleItems } from '../js/sample.js';
 
 function seeded(seed = 1) {
   let s = seed >>> 0;
@@ -151,4 +152,124 @@ test('parseRequirement 能识别名字和排除词', () => {
 test('每个 CATS 分类 id 都不重复', () => {
   const ids = CATS.map((c) => c.id);
   assert.equal(new Set(ids).size, ids.length);
+});
+
+function pickedOf(items, r) {
+  return r.itemIds.map((id) => items.find((x) => x.id === id)).filter(Boolean);
+}
+
+test('9℃ + 面试：示例衣橱不会给出卫衣/工装裤/运动鞋/薄连衣裙，且说明放宽', () => {
+  const sample = makeSampleItems('logic');
+  const r = recommend(sample, { temp: 9, scene: '面试', rng: seeded(21) });
+  assert.equal(r.ok, true);
+  const picked = pickedOf(sample, r);
+  const names = picked.map((x) => x.name);
+  for (const banned of ['灰色连帽卫衣', '卡其色工装裤', '白色小白鞋', '黑色针织连衣裙']) {
+    assert.ok(!names.includes(banned), `9℃ + 面试不应默认选「${banned}」，实际：${names.join('、')}`);
+  }
+  // 场合是硬过滤：非 must 的单品都应属于面试；若确实没有面试单品才会放宽并提示。
+  const sceneMismatch = picked.filter((x) => !(x.occasions || []).includes('面试'));
+  if (sceneMismatch.length) {
+    assert.ok(r.relaxedCategories.scene.length > 0);
+    assert.ok(r.relaxNotes.some((n) => n.includes('已放宽场合限制')));
+    assert.ok(r.explanation.includes('已放宽场合限制'));
+  } else {
+    assert.equal(r.relaxedCategories.scene.length, 0);
+  }
+  // 示例衣橱没有 4 档以上的内搭/下装，9℃ 必然放宽厚薄；提示必须可见。
+  assert.equal(r.relaxed, true);
+  assert.ok(r.relaxedCategories.warmth.length > 0);
+  assert.ok(r.explanation.includes('已放宽厚薄限制'), '放宽厚薄时应写进 explanation');
+  assert.ok(r.relaxNotes.some((n) => n.includes('已放宽厚薄限制')));
+  assert.ok(picked.some((x) => x.category === 'outer'), '9℃ 应带外套');
+  assert.ok(picked.some((x) => x.category === 'top'));
+  assert.ok(picked.some((x) => x.category === 'bottom'));
+});
+
+test('衣橱里只有不符合场合的单品时仍能出结果，并明确标记放宽场合', () => {
+  const dailyOnly = wardrobe.filter((x) => (x.occasions || []).includes('日常'));
+  const r = recommend(dailyOnly, { temp: 20, scene: '面试', rng: seeded(13) });
+  assert.equal(r.ok, true);
+  assert.ok(r.itemIds.length >= 2);
+  assert.equal(r.relaxed, true);
+  assert.ok(r.relaxedCategories.scene.length > 0);
+  assert.ok(r.relaxNotes.some((n) => n.includes('已放宽场合限制')));
+  assert.ok(r.explanation.includes('已放宽场合限制'));
+});
+
+test('9℃ 默认不把薄连衣裙作为连衣裙方案，厚连衣裙则可行', () => {
+  const make = () => [
+    { id: 'thin-dress', code: 30, name: '薄针织连衣裙', category: 'dress', color: '黑色', warmth: 2, occasions: ['约会'] },
+    { id: 'thick-dress', code: 31, name: '厚毛呢连衣裙', category: 'dress', color: '黑色', warmth: 4, occasions: ['约会'] },
+    { id: 'thick-top', code: 32, name: '厚毛衣', category: 'top', color: '米色', warmth: 4, occasions: ['约会'] },
+    { id: 'thick-bottom', code: 33, name: '厚直筒裤', category: 'bottom', color: '黑色', warmth: 4, occasions: ['约会'] },
+    { id: 'shoe', code: 34, name: '黑色短靴', category: 'shoes', color: '黑色', warmth: 4, occasions: ['约会'] },
+  ];
+
+  // 有上装+下装、但连衣裙只有薄款时，rng 恒为 0（优先走连衣裙分支）也不能选薄连衣裙。
+  const withAlternatives = make().filter((x) => x.id !== 'thick-dress');
+  const r1 = recommend(withAlternatives, { temp: 9, scene: '约会', rng: () => 0 });
+  assert.equal(r1.ok, true);
+  assert.ok(!r1.itemIds.includes('thin-dress'), '9℃ 默认不应选薄连衣裙');
+  const picked1 = pickedOf(withAlternatives, r1);
+  assert.ok(picked1.some((x) => x.category === 'top') && picked1.some((x) => x.category === 'bottom'));
+
+  // 连衣裙里有厚款时，厚连衣裙满足温标，应能作为方案（薄款仍不入选）。
+  const onlyDress = make().filter((x) => ['dress', 'shoes'].includes(x.category));
+  const r2 = recommend(onlyDress, { temp: 9, scene: '约会', rng: () => 0 });
+  assert.equal(r2.ok, true);
+  assert.ok(r2.itemIds.includes('thick-dress'), '9℃ 应可选厚连衣裙');
+  assert.ok(!r2.itemIds.includes('thin-dress'));
+  assert.equal(r2.relaxed, false);
+});
+
+test('9℃ 只有薄连衣裙且没有上装下装时，才放宽厚薄并提示', () => {
+  const onlyThin = [
+    { id: 'thin-dress', code: 30, name: '薄针织连衣裙', category: 'dress', color: '黑色', warmth: 2, occasions: ['约会'] },
+    { id: 'shoe', code: 34, name: '黑色短靴', category: 'shoes', color: '黑色', warmth: 4, occasions: ['约会'] },
+  ];
+  const r = recommend(onlyThin, { temp: 9, scene: '约会', rng: () => 0 });
+  assert.equal(r.ok, true);
+  assert.ok(r.itemIds.includes('thin-dress'), '没有其它方案时才保留薄连衣裙');
+  assert.equal(r.relaxed, true);
+  assert.ok(r.relaxedCategories.warmth.includes('dress'));
+  assert.ok(r.relaxNotes.some((n) => n.includes('已放宽厚薄限制')));
+  assert.ok(r.explanation.includes('已放宽厚薄限制'));
+});
+
+test('9℃ 有厚内搭/下装时不会选薄款，也不标记放宽厚薄', () => {
+  const mini = [
+    { id: 'thin-top', code: 1, name: '薄衬衫', category: 'top', color: '白色', warmth: 2, occasions: ['日常'] },
+    { id: 'thick-top', code: 2, name: '厚毛衣', category: 'top', color: '米色', warmth: 4, occasions: ['日常'] },
+    { id: 'thin-bottom', code: 3, name: '薄直筒裤', category: 'bottom', color: '黑色', warmth: 2, occasions: ['日常'] },
+    { id: 'thick-bottom', code: 4, name: '厚直筒裤', category: 'bottom', color: '黑色', warmth: 4, occasions: ['日常'] },
+    { id: 'shoe', code: 5, name: '白色小白鞋', category: 'shoes', color: '白色', warmth: 3, occasions: ['日常'] },
+  ];
+  const r = recommend(mini, { temp: 9, scene: '日常', rng: () => 0.5 });
+  assert.equal(r.ok, true);
+  assert.ok(r.itemIds.includes('thick-top'), '应选达到温标的厚内搭');
+  assert.ok(r.itemIds.includes('thick-bottom'), '应选达到温标的下装');
+  assert.ok(!r.itemIds.includes('thin-top'));
+  assert.ok(!r.itemIds.includes('thin-bottom'));
+  assert.equal(r.relaxed, false);
+  assert.equal(r.relaxNotes.some((n) => n.includes('已放宽厚薄限制')), false);
+});
+
+test('显式指定薄单品时 must 仍保留，并提示场合/厚薄不符', () => {
+  const sample = makeSampleItems('must');
+  const tee = sample.find((x) => x.name === '白色棉质T恤');
+  const r = recommend(sample, {
+    temp: 9,
+    scene: '面试',
+    requirement: '想穿白色棉质T恤',
+    rng: seeded(17),
+  });
+  assert.equal(r.ok, true);
+  assert.ok(r.itemIds.includes(tee.id), '显式指定时薄 T 恤也必须保留');
+  const notes = [...r.requestNotes, ...(r.relaxNotes || [])].join(' ');
+  assert.ok(notes.includes('已按你的要求保留'), '应提示该单品被保留');
+  assert.ok(notes.includes('面试') && notes.includes('偏薄'), '应说明与场合/厚薄不符');
+  // 其余单品仍按面试场合选，不能因为 must 放宽就回到卫衣/工装裤/运动鞋。
+  const picked = pickedOf(sample, r);
+  assert.ok(!picked.some((x) => ['灰色连帽卫衣', '卡其色工装裤', '白色小白鞋'].includes(x.name)));
 });

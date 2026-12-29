@@ -694,6 +694,9 @@ img { max-width: 100%; }
 .swap-main b { font-size: 13px; font-weight: 600; }
 .swap-main small { font-size: 10.5px; color: var(--muted); }
 .swap-go { color: var(--muted); }
+.swap-row.is-thin .swap-thumb { filter: grayscale(1); opacity: .55; }
+.swap-row.is-thin .swap-main b { color: var(--muted); }
+.swap-row.is-thin .swap-main small { color: var(--terra); }
 
 /* ---------- 图鉴 ---------- */
 

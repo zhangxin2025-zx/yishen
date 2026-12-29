@@ -1,10 +1,11 @@
-// 一身 v0.5 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计）。
+// 一身 v0.6 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
@@ -15,13 +16,31 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.5';
+const VERSION = 'v0.6';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
 const MAX_BODY = 30 * 1024 * 1024;
 const MAX_PHOTO = 2_000_000;
 const MAX_ITEMS = 2000;
+const MAX_ITEM_CODE = 1_000_000;
+
+// 安全相关环境变量（默认值写在这里；0 表示关闭对应限制）：
+//   YISHEN_REG_LIMIT_PER_HOUR       每个 IP 每小时最多注册请求数（默认 5；0 = 关闭，测试可用 0 或调大）
+//   YISHEN_AI_USER_DAILY_LIMIT      普通账号每日官方 AI 调用上限（默认 15；0 = 不额外限制，仍受全局上限）
+//   YISHEN_AI_NEW_USER_DAILY_LIMIT  注册 24 小时内新账号的每日上限（默认 5；0 = 沿用普通账号上限）
+function envCount(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.floor(n));
+}
+const REG_LIMIT_PER_HOUR = envCount('YISHEN_REG_LIMIT_PER_HOUR', 5);
+const AI_USER_DAILY_LIMIT = envCount('YISHEN_AI_USER_DAILY_LIMIT', 15);
+const AI_NEW_USER_DAILY_LIMIT = envCount('YISHEN_AI_NEW_USER_DAILY_LIMIT', 5);
+const REG_WINDOW_MS = 60 * 60 * 1000;
+const NEW_USER_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 fs.mkdirSync(path.dirname(DB_FILE), { recursive: true });
 const DB = new DatabaseSync(DB_FILE);
@@ -229,13 +248,44 @@ const now = () => Date.now();
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const randomId = (prefix) => `${prefix}_${crypto.randomBytes(12).toString('base64url')}`;
 
-function isHttps(req) {
-  return Boolean(req.socket.encrypted) || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+function normalizeIp(raw) {
+  let s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (s.startsWith('[')) {
+    // [IPv6]:port
+    const end = s.indexOf(']');
+    if (end > 0) s = s.slice(1, end);
+  } else if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(s)) {
+    // 1.2.3.4:5678
+    s = s.slice(0, s.lastIndexOf(':'));
+  }
+  s = s.replace(/^::ffff:/i, '');
+  return isIP(s) ? s : '';
 }
 
+function isLoopbackIp(ip) {
+  return ip === '127.0.0.1' || ip === '::1' || /^127\./.test(ip);
+}
+
+function isHttps(req) {
+  if (req.socket.encrypted) return true;
+  if (!isLoopbackIp(normalizeIp(req.socket?.remoteAddress || ''))) return false;
+  return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+}
+
+// 生产是 cloudflared（跑在本机、连 127.0.0.1）→ Node。只有请求来自 loopback 时才相信
+// CF-Connecting-IP / X-Forwarded-For，避免公网客户端伪造这两个头绕过注册限流或污染审计；
+// 直接连进来的外部请求一律使用 socket 的真实地址。
 function clientIp(req) {
-  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return xff || req.socket.remoteAddress || '';
+  const socketIp = normalizeIp(req.socket?.remoteAddress || '') || String(req.socket?.remoteAddress || '');
+  if (!isLoopbackIp(socketIp)) return socketIp;
+  const cf = normalizeIp(req.headers['cf-connecting-ip']);
+  if (cf) return cf;
+  const xff = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((x) => normalizeIp(x))
+    .find(Boolean);
+  return xff || socketIp;
 }
 
 function audit(userId, action, detail = '', req = null) {
@@ -257,6 +307,25 @@ function aiDayKey() {
 function aiUsed(userId) {
   return DB.prepare('SELECT COALESCE(SUM(count),0) AS c FROM ai_usage WHERE user_id = ? AND day = ?').get(userId, aiDayKey()).c || 0;
 }
+function aiGlobalUsed() {
+  return DB.prepare('SELECT COALESCE(SUM(count),0) AS c FROM ai_usage WHERE day = ?').get(aiDayKey()).c || 0;
+}
+
+// 每个账号的每日硬上限：
+// - 普通账号默认 15 次/天；注册 24 小时内默认 5 次/天（YISHEN_AI_* 可覆盖）；
+// - 管理员不额外收紧，保持原先可用到全局上限的行为，但仍计入全局额度；
+// - 任何账号都不会超过全局上限（AI_CONFIG.dailyLimit，生产当前 100/天）。
+function aiUserDailyLimit(userId) {
+  const user = DB.prepare('SELECT role, created_at FROM users WHERE id = ?').get(userId);
+  if (!user) return 0;
+  const globalLimit = AI_CONFIG.dailyLimit;
+  if (user.role === 'admin') return globalLimit;
+  const normalLimit = AI_USER_DAILY_LIMIT > 0 ? AI_USER_DAILY_LIMIT : Infinity;
+  const isNew = now() - Number(user.created_at || 0) < NEW_USER_WINDOW_MS;
+  const newLimit = AI_NEW_USER_DAILY_LIMIT > 0 ? AI_NEW_USER_DAILY_LIMIT : Infinity;
+  return Math.min(isNew ? Math.min(normalLimit, newLimit) : normalLimit, globalLimit);
+}
+
 function ownAiRow(userId) {
   return DB.prepare('SELECT base_url, api_key, vision_model, image_model, updated_at FROM ai_user_models WHERE user_id = ?').get(userId) || null;
 }
@@ -284,7 +353,9 @@ function aiStatus(userId) {
   // 生效配置可能是用户自己的模型；只看官方配置会误报“未配置”。
   const ready = Boolean(eff.baseUrl && eff.apiKey);
   const used = aiUsed(userId);
-  const limit = AI_CONFIG.dailyLimit;
+  const globalUsed = aiGlobalUsed();
+  const globalLimit = AI_CONFIG.dailyLimit;
+  const limit = aiUserDailyLimit(userId);
   const tokenPlan = isTokenPlanCfg(AI_CONFIG);
   return {
     ready,
@@ -296,23 +367,59 @@ function aiStatus(userId) {
     imageModel: eff.imageModel,
     used,
     limit: eff.own ? 0 : limit,
-    remaining: eff.own ? 0 : (officialReady ? Math.max(0, limit - used) : 0),
+    remaining: eff.own ? 0 : (officialReady ? Math.max(0, Math.min(limit - used, globalLimit - globalUsed)) : 0),
     ownConfigured: Boolean(ownAiRow(userId)),
+    globalUsed,
+    globalLimit,
   };
 }
-function aiQuota(userId) {
+
+// 在真正调用 AI 之前原子地预占 1 次额度（同步 SQLite 事务，并发请求不会同时越过上限）。
+// 返回的 day/kind 用于失败时退款；只有 AI 成功返回后额度才真正计入统计。
+function aiReserve(userId, kind) {
   if (!AI_CONFIG.baseUrl || !AI_CONFIG.apiKey) throw bad('官方 AI 模型还没有配置好', 503);
-  if (aiUsed(userId) >= AI_CONFIG.dailyLimit) {
-    throw bad(isTokenPlanCfg(AI_CONFIG)
-      ? '今天的应用内 AI 次数用完了（这是本地上限，不是套餐欠费），明天再来或让管理员调高上限'
-      : '今天的官方 AI 额度用完了，明天再来', 429);
+  const day = aiDayKey();
+  DB.exec('BEGIN IMMEDIATE');
+  try {
+    const userUsed = aiUsed(userId);
+    const globalUsed = aiGlobalUsed();
+    const userLimit = aiUserDailyLimit(userId);
+    const globalLimit = AI_CONFIG.dailyLimit;
+    if (globalUsed >= globalLimit) {
+      DB.exec('ROLLBACK');
+      throw bad(`今天全站共享的官方 AI 额度（${globalLimit} 次/天）已用完，明天再来或让管理员调高上限`, 429);
+    }
+    if (userUsed >= userLimit) {
+      DB.exec('ROLLBACK');
+      const user = DB.prepare('SELECT role, created_at FROM users WHERE id = ?').get(userId);
+      const isNew = user && user.role !== 'admin'
+        && now() - Number(user.created_at || 0) < NEW_USER_WINDOW_MS;
+      throw bad(isNew
+        ? `新注册账号首日最多使用 ${userLimit} 次官方 AI，今天的次数已用完，24 小时后恢复普通账号上限`
+        : `今天的官方 AI 次数用完了（每个账号每天最多 ${userLimit} 次），明天再来或让管理员调高上限`, 429);
+    }
+    DB.prepare(
+      `INSERT INTO ai_usage (user_id, day, kind, count) VALUES (?,?,?,1)
+       ON CONFLICT(user_id, day, kind) DO UPDATE SET count = count + 1`,
+    ).run(userId, day, kind);
+    DB.exec('COMMIT');
+    return { day, kind };
+  } catch (e) {
+    try { DB.exec('ROLLBACK'); } catch {}
+    throw e;
   }
 }
-function aiCharge(userId, kind) {
-  DB.prepare(
-    `INSERT INTO ai_usage (user_id, day, kind, count) VALUES (?,?,?,1)
-     ON CONFLICT(user_id, day, kind) DO UPDATE SET count = count + 1`,
-  ).run(userId, aiDayKey(), kind);
+
+function aiRefund(userId, reservation) {
+  if (!reservation) return;
+  try {
+    DB.prepare('UPDATE ai_usage SET count = MAX(count - 1, 0) WHERE user_id = ? AND day = ? AND kind = ?')
+      .run(userId, reservation.day, reservation.kind);
+    DB.prepare('DELETE FROM ai_usage WHERE user_id = ? AND day = ? AND kind = ? AND count <= 0')
+      .run(userId, reservation.day, reservation.kind);
+  } catch (err) {
+    console.warn('[ai quota] refund failed', String(err.message || err).slice(0, 200));
+  }
 }
 
 async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
@@ -591,11 +698,106 @@ function cleanEmail(value) {
   return email;
 }
 
+const PASSWORD_RULE = '密码至少 8 位，且必须同时包含字母和数字；不能是纯数字、纯字母或 12345678、password、11111111 这类常见弱口令';
+const COMMON_WEAK_PASSWORDS = new Set([
+  '12345678', '123456789', '1234567890', '11111111', '00000000', '88888888', '66666666',
+  'password', 'password1', 'password123', 'passw0rd', 'p@ssw0rd', 'p@ssword', 'p@ssw0rd1',
+  'qwerty123', 'qwertyuiop', 'qwerty1234', 'abc12345', 'abcd1234', 'a1234567', 'a12345678',
+  '1q2w3e4r', '1qaz2wsx', 'qwer1234', 'iloveyou', 'admin123', 'admin1234', 'welcome1',
+  'welcome123', 'letmein1', 'changeme', 'woaini1314', 'woaini520', '5201314520', 'asdf1234',
+  'zxcv1234', 'test1234', 'user1234', 'aa123456', 'abc123456', 'qwe123456', '1234abcd',
+  '1234qwer', '123456abc', '123456a', '1a2b3c4d', 'a1b2c3d4', 'asd123456', 'qaz123456',
+  'qweasdzxc', 'qweasd123', 'qwerasdf', 'asdfghjkl', 'zxcvbnm123', 'abc123456789',
+]);
+const COMMON_WEAK_BASES = new Set([
+  'password', 'passw0rd', 'pssw0rd', 'admin', 'administrator', 'qwerty', 'qwertyuiop', 'abc',
+  'abcd', 'abcde', 'abcdef', 'abcdefg', 'iloveyou', 'welcome', 'letmein', 'woaini', 'asdf',
+  'asdfgh', 'zxcv', 'zxcvbn', 'qweasd', 'qweasdzxc', 'asd', 'qaz', 'test', 'user', 'root',
+  'login', 'guest', 'master', 'monkey', 'dragon', 'football', 'baseball', 'superman',
+  '12345678', '123456789', '1234567890', '11111111', '00000000', '88888888',
+]);
+const WEAK_SEQUENCES = [
+  '12345678', '123456789', '0123456789', '87654321', '987654321', 'abcdefgh', 'qwertyui',
+  'asdfghjk', 'zxcvbnm', '1q2w3e4r', '1qaz2wsx', 'qazwsxedc', 'qweasdzxc', 'qweasd123',
+];
+// 注册和改密共用：至少 8 位且同时包含字母和数字；拒绝纯数字、纯字母、常见弱口令及其「词 + 数字」变体。
+// 登录不走这里，因此老用户用旧密码仍然可以登录。
 function checkPassword(password) {
   const s = String(password ?? '');
-  if (s.length < 8) throw bad('密码至少 8 位');
   if (s.length > 128) throw bad('密码太长了');
+  if (s.length < 8 || !/[A-Za-z]/.test(s) || !/\d/.test(s)) throw bad(PASSWORD_RULE);
+  const lower = s.toLowerCase();
+  const compact = lower.replace(/[^a-z0-9]/g, '');
+  const base = compact.replace(/\d+$/, '');
+  if (
+    COMMON_WEAK_PASSWORDS.has(lower)
+    || COMMON_WEAK_PASSWORDS.has(compact)
+    || (base.length >= 3 && COMMON_WEAK_BASES.has(base))
+    || WEAK_SEQUENCES.some((seq) => compact.includes(seq))
+    || /(.)\1{5,}/.test(compact)
+  ) throw bad(PASSWORD_RULE);
   return s;
+}
+
+/* ---------- 单品编号（P10） ---------- */
+
+function isItemCode(value) {
+  const c = Number(value);
+  return Number.isInteger(c) && c > 0 && c <= MAX_ITEM_CODE;
+}
+
+function itemCodeSet(items, exceptId = '') {
+  const used = new Set();
+  for (const it of items) {
+    if (!it || it.id === exceptId) continue;
+    if (isItemCode(it.code)) used.add(Number(it.code));
+  }
+  return used;
+}
+
+function nextItemCode(items, exceptId = '') {
+  const used = itemCodeSet(items, exceptId);
+  let max = 0;
+  for (const c of used) if (c > max) max = c;
+  for (let c = max + 1; c <= MAX_ITEM_CODE; c++) if (!used.has(c)) return c;
+  for (let c = 1; c <= MAX_ITEM_CODE; c++) if (!used.has(c)) return c;
+  throw bad('单品编号已经用完了，暂时不能再添加单品');
+}
+
+// 新建：客户端传来的编号合理且未占用就保留，否则取现有最大编号 +1（示例 1–26 之后从 27 开始）。
+function assignItemCode(items, item) {
+  const provided = Number(item.code);
+  if (isItemCode(provided) && !itemCodeSet(items).has(provided)) return provided;
+  return nextItemCode(items);
+}
+
+// 导入 / 示例：保留第一个合法且不重复的编号，缺失或冲突的从最大编号往后补。
+function normalizeItemCodes(items) {
+  const used = new Set();
+  let max = 0;
+  for (const it of items) {
+    const c = Number(it.code);
+    if (isItemCode(c) && !used.has(c)) {
+      used.add(c);
+      if (c > max) max = c;
+    } else {
+      it.code = 0;
+    }
+  }
+  for (const it of items) {
+    if (it.code) continue;
+    let c = max + 1;
+    while (c <= MAX_ITEM_CODE && used.has(c)) c++;
+    if (c > MAX_ITEM_CODE) {
+      c = 1;
+      while (c <= MAX_ITEM_CODE && used.has(c)) c++;
+    }
+    if (c > MAX_ITEM_CODE) throw bad('单品编号已经用完了，暂时不能再添加单品');
+    it.code = c;
+    used.add(c);
+    if (c > max) max = c;
+  }
+  return items;
 }
 
 function sanitizeItem(input) {
@@ -614,7 +816,7 @@ function sanitizeItem(input) {
   const occasions = Array.isArray(input.occasions) ? [...new Set(input.occasions.filter((x) => SCENE_SET.has(x)))] : [];
   return {
     id,
-    code: Number.isFinite(Number(input.code)) ? Number(input.code) : 0,
+    code: isItemCode(input.code) ? Number(input.code) : 0,
     name: cleanText(input.name, 80) || `${input.color || ''}${CATS.find((c) => c.id === category)?.label || '单品'}`,
     category,
     color: COLOR_SET.has(input.color) ? input.color : '其他',
@@ -739,6 +941,7 @@ function sanitizeState(input) {
   if (!input || typeof input !== 'object') throw bad('衣橱数据不对');
   const items = (Array.isArray(input.items) ? input.items : []).map(sanitizeItem);
   if (items.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`, 400);
+  normalizeItemCodes(items);
   const outfits = (Array.isArray(input.outfits) ? input.outfits : []).map(sanitizeOutfit);
   return { items, outfits, meta: sanitizeMeta(input.meta || {}) };
 }
@@ -844,6 +1047,9 @@ function adminAiView() {
     visionModel: AI_CONFIG.visionModel,
     imageModel: AI_CONFIG.imageModel,
     dailyLimit: AI_CONFIG.dailyLimit,
+    // 每个账号的每日上限（普通 / 新注册 24 小时内）；管理员只受上面的全站上限约束。
+    userDailyLimit: AI_USER_DAILY_LIMIT,
+    newUserDailyLimit: AI_NEW_USER_DAILY_LIMIT,
   };
 }
 
@@ -898,6 +1104,8 @@ function commonHeaders(req) {
     'X-Frame-Options': 'DENY',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
+    // 全站只在这里发一次；不要在任何路由/反代再追加，避免重复的 x-robots-tag。
+    'X-Robots-Tag': 'noindex, nofollow',
     'Content-Security-Policy':
       "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https://api.open-meteo.com https://geocoding-api.open-meteo.com; font-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
   };
@@ -962,6 +1170,24 @@ function rateLimit(key, limit, windowMs) {
   return b.n <= limit;
 }
 
+// 注册专用：每个 IP 每小时最多 REG_LIMIT_PER_HOUR 次「注册请求」（含失败/重复请求），
+// 计数在内存中，进程重启清零。0 = 关闭（本地自动化测试可用）。
+const registrationBuckets = new Map();
+function registrationAllowed(ip) {
+  if (REG_LIMIT_PER_HOUR <= 0) return true;
+  const t = now();
+  let b = registrationBuckets.get(ip);
+  if (!b || t >= b.reset) {
+    b = { n: 0, reset: t + REG_WINDOW_MS };
+    registrationBuckets.set(ip, b);
+  }
+  b.n += 1;
+  if (registrationBuckets.size > 5000) {
+    for (const [k, v] of registrationBuckets) if (v.reset <= t) registrationBuckets.delete(k);
+  }
+  return b.n <= REG_LIMIT_PER_HOUR;
+}
+
 const WRITE_ACTIONS = {
   'item.create': '添加单品',
   'item.update': '修改单品',
@@ -985,11 +1211,15 @@ async function handleApi(req, res, url) {
   if (!rateLimit('api:' + ip, 900, 60_000)) throw bad('请求太频繁了，稍后再试', 429);
 
   /* ===== 不需要登录的接口 ===== */
-  if (m === 'GET' && p === '/api/health') {
-    return sendJson(req, res, 200, { ok: true, version: VERSION, time: now() });
+  if ((m === 'GET' || m === 'HEAD') && p === '/api/health') {
+    return sendJson(req, res, 200, { ok: true, time: now() });
   }
 
   if (m === 'POST' && p === '/api/auth/register') {
+    // 先计数再读 body：弱密码、重复邮箱、非法 JSON 等失败请求同样占用额度，不能用来绕过限流。
+    if (!registrationAllowed(ip)) {
+      throw bad(`同一 IP 每小时最多注册 ${REG_LIMIT_PER_HOUR} 次，请稍后再试`, 429);
+    }
     if (!rateLimit('auth:' + ip, 30, 10 * 60_000)) throw bad('操作太频繁了，稍后再试', 429);
     const body = await readBody(req);
     const email = cleanEmail(body.email);
@@ -1186,8 +1416,16 @@ async function handleApi(req, res, url) {
         && x.photo === item.photo && now() - Number(x.createdAt || 0) < 12000);
       if (recent) return sendJson(req, res, 200, { item: recent, deduplicated: true });
       if (state.items.length >= MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
+      item.code = assignItemCode(state.items, item);
       state.items.push(item);
-    } else state.items[i] = { ...state.items[i], ...item, createdAt: state.items[i].createdAt || item.createdAt };
+    } else {
+      // 更新不改编号：始终保留该单品原来的 code（只有历史遗留的 0/非法编号才补一个）。
+      const prev = state.items[i];
+      const prevCode = Number(prev.code);
+      const keepCode = isItemCode(prevCode) && !itemCodeSet(state.items, prev.id).has(prevCode);
+      item.code = keepCode ? prevCode : nextItemCode(state.items, prev.id);
+      state.items[i] = { ...prev, ...item, code: item.code, createdAt: prev.createdAt || item.createdAt };
+    }
     writeState(auth.user.id, state);
     audit(auth.user.id, i >= 0 ? 'item.update' : 'item.create', item.name || item.id, req);
     return sendJson(req, res, i >= 0 ? 200 : 201, { item });
@@ -1198,8 +1436,14 @@ async function handleApi(req, res, url) {
     if (!Array.isArray(body.items)) throw bad('示例数据不对');
     const state = readState(auth.user.id);
     const incoming = body.items.slice(0, 100).map(sanitizeItem);
-    const have = new Set(state.items.map((x) => x.id));
-    const added = incoming.filter((x) => !have.has(x.id));
+    const combined = [...state.items];
+    const added = [];
+    for (const x of incoming) {
+      if (combined.some((y) => y.id === x.id)) continue;
+      x.code = assignItemCode(combined, x);
+      combined.push(x);
+      added.push(x);
+    }
     if (state.items.length + added.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
     state.items.push(...added);
     writeState(auth.user.id, state);
@@ -1385,35 +1629,40 @@ async function handleApi(req, res, url) {
 
   if (m === 'POST' && p === '/api/ai/recognize') {
     const aiCfg = aiConfigFor(auth.user.id);
-    if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
     const image = typeof body.image === 'string' ? body.image : '';
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
     if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
     const prompt = '你是一个服装识别助手。识别图中最主要的那一件衣物。只输出 JSON，不要 markdown 代码块，不要解释。格式：{"name":"简短中文名称（最多24字）","category":"top|bottom|dress|outer|shoes|accessory 之一","color":"米色|白色|黑色|灰色|棕色|蓝色|绿色|红色|粉色|黄色|紫色|花色|其他 之一","warmth":1到5的整数（1最薄，5最厚）,"occasions":["日常","通勤","约会","运动","面试"]中的若干项}';
-    const data = await aiCall(aiCfg, '/compatible-mode/v1/chat/completions', {
-      model: aiCfg.visionModel,
-      messages: [{
-        role: 'user',
-        content: [
-          { type: 'image_url', image_url: { url: image } },
-          { type: 'text', text: prompt },
-        ],
-      }],
-      temperature: 0.1,
-    });
-    let txt = data?.choices?.[0]?.message?.content;
-    if (Array.isArray(txt)) txt = txt.map((x) => x.text || '').join('');
-    const out = aiAnalysis(parseAiJson(txt));
-    if (!out) throw bad('AI 没认出这件衣服，换一张清晰一点的照片试试', 422);
-    if (!aiCfg.own) aiCharge(auth.user.id, 'recognize');
-    audit(auth.user.id, 'ai.recognize', `${out.name} · ${out.category} · ${out.color}`, req);
-    return sendJson(req, res, 200, { ...out, remaining: aiStatus(auth.user.id).remaining });
+    let reservation = null;
+    if (!aiCfg.own) reservation = aiReserve(auth.user.id, 'recognize');
+    try {
+      const data = await aiCall(aiCfg, '/compatible-mode/v1/chat/completions', {
+        model: aiCfg.visionModel,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: image } },
+            { type: 'text', text: prompt },
+          ],
+        }],
+        temperature: 0.1,
+      });
+      let txt = data?.choices?.[0]?.message?.content;
+      if (Array.isArray(txt)) txt = txt.map((x) => x.text || '').join('');
+      const out = aiAnalysis(parseAiJson(txt));
+      if (!out) throw bad('AI 没认出这件衣服，换一张清晰一点的照片试试', 422);
+      audit(auth.user.id, 'ai.recognize', `${out.name} · ${out.category} · ${out.color}`, req);
+      reservation = null; // AI 成功返回：保留预占的额度
+      return sendJson(req, res, 200, { ...out, remaining: aiStatus(auth.user.id).remaining });
+    } catch (err) {
+      aiRefund(auth.user.id, reservation);
+      throw err;
+    }
   }
 
   if (m === 'POST' && p === '/api/ai/cutout') {
     const aiCfg = aiConfigFor(auth.user.id);
-    if (!aiCfg.own) aiQuota(auth.user.id);
     const body = await readBody(req);
     const jobId = aiJobIdFromBody(body);
     if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
@@ -1423,21 +1672,28 @@ async function handleApi(req, res, url) {
     const itemName = cleanText(body.name, 24);
     const what = itemName || '这件衣物';
     const prompt = `这是一张「${what}」的穿着照或平铺照。请只保留最外层这件「${what}」，做成一件平铺的商品图。完全移除模特、头、双手、手臂、裤子、鞋、包和所有背景。只显示这件衣物本身，不要人体，透明背景 PNG，边缘干净。不要文字，不要阴影。`;
-    const data = await aiImageCall(aiCfg, { prompt, images: [image] });
-    const b64 = data?.data?.[0]?.b64_json;
-    if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
-    if (!aiCfg.own) aiCharge(auth.user.id, 'cutout');
-    let outImage = `data:image/png;base64,${b64}`;
+    let reservation = null;
+    if (!aiCfg.own) reservation = aiReserve(auth.user.id, 'cutout');
     try {
-      const matted = await localMatte(outImage);
-      if (matted) outImage = matted;
+      const data = await aiImageCall(aiCfg, { prompt, images: [image] });
+      const b64 = data?.data?.[0]?.b64_json;
+      if (!b64) throw bad('AI 抠图没有返回图片，再试一次', 502);
+      let outImage = `data:image/png;base64,${b64}`;
+      try {
+        const matted = await localMatte(outImage);
+        if (matted) outImage = matted;
+      } catch (err) {
+        console.warn('[rembg]', String(err.message || err).slice(0, 200));
+      }
+      audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
+      const payload = { image: outImage, remaining: aiStatus(auth.user.id).remaining };
+      if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
+      reservation = null; // AI 成功返回：保留预占的额度
+      return sendJson(req, res, 200, payload);
     } catch (err) {
-      console.warn('[rembg]', String(err.message || err).slice(0, 200));
+      aiRefund(auth.user.id, reservation);
+      throw err;
     }
-    audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
-    const payload = { image: outImage, remaining: aiStatus(auth.user.id).remaining };
-    if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
-    return sendJson(req, res, 200, payload);
   }
 
   if (m === 'POST' && p === '/api/ai/tryon') {
@@ -1482,39 +1738,45 @@ async function handleApi(req, res, url) {
       }
     }
 
-    if (!aiCfg.own) aiQuota(auth.user.id);
-    const itemList = ids
-      .map((id) => {
-        const it = st.items.find((x) => x.id === id);
-        return it ? `${it.name}（${CAT_LABEL[it.category] || it.category || '单品'}）` : '';
-      })
-      .filter(Boolean)
-      .join('、');
-    const prompt = virtualModel
-      ? `第一张图片是虚拟模特的全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的服饰。本次必须出现的服饰清单：${itemList || '见后面的服饰图片'}。请逐件核对清单：每一件都必须出现在画面中，颜色、款式、材质与参考图一致，尤其不要漏掉鞋子和配饰；如果清单里有包，请让模特手提或斜挎。请用这些服饰替换人物原本的基础衣物，清单里没有的衣物不要添加。只改变身上的衣物，不要改变人物长相、姿势和背景，不要增加物品，不要文字。生成一张自然真实的全身穿搭照片。`
-      : `第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的衣服。本次必须出现的服饰清单：${itemList || '见后面的服饰图片'}。请逐件核对清单：每一件都必须出现在画面中，颜色、款式、材质与参考图一致，尤其不要漏掉鞋子和配饰；如果清单里有包，请让模特手提或斜挎。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。`;
-    const data = await aiImageCall(aiCfg, {
-      prompt,
-      images: [virtualModel ? virtualModelPicture(virtualModel) : person, ...photos],
-      size: '1024x1536',
-    });
-    const b64 = data?.data?.[0]?.b64_json;
-    if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
-    if (!aiCfg.own) aiCharge(auth.user.id, 'tryon');
-    const image = `data:image/png;base64,${b64}`;
-    if (virtualModel) {
-      DB.prepare(
-        `INSERT INTO ai_renders (user_id, cache_key, image, model_id, item_ids, created_at)
-         VALUES (?,?,?,?,?,?)
-         ON CONFLICT(user_id, cache_key) DO UPDATE SET image = excluded.image, model_id = excluded.model_id,
-           item_ids = excluded.item_ids, created_at = excluded.created_at`,
-      ).run(auth.user.id, renderKey, image, virtualModel.id, JSON.stringify(ids), now());
-      pruneAiRenders(auth.user.id);
+    let reservation = null;
+    if (!aiCfg.own) reservation = aiReserve(auth.user.id, 'tryon');
+    try {
+      const itemList = ids
+        .map((id) => {
+          const it = st.items.find((x) => x.id === id);
+          return it ? `${it.name}（${CAT_LABEL[it.category] || it.category || '单品'}）` : '';
+        })
+        .filter(Boolean)
+        .join('、');
+      const prompt = virtualModel
+        ? `第一张图片是虚拟模特的全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的服饰。本次必须出现的服饰清单：${itemList || '见后面的服饰图片'}。请逐件核对清单：每一件都必须出现在画面中，颜色、款式、材质与参考图一致，尤其不要漏掉鞋子和配饰；如果清单里有包，请让模特手提或斜挎。请用这些服饰替换人物原本的基础衣物，清单里没有的衣物不要添加。只改变身上的衣物，不要改变人物长相、姿势和背景，不要增加物品，不要文字。生成一张自然真实的全身穿搭照片。`
+        : `第一张图片是人物全身照。请保持人物的脸、发型、体型、姿势和背景不变，让同一个人自然穿上后面图片里的衣服。本次必须出现的服饰清单：${itemList || '见后面的服饰图片'}。请逐件核对清单：每一件都必须出现在画面中，颜色、款式、材质与参考图一致，尤其不要漏掉鞋子和配饰；如果清单里有包，请让模特手提或斜挎。只改变身上的衣物，不要改变人物长相和姿势，不要增加物品，不要文字。生成一张自然的全身试穿照片。`;
+      const data = await aiImageCall(aiCfg, {
+        prompt,
+        images: [virtualModel ? virtualModelPicture(virtualModel) : person, ...photos],
+        size: '1024x1536',
+      });
+      const b64 = data?.data?.[0]?.b64_json;
+      if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
+      const image = `data:image/png;base64,${b64}`;
+      if (virtualModel) {
+        DB.prepare(
+          `INSERT INTO ai_renders (user_id, cache_key, image, model_id, item_ids, created_at)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(user_id, cache_key) DO UPDATE SET image = excluded.image, model_id = excluded.model_id,
+             item_ids = excluded.item_ids, created_at = excluded.created_at`,
+        ).run(auth.user.id, renderKey, image, virtualModel.id, JSON.stringify(ids), now());
+        pruneAiRenders(auth.user.id);
+      }
+      audit(auth.user.id, 'ai.tryon', `${ids.length} 件${virtualModel ? ` · 虚拟模特 ${virtualModel.name}` : ''}`, req);
+      const payload = { image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '' };
+      if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
+      reservation = null; // AI 成功返回：保留预占的额度
+      return sendJson(req, res, 200, payload);
+    } catch (err) {
+      aiRefund(auth.user.id, reservation);
+      throw err;
     }
-    audit(auth.user.id, 'ai.tryon', `${ids.length} 件${virtualModel ? ` · 虚拟模特 ${virtualModel.name}` : ''}`, req);
-    const payload = { image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '' };
-    if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
-    return sendJson(req, res, 200, payload);
   }
 
   /* ===== 管理员后台 ===== */
