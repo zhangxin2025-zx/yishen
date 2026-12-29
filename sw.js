@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
 // 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.17.0';
+const CACHE = 'yishen-v0.18.0';
 const CORE = [
   './',
   './index.html',
@@ -52,8 +52,8 @@ self.addEventListener('install', (event) => {
     const cache = await caches.open(CACHE);
     try {
       // 小批量并发，兼顾安装速度和隧道稳定性；每个资源仍然各自重试。
-      for (let i = 0; i < CORE.length; i += 4) {
-        const batch = CORE.slice(i, i + 4);
+      for (let i = 0; i < CORE.length; i += 8) {
+        const batch = CORE.slice(i, i + 8);
         const failed = await Promise.all(batch.map(async (url) => {
           try {
             const res = await fetchWithRetry(url);
