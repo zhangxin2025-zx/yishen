@@ -45,10 +45,18 @@ const PORT = await freePort();
 const BASE = `http://127.0.0.1:${PORT}`;
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ys-v02-test-'));
 const DB_FILE = path.join(TMP, 'test.sqlite');
+const A_EMAIL = 'alpha@example.test';
+const B_EMAIL = 'beta@example.test';
+const A_PASS = 'alpha-pass-123';
+const B_PASS = 'beta-pass-123';
 const CHILD = spawn(process.execPath, ['server.mjs'], {
   cwd: ROOT,
   // 共享测试 server 关闭注册限流（限流行为由下面的专用 server 覆盖），避免用例间互相污染。
-  env: { ...cleanEnv(), PORT: String(PORT), HOST: '127.0.0.1', YISHEN_DB: DB_FILE, YISHEN_REG_LIMIT_PER_HOUR: '0' },
+  // S2：管理员由 YISHEN_ADMIN_EMAIL 显式指定，不再依赖“第一个注册账号”；这里指定 A 的邮箱。
+  env: {
+    ...cleanEnv(), PORT: String(PORT), HOST: '127.0.0.1', YISHEN_DB: DB_FILE,
+    YISHEN_REG_LIMIT_PER_HOUR: '0', YISHEN_ADMIN_EMAIL: A_EMAIL,
+  },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let SERVER_OUT = '';
@@ -145,7 +153,7 @@ async function startServer(extraEnv = {}) {
     await close();
     throw new Error('test server did not start:\n' + msg);
   }
-  return { base, port, child, dbFile, tmp, close };
+  return { base, port, child, dbFile, tmp, close, output: () => out };
 }
 
 // 读取原始响应头（fetch 会把同名头合并，无法可靠判断是否重复）。
@@ -216,11 +224,6 @@ function startMockAi() {
   });
 }
 
-const A_EMAIL = 'alpha@example.test';
-const B_EMAIL = 'beta@example.test';
-const A_PASS = 'alpha-pass-123';
-const B_PASS = 'beta-pass-123';
-
 const A = new Client('A', '10.9.0.11');
 const B = new Client('B', '10.9.0.12');
 let B2;
@@ -264,9 +267,10 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     }
   });
 
-  await t.test('注册：首个账号是管理员，密码只存 scrypt hash', async () => {
+  await t.test('注册：仅 YISHEN_ADMIN_EMAIL 指定邮箱是管理员，密码只存 scrypt hash', async () => {
     const a = await A.register(A_EMAIL, A_PASS, 'Alpha');
     assert.equal(a.status, 201);
+    // 共享测试 server 显式设置了 YISHEN_ADMIN_EMAIL=A_EMAIL；首个账号不会自动成为管理员。
     assert.equal(a.data.user.role, 'admin');
     assert.ok(a.data.csrfToken);
     assert.ok(A.cookie.startsWith('ys_session='));
@@ -650,6 +654,8 @@ test('C AI 额度：全局 9/天 + 普通 2/天 + 新号 1/天 硬上限；并�
   const mock = await startMockAi();
   const srv = await startServer({
     YISHEN_REG_LIMIT_PER_HOUR: '0',
+    // S2：管理员由 YISHEN_ADMIN_EMAIL 显式指定；第一个注册账号不再自动成为管理员。
+    YISHEN_ADMIN_EMAIL: 'ai-admin@example.test',
     // 全部指向本机 mock：不消耗任何真实 AI 额度，也不访问外网。
     YISHEN_AI_BASE_URL: `http://127.0.0.1:${mock.port}/v1`,
     YISHEN_AI_KEY: 'test-key-not-real',
@@ -674,7 +680,7 @@ test('C AI 额度：全局 9/天 + 普通 2/天 + 新号 1/天 硬上限；并�
   const aiStatus = async (c) => (await c.request('GET', '/api/ai/status')).data;
   const recognize = (c) => c.request('POST', '/api/ai/recognize', { image: IMG });
 
-  // 第一个账号是管理员：不额外收紧，但仍受全局 9 次约束。
+  // YISHEN_ADMIN_EMAIL 指定的管理员：不额外收紧，但仍受全局 9 次约束。
   const admin = await register('aiAdmin', '198.51.100.101', 'ai-admin@example.test');
   assert.equal(admin.user.role, 'admin');
   let s = await aiStatus(admin);
@@ -886,6 +892,7 @@ test('C AI 额度覆盖抠图/试穿：失败退回、缓存命中不扣额度�
   const mock = await startMockAi();
   const srv = await startServer({
     YISHEN_REG_LIMIT_PER_HOUR: '0',
+    YISHEN_ADMIN_EMAIL: 'img-admin@example.test',
     YISHEN_AI_BASE_URL: `http://127.0.0.1:${mock.port}/v1`,
     YISHEN_AI_KEY: 'test-key-not-real',
     YISHEN_AI_VISION_MODEL: 'mock-vision',
@@ -899,7 +906,7 @@ test('C AI 额度覆盖抠图/试穿：失败退回、缓存命中不扣额度�
     await new Promise((resolve) => mock.server.close(resolve));
   });
   const IMG = 'data:image/png;base64,' + TINY_PNG_B64;
-  // 第一个账号是管理员；这里用第二个普通账号验证按用户上限。
+  // 管理员由 YISHEN_ADMIN_EMAIL 指定；这里用第二个普通账号验证按用户上限。
   const admin = new Client('imgAdmin', '198.51.100.170', srv.base);
   assert.equal((await admin.register('img-admin@example.test', 'Alpha-pass-123', 'Admin')).status, 201);
   assert.equal(admin.user.role, 'admin');
@@ -965,4 +972,229 @@ test('C AI 额度覆盖抠图/试穿：失败退回、缓存命中不扣额度�
   const audit = (await U.request('GET', '/api/security/audit')).data.audits;
   assert.equal(audit.filter((a) => a.action === 'ai.cutout').length, 1);
   assert.equal(audit.filter((a) => a.action === 'ai.tryon').length, 1);
+});
+
+/* ==================== S2 管理员引导 / S3 登录失败限流 / P8 移除示例 ==================== */
+
+test('S2 管理员引导：首个注册账号不再自动成为管理员，只有 YISHEN_ADMIN_EMAIL 匹配（大小写不敏感）才授予 admin', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0', YISHEN_ADMIN_EMAIL: 'Boss@Example.Test' });
+  t.after(() => srv.close());
+  const register = async (name, xff, email) => {
+    const c = new Client(name, xff, srv.base);
+    const r = await c.register(email, 'Alpha-pass-123', name);
+    assert.equal(r.status, 201, `${name} should register`);
+    return { c, r };
+  };
+
+  // 第一个注册的账号（邮箱不匹配）只能是普通用户，不能访问管理后台。
+  const first = await register('first', '198.51.100.180', 'first@example.test');
+  assert.equal(first.r.data.user.role, 'user', 'first registered account must not become admin');
+  assert.equal((await first.c.request('GET', '/api/admin/overview')).status, 403);
+
+  // 环境变量大小写混写、注册邮箱大小写混写都应匹配（统一转小写后比较）。
+  const boss = await register('boss', '198.51.100.181', 'BOSS@Example.TEST');
+  assert.equal(boss.r.data.user.email, 'boss@example.test');
+  assert.equal(boss.r.data.user.role, 'admin');
+  assert.equal((await boss.c.request('GET', '/api/admin/overview')).status, 200);
+
+  // 后续普通邮箱仍是 user，已有管理员保持不变、仍是唯一管理员。
+  const third = await register('third', '198.51.100.182', 'third@example.test');
+  assert.equal(third.r.data.user.role, 'user');
+  const ov = await boss.c.request('GET', '/api/admin/overview');
+  assert.equal(ov.status, 200);
+  assert.equal(ov.data.stats.admins, 1, 'only the configured admin email gets admin');
+  assert.ok(ov.data.users.some((u) => u.email === 'boss@example.test' && u.role === 'admin'));
+  assert.equal((await third.c.request('GET', '/api/admin/overview')).status, 403);
+
+  // 启动日志与注册审计不再沿用“首个账号 · 管理员”的旧逻辑。
+  assert.doesNotMatch(srv.output(), /第一个注册的账号会自动成为管理员/);
+  assert.match(srv.output(), /YISHEN_ADMIN_EMAIL/);
+  const db = new DatabaseSync(srv.dbFile);
+  const rows = db.prepare(
+    "SELECT u.email AS email, a.detail AS detail FROM audit_logs a JOIN users u ON u.id = a.user_id WHERE a.action = 'auth.register'",
+  ).all();
+  db.close();
+  const details = (email) => rows.filter((x) => x.email === email).map((x) => x.detail);
+  assert.ok(details('boss@example.test').some((d) => /管理员/.test(d)), 'configured admin registration should be audited as admin');
+  assert.ok(details('boss@example.test').every((d) => !/首个账号/.test(d)), 'audit must not claim first-account admin');
+  assert.ok(details('first@example.test').every((d) => !/管理员/.test(d)), 'non-configured first account must not be audited as admin');
+
+  // 不设置 YISHEN_ADMIN_EMAIL：第一个注册账号同样是普通用户；但库里已有的管理员保持不变。
+  const plain = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0' });
+  t.after(() => plain.close());
+  const legacyDb = new DatabaseSync(plain.dbFile);
+  const t0 = Date.now();
+  legacyDb.prepare('INSERT INTO users (id,email,name,password_hash,role,disabled,created_at,password_changed_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run('usr_legacy_admin', 'legacy-admin@example.test', 'Legacy Admin', legacyWeakHash('legacy-admin-pass-123'), 'admin', 0, t0, t0);
+  legacyDb.prepare('INSERT INTO states (user_id,data,version,updated_at) VALUES (?,?,1,?)')
+    .run('usr_legacy_admin', JSON.stringify({ items: [], outfits: [], meta: {} }), t0);
+  legacyDb.close();
+  const lone = new Client('lone', '198.51.100.183', plain.base);
+  const reg = await lone.register('lone@example.test', 'Alpha-pass-123', 'Lone');
+  assert.equal(reg.status, 201);
+  assert.equal(reg.data.user.role, 'user');
+  assert.equal((await lone.request('GET', '/api/admin/overview')).status, 403);
+  // 旧库里已有的管理员仍能登录并进入管理后台，注册逻辑不会改动已有管理员数据。
+  const legacyAdmin = new Client('legacyAdmin', '198.51.100.184', plain.base);
+  const legacyLogin = await legacyAdmin.login('legacy-admin@example.test', 'legacy-admin-pass-123');
+  assert.equal(legacyLogin.status, 200);
+  assert.equal(legacyLogin.data.user.role, 'admin', 'existing admin role must be preserved');
+  const legacyOv = await legacyAdmin.request('GET', '/api/admin/overview');
+  assert.equal(legacyOv.status, 200);
+  assert.equal(legacyOv.data.stats.admins, 1);
+  assert.equal(legacyOv.data.users.filter((u) => u.role === 'admin').length, 1);
+  assert.match(plain.output(), /YISHEN_ADMIN_EMAIL/);
+  assert.doesNotMatch(plain.output(), /第一个注册的账号会自动成为管理员/);
+});
+
+test('S3 登录失败限流：同邮箱同 IP 10 次后 429 但不锁其他 IP；同 IP 跨邮箱 20 次后 429；错密码 401 且写审计', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0' });
+  t.after(() => srv.close());
+  const V_EMAIL = 'victim@example.test';
+  const V_PASS = 'victim-pass-123';
+  const victim = new Client('victim', '198.51.100.1', srv.base);
+  assert.equal((await victim.register(V_EMAIL, V_PASS, 'Victim')).status, 201);
+  assert.equal(victim.user.role, 'user');
+
+  // 攻击者 IP：对同一邮箱连续输错 10 次，均应是 401（文案不泄露邮箱是否存在）。
+  const attackerIp = '203.0.113.50';
+  const attacker = new Client('attacker', attackerIp, srv.base);
+  const wrong = 'wrong-password-1';
+  for (let i = 0; i < 10; i++) {
+    const r = await attacker.login(V_EMAIL, wrong);
+    assert.equal(r.status, 401, `第 ${i + 1} 次错密码应返回 401`);
+    assert.equal(r.data.message, '邮箱或密码不对');
+  }
+
+  // 第 11 次：同邮箱+IP 维度锁定 → 429，带 Retry-After，文案与请求令牌桶统一。
+  const locked = await attacker.login(V_EMAIL, wrong);
+  assert.equal(locked.status, 429);
+  assert.equal(locked.data.message, '登录尝试太频繁了，请稍后再试');
+  const retry = Number(locked.headers.get('retry-after'));
+  assert.ok(Number.isInteger(retry) && retry > 0 && retry <= 600, 'locked response should carry Retry-After seconds');
+
+  // 锁的是「邮箱+IP」组合：其他 IP 用正确密码仍可登录，受害者不会被攻击者锁死。
+  const victimElsewhere = new Client('victimElsewhere', '198.51.100.2', srv.base);
+  assert.equal((await victimElsewhere.login(V_EMAIL, V_PASS)).status, 200, 'other IP must not be locked out by failures from another IP');
+
+  // 同 IP 用另一个邮箱的正确密码不受这个邮箱+IP 锁影响（只累计 IP 维度的失败数）。
+  const V2_EMAIL = 'victim2@example.test';
+  const V2_PASS = 'victim2-pass-123';
+  const v2 = new Client('victim2', '198.51.100.3', srv.base);
+  assert.equal((await v2.register(V2_EMAIL, V2_PASS, 'Victim Two')).status, 201);
+  assert.equal((await attacker.login(V2_EMAIL, V2_PASS)).status, 200, 'email+IP lock must not cover another email');
+
+  // 同 IP 跨邮箱继续失败 10 次（累计 20 次）：不存在的邮箱也统一返回 401 且写审计。
+  for (let i = 0; i < 10; i++) {
+    const r = await attacker.login(`nobody-${i}@example.test`, wrong);
+    assert.equal(r.status, 401, `跨邮箱第 ${i + 1} 次失败应 401`);
+    assert.equal(r.data.message, '邮箱或密码不对');
+  }
+
+  // 第 21 次：IP 维度已累计 20 次失败，即使邮箱和密码都正确也 429，并带 Retry-After。
+  const ipLocked = await attacker.login(V2_EMAIL, V2_PASS);
+  assert.equal(ipLocked.status, 429, 'an IP with 20 failures must be throttled even with correct password');
+  assert.equal(ipLocked.data.message, '登录尝试太频繁了，请稍后再试');
+  assert.ok(Number(ipLocked.headers.get('retry-after')) > 0, 'IP lock should carry Retry-After');
+
+  // 错密码逐次写审计：victim 10 条 + 跨邮箱 10 条；429 的锁定尝试不写入 login_failed。
+  const db = new DatabaseSync(srv.dbFile);
+  const victimFails = db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'auth.login_failed' AND detail = ?").get(V_EMAIL).c;
+  const otherFails = db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'auth.login_failed' AND detail LIKE 'nobody-%@example.test'").get().c;
+  const totalFails = db.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'auth.login_failed'").get().c;
+  db.close();
+  assert.equal(victimFails, 10, 'each wrong password attempt for the victim must be audited');
+  assert.equal(otherFails, 10, 'cross-email failures must be audited');
+  assert.equal(totalFails, 20, '429 lock responses must not be recorded as failed password attempts');
+
+  // 兼容保留原有按 IP 的 auth 请求令牌桶（30 次/10 分钟，注册与登录共用）。
+  // 用非法 JSON 快速占满 30 次（不触发密码校验，也不会进入失败桶），第 31 次 429。
+  const bucketIp = '203.0.113.60';
+  const rawLogin = (ip, body) => fetch(srv.base + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-forwarded-for': ip },
+    body,
+  });
+  for (let i = 0; i < 30; i++) {
+    assert.equal((await rawLogin(bucketIp, '{')).status, 400, `第 ${i + 1} 次非法登录请求应 400`);
+  }
+  const bucketBlocked = await rawLogin(bucketIp, '{');
+  assert.equal(bucketBlocked.status, 429);
+  assert.match(bucketBlocked.headers.get('retry-after') || '', /^\d+$/);
+  assert.equal((await bucketBlocked.json()).message, '登录尝试太频繁了，请稍后再试');
+  // 令牌桶按 IP 独立：另一个 IP 仍可正常登录。
+  assert.equal((await new Client('healthy', '203.0.113.61', srv.base).login(V_EMAIL, V_PASS)).status, 200);
+});
+
+test('P8 移除示例衣橱：只删 isSample 单品，级联清掉包含示例的搭配/排期/穿着记录，保留非示例实物', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0' });
+  t.after(() => srv.close());
+  const c = new Client('samples', '198.51.100.190', srv.base);
+  assert.equal((await c.register('samples@example.test', 'Alpha-pass-123', 'Samples')).status, 201);
+
+  const mk = (id, extra = {}) => ({
+    id, name: '单品' + id, category: 'top', color: '白色', warmth: 2, occasions: ['日常'], note: '', photo: '',
+    createdAt: Date.now(), ...extra,
+  });
+  // 载入 2 件示例单品（isSample:true），并添加 2 件自建实物（isSample:false）。
+  const added = await c.request('POST', '/api/items/sample', {
+    items: [mk('sample-1', { isSample: true, code: 1 }), mk('sample-2', { isSample: true, code: 2 })],
+  });
+  assert.equal(added.status, 200);
+  assert.equal(added.data.added, 2);
+  assert.equal((await c.request('POST', '/api/items', { item: mk('real-1', { isSample: false, code: 101, name: '自建白T' }) })).status, 201);
+  assert.equal((await c.request('POST', '/api/items', { item: mk('real-2', { isSample: false, code: 102, name: '自建黑裤', category: 'bottom', color: '黑色' }) })).status, 201);
+
+  // 同时造出「含示例单品的搭配」与「纯自建搭配」。
+  const outfit = (id, itemIds, createdAt) => ({ id, itemIds, temp: 18, scene: '日常', createdAt, wornDates: [], signature: itemIds.join('|') });
+  assert.equal((await c.request('POST', '/api/outfits', { outfit: outfit('out-sample-real', ['sample-1', 'real-1'], Date.now()) })).status, 201);
+  assert.equal((await c.request('POST', '/api/outfits', { outfit: outfit('out-sample-only', ['sample-1', 'sample-2'], Date.now() + 1) })).status, 201);
+  assert.equal((await c.request('POST', '/api/outfits', { outfit: outfit('out-real', ['real-1', 'real-2'], Date.now() + 2) })).status, 201);
+
+  // 穿着记录：两套含示例单品的搭配和纯自建搭配都穿过。
+  assert.equal((await c.request('POST', '/api/outfits/out-sample-real/wear', { date: '2026-12-20' })).status, 200);
+  assert.equal((await c.request('POST', '/api/outfits/out-sample-only/wear', { date: '2026-12-21' })).status, 200);
+  assert.equal((await c.request('POST', '/api/outfits/out-real/wear', { date: '2026-12-22' })).status, 200);
+  // 排期：一套含示例、一套纯自建。
+  assert.equal((await c.request('POST', '/api/calendar', { date: '2026-12-23', outfitId: 'out-sample-real' })).status, 200);
+  assert.equal((await c.request('POST', '/api/calendar', { date: '2026-12-24', outfitId: 'out-real' })).status, 200);
+
+  const before = (await c.request('GET', '/api/state')).data;
+  assert.equal(before.items.length, 4);
+  assert.equal(before.outfits.length, 3);
+  assert.equal(before.meta.wearLog.length, 3);
+  assert.equal(before.meta.calendarPlan.length, 2);
+
+  // 未登录 401；登录但缺 CSRF 403；都不能改动 state。
+  assert.equal((await fetch(srv.base + '/api/items/remove-samples', { method: 'POST' })).status, 401);
+  assert.equal((await c.request('POST', '/api/items/remove-samples', {}, { csrf: false })).status, 403);
+  assert.equal((await c.request('GET', '/api/state')).data.items.length, 4, 'rejected requests must not change state');
+
+  const r = await c.request('POST', '/api/items/remove-samples', {});
+  assert.equal(r.status, 200);
+  assert.equal(r.data.removed, 2, 'removed should be the number of sample items');
+  assert.equal(r.data.outfitsRemoved, 2, 'outfits containing sample items should be removed');
+  const st = r.data.state;
+  assert.deepEqual(st.items.map((x) => x.id).sort(), ['real-1', 'real-2'], 'only sample items removed; real items kept');
+  assert.ok(st.items.every((x) => !x.isSample), 'no sample items left');
+  assert.deepEqual(st.items.map((x) => x.code).sort((a, b) => a - b), [101, 102], 'real item codes must be untouched');
+  assert.equal(st.items.find((x) => x.id === 'real-1').name, '自建白T');
+  assert.deepEqual(st.outfits.map((x) => x.id), ['out-real'], 'outfits referencing sample items must be removed whole; real outfit kept');
+  assert.deepEqual(st.meta.calendarPlan, [{ date: '2026-12-24', outfitId: 'out-real' }], 'plans for removed outfits cleaned; real plan kept');
+  assert.equal(st.meta.wearLog.length, 1, 'wear logs for removed outfits cleaned');
+  assert.equal(st.meta.wearLog[0].outfitId, 'out-real');
+  assert.equal(st.meta.wearLog[0].date, '2026-12-22');
+  assert.deepEqual(st.meta.wearLog[0].itemIds, ['real-1', 'real-2']);
+
+  // 响应里的 state 与重新读取的一致；state.version 只 +1，说明只写了一次 state。
+  const after = (await c.request('GET', '/api/state')).data;
+  assert.deepEqual({ items: after.items, outfits: after.outfits, meta: after.meta }, { items: st.items, outfits: st.outfits, meta: st.meta });
+  assert.equal(after.version, before.version + 1, 'remove-samples should write state exactly once');
+
+  // 审计：只写一条 items.sample_remove，detail 记录移除件数与搭配数。
+  const audits = (await c.request('GET', '/api/security/audit')).data.audits;
+  const removedAudits = audits.filter((a) => a.action === 'items.sample_remove');
+  assert.equal(removedAudits.length, 1);
+  assert.match(removedAudits[0].detail, /移除 2 件示例单品/);
+  assert.match(removedAudits[0].detail, /2 套搭配/);
 });

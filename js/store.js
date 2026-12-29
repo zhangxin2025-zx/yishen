@@ -76,6 +76,7 @@ export const getState = (version = '') =>
   });
 export const saveItem = async (item) => (await apiRequest('/api/items', { method: 'POST', body: { item } })).item;
 export const addSampleItems = (items) => apiRequest('/api/items/sample', { method: 'POST', body: { items } });
+export const removeSampleItems = () => apiRequest('/api/items/remove-samples', { method: 'POST', body: {} });
 export const deleteItem = async (id) => (await apiRequest(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE' })).state;
 export const saveOutfit = async (outfit) => (await apiRequest('/api/outfits', { method: 'POST', body: { outfit } })).outfit;
 export const wearOutfit = (id, date) => apiRequest(`/api/outfits/${encodeURIComponent(id)}/wear`, { method: 'POST', body: { date } });

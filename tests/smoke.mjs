@@ -1,5 +1,6 @@
-// v0.2 端到端冒烟：注册 → 示例衣橱 → 搭一套 → 存图鉴/穿 → 衣橱添加 → 设置 → 管理后台 → 退出/登录 → B 账号隔离。
-// 运行前要先起好 v0.2 的 server.mjs，并设置 BASE_URL（默认 http://127.0.0.1:5173/）。
+// 端到端冒烟：注册 → 示例衣橱 → 搭一套 → 存图鉴/穿 → 衣橱添加 → 设置 → 退出/登录 → B 账号隔离。
+// 运行前要先起好 server.mjs，并设置 BASE_URL（默认 http://127.0.0.1:5173/）。
+// 管理后台部分只有当前账号是管理员时才会执行：用 YISHEN_ADMIN_EMAIL 指定和 SMOKE_EMAIL 相同的邮箱后启动服务。
 import fs from 'node:fs';
 import { launchChrome, sleep, assert } from './cdp.mjs';
 
@@ -100,10 +101,15 @@ try {
   await click('[data-action="save-profile"]');
   await c.waitFor('document.querySelector("#settingsName").value === "张欣"', { timeout: 15000 });
 
-  await c.evaluate('location.hash = "#/admin"');
-  await c.waitFor('!!document.querySelector(".admin-stats")', { timeout: 15000 });
-  assert((await text()).includes(EMAIL), 'admin overview lists user email');
-  await shot('11-admin');
+  const smokeIsAdmin = await c.evaluate('fetch("/api/auth/me").then(r => r.json()).then(j => j.user.role === "admin")');
+  if (smokeIsAdmin) {
+    await c.evaluate('location.hash = "#/admin"');
+    await c.waitFor('!!document.querySelector(".admin-stats")', { timeout: 15000 });
+    assert((await text()).includes(EMAIL), 'admin overview lists user email');
+    await shot('11-admin');
+  } else {
+    console.log('SMOKE: 当前账号是普通用户，跳过管理后台视图（用 YISHEN_ADMIN_EMAIL 指定 SMOKE_EMAIL 可覆盖）');
+  }
   await c.evaluate('location.hash = "#/settings"');
   await c.waitFor(`!!document.querySelector('[data-action="logout"]')`);
   await click('[data-action="logout"]');

@@ -1,10 +1,10 @@
-// 一身 · 电子衣橱 PWA —— v0.6 账号版（审计修复）
+// 一身 · 电子衣橱 PWA —— v0.7 账号版（第二轮审计修复）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
   ApiError, setCsrfToken, getCsrfToken, onUnauthorized,
   getMe, login, register, logout,
-  getState, saveItem, addSampleItems, deleteItem as deleteItemApi,
+  getState, saveItem, addSampleItems, removeSampleItems, deleteItem as deleteItemApi,
   saveOutfit, wearOutfit as wearOutfitApi, setCalendarPlan, deleteOutfit as deleteOutfitApi,
   patchMeta, importData, clearData,
   updateProfile, changePassword, listSessions, revokeSession, revokeOtherSessions,
@@ -14,7 +14,6 @@ import {
 import {
   CATS, CAT_LABEL, WARMTHS, WARMTH_LABEL, COLORS, SCENES, DEFAULT_TEMP,
   clamp, tempPlan, weatherLabel, recommend, outfitSignature, describeOutfit,
-  LIFE_TIPS, tipForDay,
 } from './js/logic.js';
 import { makeSampleItems } from './js/sample.js';
 import { icon } from './js/icons.js';
@@ -64,7 +63,6 @@ const state = {
     requirement: '',
     search: '',
     catFilter: 'all',
-    tipOffset: 0,
     screen: null, // result | item | saved | swap
     result: null,
     edit: null,
@@ -73,12 +71,14 @@ const state = {
     swap: null,
     cityDraft: '',
     loadingWeather: false,
+    modal: null,
   },
 };
 const aiEnriching = new Set();
 let sampleBusy = false;
 let avatarView = null;
 let avatarImportSeq = 0;
+let modalReturnFocus = null;
 
 /* ---------- 小工具 ---------- */
 
@@ -144,6 +144,11 @@ function itemsByIds(ids) {
   return (ids || []).map((id) => state.items.find((it) => it.id === id)).filter(Boolean);
 }
 
+function sampleCounts() {
+  const sample = state.items.filter((it) => it.isSample).length;
+  return { sample, real: state.items.length - sample };
+}
+
 function toast(message) {
   let el = document.querySelector('.toast');
   if (!el) {
@@ -158,8 +163,125 @@ function toast(message) {
   toast._timer = setTimeout(() => el.classList.remove('show'), 2400);
 }
 
+/* ---------- 站内确认弹层 ---------- */
+
+function rememberModalFocus() {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement) || !el.dataset) return null;
+  return { action: el.dataset.action || '', id: el.dataset.id || '', cat: el.dataset.cat || '' };
+}
+
+function restoreModalFocus() {
+  const saved = modalReturnFocus;
+  modalReturnFocus = null;
+  if (!saved?.action) return;
+  const escAttr = (v) => String(v).replace(/["\\]/g, '\\$&');
+  const sel = `[data-action="${escAttr(saved.action)}"]${saved.id ? `[data-id="${escAttr(saved.id)}"]` : ''}${saved.cat ? `[data-cat="${escAttr(saved.cat)}"]` : ''}`;
+  const el = document.querySelector(sel);
+  if (el instanceof HTMLElement && !el.disabled) el.focus({ preventScroll: true });
+}
+
+function focusModal() {
+  requestAnimationFrame(() => {
+    const input = document.getElementById('modalPassword');
+    if (input instanceof HTMLElement && !input.disabled) { input.focus(); return; }
+    const confirmBtn = document.querySelector('.modal [data-action="modal-confirm"]');
+    if (confirmBtn instanceof HTMLElement && !confirmBtn.disabled) confirmBtn.focus();
+  });
+}
+
+function openModal({ title, body, confirmLabel = '确认', cancelLabel = '取消', danger = false, password = false, passwordLabel = '当前密码', passwordPlaceholder = '', onSubmit }) {
+  modalReturnFocus = rememberModalFocus();
+  state.ui.modal = {
+    title,
+    body,
+    confirmLabel,
+    cancelLabel,
+    danger,
+    password,
+    passwordLabel,
+    passwordPlaceholder,
+    onSubmit,
+    value: '',
+    error: '',
+    busy: false,
+  };
+  render();
+  focusModal();
+}
+
+function closeModal({ restoreFocus = true } = {}) {
+  if (!state.ui.modal) return;
+  state.ui.modal = null;
+  render();
+  if (restoreFocus) restoreModalFocus();
+}
+
+async function confirmModal() {
+  const m = state.ui.modal;
+  if (!m || m.busy) return;
+  if (m.password) {
+    const input = document.getElementById('modalPassword');
+    if (input instanceof HTMLInputElement) m.value = input.value;
+    if (!m.value) {
+      m.error = '请输入当前密码';
+      render();
+      focusModal();
+      return;
+    }
+  }
+  m.busy = true;
+  m.error = '';
+  render();
+  focusModal();
+  try {
+    const result = await m.onSubmit?.(m.value);
+    if (result === false) {
+      m.busy = false;
+      render();
+      focusModal();
+      return;
+    }
+    state.ui.modal = null;
+    render();
+    restoreModalFocus();
+  } catch (err) {
+    console.error(err);
+    m.busy = false;
+    m.error = err instanceof ApiError ? err.message : (err?.message || '操作没成功，再试一次');
+    render();
+    focusModal();
+  }
+}
+
+function renderModal() {
+  const m = state.ui.modal;
+  if (!m) return '';
+  return `<div class="modal-backdrop" data-action="modal-backdrop">
+    <section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalBody">
+      <h3 id="modalTitle">${esc(m.title)}</h3>
+      <p class="modal-body" id="modalBody">${esc(m.body)}</p>
+      ${m.password ? `<label class="field-label" for="modalPassword">${esc(m.passwordLabel)}
+        <input id="modalPassword" class="text-input" type="password" autocomplete="current-password" placeholder="${esc(m.passwordPlaceholder)}" value="${esc(m.value)}" ${m.busy ? 'disabled' : ''}>
+      </label>` : ''}
+      ${m.error ? `<p class="form-error" role="alert">${esc(m.error)}</p>` : ''}
+      <div class="modal-actions">
+        <button type="button" class="btn btn-outline" data-action="modal-cancel" ${m.busy ? 'disabled' : ''}>${esc(m.cancelLabel)}</button>
+        <button type="button" class="btn ${m.danger ? 'btn-danger' : 'btn-primary'}" data-action="modal-confirm" ${m.busy ? 'disabled' : ''}>${m.busy ? '处理中…' : esc(m.confirmLabel)}</button>
+      </div>
+    </section>
+  </div>`;
+}
+
+function looksIdFromHash() {
+  const m = /^#\/looks\/([^/?#]+)\/?$/.exec(location.hash || '');
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch { return ''; }
+}
+
 function routeFromHash() {
   const h = (location.hash || '').replace(/^#\/?/, '') || 'today';
+  if (h === 'looks' || h.startsWith('looks/')) return 'looks';
   return ROUTES.includes(h) ? h : 'today';
 }
 
@@ -206,13 +328,13 @@ function clearStateCache() {
 // 把服务端 state 里的展示相关设置同步到界面；silent 时不重置用户正在看的页面。
 function hydrateUiFromState({ reset = false } = {}) {
   const w = state.meta.weather;
-  state.ui.temp = w && w.temp != null && Number.isFinite(Number(w.temp))
-    ? Math.round(w.temp)
+  const feel = feelsLikeTemp(w);
+  state.ui.temp = feel != null
+    ? feel
     : Number.isFinite(Number(state.meta.lastTemp))
       ? Number(state.meta.lastTemp)
       : DEFAULT_TEMP;
   state.ui.scene = state.meta.lastScene ?? '日常';
-  state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
   state.ui.cityDraft = w?.city || '';
   state.ui.renderModel = recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL;
   if (reset) {
@@ -225,6 +347,16 @@ function hydrateUiFromState({ reset = false } = {}) {
     state.ui.calendarWeek = dateKey(weekStartDate());
     state.ui.calendarPickDate = '';
   }
+}
+
+// 穿衣服更看重“体感”。有风/湿冷时取实际与体感里较低的那个，并向下取整到滑杆的整数档。
+function feelsLikeTemp(w) {
+  const actual = Number(w?.temp);
+  const apparent = Number(w?.apparent);
+  if (Number.isFinite(actual) && Number.isFinite(apparent)) return Math.round(Math.min(actual, apparent));
+  if (Number.isFinite(apparent)) return Math.round(apparent);
+  if (Number.isFinite(actual)) return Math.round(actual);
+  return null;
 }
 
 function dropAuth() {
@@ -250,6 +382,7 @@ function dropAuth() {
   state.ui.calendarPickDate = '';
   state.ui.aiBusy = '';
   state.ui.aiStatus = null;
+  state.ui.modal = null;
   state.ui.avatar = { selection: {}, slot: 'top', transforms: {} };
   state.ui.renderModel = DEFAULT_VIRTUAL_MODEL;
   state.ui.authBusy = false;
@@ -379,7 +512,21 @@ function render(opts = {}) {
   const oldScreen = document.querySelector('.screen');
   const oldScreenTop = oldScreen ? oldScreen.scrollTop : 0;
 
-  document.documentElement.classList.toggle('locked', !!state.ui.screen);
+  const hasModal = !!state.ui.modal;
+  document.documentElement.classList.toggle('locked', !!(state.ui.screen || hasModal));
+
+  // 图鉴详情用独立地址 #/looks/<id>，刷新或直接打开都能回到同一套。
+  if (state.route === 'looks') {
+    const id = looksIdFromHash();
+    if (id && state.outfits.some((o) => o.id === id)) {
+      state.ui.outfitView = id;
+      state.ui.screen = 'saved';
+    } else if (id || state.ui.screen === 'saved') {
+      state.ui.outfitView = null;
+      state.ui.screen = null;
+    }
+    document.documentElement.classList.toggle('locked', !!(state.ui.screen || hasModal));
+  }
 
   let html = '';
   if (state.route === 'today') html = renderToday();
@@ -395,7 +542,7 @@ function render(opts = {}) {
   const netBanner = state.ui.offline
     ? `<div class="net-banner" role="status"><span>${state.ui.syncing ? '正在重新连接…' : '网络较慢，当前显示上次同步的数据'}</span><button type="button" class="net-retry" data-action="retry-sync" ${state.ui.syncing ? 'disabled' : ''}>${state.ui.syncing ? '稍等' : '重试'}</button></div>`
     : '';
-  app.innerHTML = `<main class="page">${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}`;
+  app.innerHTML = `<main class="page">${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}${hasModal ? renderModal() : ''}`;
 
   window.scrollTo(0, opts.resetScroll ? 0 : winY);
   const newScreen = document.querySelector('.screen');
@@ -459,7 +606,6 @@ function renderAuth() {
           <label class="field-label">密码
             <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}" placeholder="${mode === 'register' ? '至少 8 位，含字母和数字' : '输入密码'}">
           </label>
-          ${mode === 'register' ? '<p class="hint">第一个注册的账号会成为管理员。</p>' : ''}
           ${state.ui.authError ? `<p class="form-error" role="alert">${esc(state.ui.authError)}</p>` : ''}
           <button type="submit" class="btn btn-primary btn-block btn-lg" ${busy ? 'disabled' : ''}>${busy ? '请稍等…' : mode === 'register' ? '创建账号' : '登录'}</button>
         </form>
@@ -567,7 +713,7 @@ function renderSettings() {
       <div class="card-top"><span class="kicker">${icon('sparkle', 15)} AI 模型</span><span class="role-pill">${state.ui.aiStatus && !state.ui.aiStatus.official && state.ui.aiStatus.ready ? '我的' : state.ui.aiStatus?.tokenPlan ? '套餐' : '官方'}</span></div>
       ${state.ui.aiStatus
         ? (state.ui.aiStatus.ready
-          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>${state.ui.aiStatus.official ? `今日还剩 <b>${state.ui.aiStatus.remaining}</b> / ${state.ui.aiStatus.limit} 次${state.ui.aiStatus.tokenPlan ? '（应用内每日上限，套餐用量以百炼控制台为准）。' : '，所有账号都能用，不用自己填 Key。'}` : '使用你自己的 Key，不占官方每日额度。'}</p>`
+          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>${state.ui.aiStatus.official ? `今天还能用 <b>${state.ui.aiStatus.remaining}</b> 次（识别、抠图、AI 上身共用；${state.ui.aiStatus.tokenPlan ? '套餐总量以百炼控制台为准' : '所有账号都能用，不用自己填 Key'}）。` : '使用你自己的 Key，不占官方每日额度。'}</p>`
           : '<p class="hint">AI 模型还没有配置。添加单品时手动选类别、颜色和厚薄就能保存；也可以展开下方，填自己的模型。</p>')
         : '<p class="hint">正在加载…</p>'}
       ${state.ui.myAiConfig && state.ui.myAiConfig.configured
@@ -694,7 +840,6 @@ function renderAdmin() {
 
 function renderToday() {
   const hasItems = state.items.length > 0;
-  const tip = tipForDay(state.ui.tipOffset);
   return `
     <header class="hero">
       <div class="hero-row">
@@ -708,7 +853,6 @@ function renderToday() {
     ${hasItems ? renderTempCard() : renderStarter()}
     ${hasItems ? renderPlanCard() : ''}
     ${hasItems ? renderQuickStats() : ''}
-    ${hasItems ? renderLifeTip(tip) : ''}
   `;
 }
 
@@ -729,12 +873,12 @@ function todayWornBanner() {
 function renderTempCard() {
   const w = state.meta.weather;
   const chip = w
-    ? `<button type="button" class="weather-chip" data-action="use-weather" title="点一下用实际气温 · ${weatherLabel(w.code)}">${icon('cloud', 15)} ${esc(w.city)} 实际 ${Math.round(w.temp)}℃ · 体感 ${Math.round(w.apparent)}℃</button>`
+    ? `<button type="button" class="weather-chip" data-action="use-weather" title="点一下按体感温度 · ${weatherLabel(w.code)}">${icon('cloud', 15)} ${esc(w.city)} 体感 ${Math.round(w.apparent)}℃ · 实际 ${Math.round(w.temp)}℃</button>`
     : `<a class="weather-chip plain" href="#/me">去「我的」设城市 →</a>`;
   return `
     <section class="card temp-card">
       <div class="card-top">
-        <span class="kicker">${icon('thermometer', 15)} 出门温度</span>
+        <span class="kicker">${icon('thermometer', 15)} 温度</span>
         ${chip}
       </div>
       <div class="temp-display"><span id="tempNum">${state.ui.temp}</span><span class="deg">℃</span></div>
@@ -789,16 +933,6 @@ function renderQuickStats() {
       <a href="#/looks" class="stat"><strong>${state.outfits.length}</strong><span>套图鉴</span></a>
       <a href="#/calendar" class="stat"><strong>${days}</strong><span>天穿过</span></a>
     </div>`;
-}
-
-function renderLifeTip(tip) {
-  return `
-    <article class="life-tip">
-      <div class="life-tip-top"><span class="kicker">今日生活小签</span><span class="life-tag">${esc(tip.tag)}</span></div>
-      <h3>${esc(tip.title)}</h3>
-      <p>${esc(tip.body)}</p>
-      <div class="life-tip-foot"><span>${esc(tip.source)}</span><button type="button" class="link-btn" data-action="next-tip">换一条 ${icon('refresh', 13)}</button></div>
-    </article>`;
 }
 
 /* ---------- 穿搭日历 ---------- */
@@ -1049,6 +1183,7 @@ function renderCloset() {
 
   const counts = { all: state.items.length };
   for (const c of CATS) counts[c.id] = state.items.filter((i) => i.category === c.id).length;
+  const sc = sampleCounts();
   const chip = (id, label) =>
     `<button type="button" class="chip ${state.ui.catFilter === id ? 'is-active' : ''}" data-action="cat-filter" data-cat="${id}">${label} <span class="chip-count">${counts[id]}</span></button>`;
 
@@ -1062,8 +1197,12 @@ function renderCloset() {
         </div>
       </div>
       <h1>我的衣橱</h1>
-      <p class="page-sub">已录入 <b>${state.items.length}</b> 件，想到一件加一件。</p>
+      <p class="page-sub">已录入 <b>${state.items.length}</b> 件${sc.sample ? `（其中示例 ${sc.sample} 件、你自己的 ${sc.real} 件）` : ''}，想到一件加一件。</p>
     </header>
+    ${sc.sample ? `<div class="sample-banner" role="status">
+      ${icon('sparkle', 16)}<span>这 ${sc.sample} 件是示例单品${sc.real ? `，另有 ${sc.real} 件是你自己的实物` : ''}，会一起参与推荐和统计。</span>
+      <button type="button" class="text-btn danger" data-action="remove-samples">移除全部示例</button>
+    </div>` : ''}
     <div class="closet-tools">
       <div class="search-wrap">
         ${icon('search', 18)}
@@ -1118,7 +1257,7 @@ function renderEditor() {
   const e = state.ui.edit;
   if (!e) return '';
   const aiReady = aiAvailable();
-  const quotaSuffix = aiReady && state.ui.aiStatus?.official ? ` · 今日还剩 ${state.ui.aiStatus.remaining} 次` : '';
+  const quotaSuffix = aiReady && state.ui.aiStatus?.official ? ` · 今天还能用 ${state.ui.aiStatus.remaining} 次` : '';
   let aiHint = '';
   if (e.photo) {
     if (state.ui.aiBusy === 'cutout') aiHint = '正在抠图，大约要等几十秒…';
@@ -1844,11 +1983,13 @@ function renderLookItem(it) {
   return `<div class="look-item">
     <div class="look-photo">
       ${it.photo ? `<img src="${esc(it.photo)}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}
-      <button type="button" class="swap-dot" data-action="swap" data-id="${esc(it.id)}">${icon('swap', 13)} 换</button>
     </div>
     <div class="look-info">
-      <div class="look-name">${esc(it.name)}</div>
-      <div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div>
+      <div class="look-info-text">
+        <div class="look-name">${esc(it.name)}</div>
+        <div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div>
+      </div>
+      <button type="button" class="swap-dot" data-action="swap" data-id="${esc(it.id)}">${icon('swap', 13)} 换</button>
     </div>
   </div>`;
 }
@@ -1882,7 +2023,7 @@ function renderResult() {
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-result">${icon('check', 18)} 今天就穿这套</button>
         <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 去试衣间试穿这套</button>
         ${aiAvailable() ? `<button type="button" class="btn btn-primary btn-block" data-action="open-tryon">${icon('sparkle', 18)} 生成真人上身图</button>` : ''}
-        <p class="tiny-note center">不喜欢某一件？点图片上的「换」。</p>
+        <p class="tiny-note center">不喜欢某一件？点它旁边的「换」。</p>
       </div>
     </section>`;
 }
@@ -1983,7 +2124,7 @@ function renderTryon() {
   const recommended = recommendedModelForProfile(state.meta.bodyProfile);
   const quotaText = ai && ai.official === false && ai.ownConfigured
     ? '当前使用我的模型，不占官方额度'
-    : (ai?.tokenPlan ? `今日应用额度还剩 ${ai?.remaining ?? '—'} 次（套餐用量以百炼控制台为准）` : `今日官方额度还剩 ${ai?.remaining ?? '—'} 次`);
+    : `今天还能用 ${ai?.remaining ?? '—'} 次（每人每天独立额度）`;
   return `
     <section class="screen" role="dialog" aria-modal="true" aria-label="AI 真人上身图">
       <header class="screen-top">
@@ -2001,9 +2142,10 @@ function renderTryon() {
           </button>`).join('')}
           <button type="button" class="tryon-model tryon-model-own ${own ? 'is-active' : ''}" data-action="tryon-model" data-model="own" aria-pressed="${own}">
             <span class="tryon-model-photo">${t.person ? `<img src="${esc(t.person)}" alt="我的照片">` : icon('user', 30)}</span>
-            <b>用我的照片</b><small>${t.person ? '已选择' : '上传全身照'}</small>
+            <b>用我的照片</b><small>${t.person ? '已选择 · 人物会重绘' : '人物会重绘，不保证像本人'}</small>
           </button>
         </div>
+        <p class="hint tryon-identity-note">「用我的照片」会按照片重新生成一个人物，衣服是示意，脸和细节可能和本人有差异；目前还做不到保留原脸。</p>
         ${own
           ? (t.person
             ? `<div class="tryon-person"><img src="${esc(t.person)}" alt="你的人像"><label class="btn btn-outline btn-sm">换一张照片<input id="tryonPhoto" type="file" accept="image/*" hidden></label></div>`
@@ -2017,6 +2159,7 @@ function renderTryon() {
                <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" data-force="1" ${t.busy ? 'disabled' : ''}>${t.busy ? 'AI 正在生成…' : '换一张'}</button>
              </div>`
           : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? 'AI 正在生成，可能要几十秒…' : '生成真人上身图'}</button>`}
+        ${own && t.result ? '<p class="tiny-note center tryon-identity-note">这张是按你的照片重绘的示意，人物可能和本人有差异。</p>' : ''}
         ${t.busy ? '<p class="hint center">正在生成，别离开这个页面…</p>' : ''}
         <p class="tryon-privacy">${own ? '你的照片只用于本次生成，不会保存在衣橱数据里；生成时会发送给 AI 模型服务。' : '虚拟模特由 AI 生成，仅作穿搭参考；同一套搭配同一个模特会复用缓存，不重复扣额度。'}</p>
         <p class="tiny-note center">${quotaText}</p>
@@ -2516,15 +2659,22 @@ async function saveBodyProfile() {
   else toast(rec ? `已保存；更接近的参考是${getVirtualModel(rec).name}` : '已保存');
 }
 
-async function clearBodyProfile() {
-  if (!confirm('清除身材档案？虚拟模特会回到默认，已保存的身高和体型信息会删掉。')) return;
-  const r = await patchMeta('bodyProfile', {});
-  state.meta.bodyProfile = r?.bodyProfile || {};
-  state.ui.renderModel = DEFAULT_VIRTUAL_MODEL;
-  state.ui.bodyDraft = null;
-  state.ui.screen = null;
-  render();
-  toast('身材档案已清除');
+function clearBodyProfile() {
+  openModal({
+    title: '清除身材档案？',
+    body: '虚拟模特会回到默认，已保存的身高、体型和版型偏好会删掉；衣橱和图鉴不受影响。',
+    confirmLabel: '清除档案',
+    danger: true,
+    onSubmit: async () => {
+      const r = await patchMeta('bodyProfile', {});
+      state.meta.bodyProfile = r?.bodyProfile || {};
+      state.ui.renderModel = DEFAULT_VIRTUAL_MODEL;
+      state.ui.bodyDraft = null;
+      state.ui.screen = null;
+      toast('身材档案已清除');
+      return true;
+    },
+  });
 }
 
 /* ---------- 我的 ---------- */
@@ -2536,6 +2686,7 @@ function renderMe() {
   const hasBp = hasBodyProfile(bp);
   const recModel = recommendedModelForProfile(bp) ? getVirtualModel(recommendedModelForProfile(bp)) : null;
   const fitLabel = BODY_FITS.find((f) => f.id === bp.fit)?.label || '';
+  const sc = sampleCounts();
   return `
     <header class="page-head">
       <p class="kicker">JUST FOR ME</p>
@@ -2570,8 +2721,8 @@ function renderMe() {
         <button type="button" class="btn btn-primary btn-sm" data-action="fetch-weather" ${state.ui.loadingWeather ? 'disabled' : ''}>${state.ui.loadingWeather ? '获取中…' : '获取天气'}</button>
       </div>
       <p class="hint">${w
-        ? `实际 ${esc(w.city)}：${Math.round(w.temp)}℃，体感 ${Math.round(w.apparent)}℃ · ${weatherLabel(w.code)} · ${timeAgo(w.fetchedAt)}更新`
-        : '设置城市后，可以把今天的实际气温一键带进「今天穿什么」，体感温度会单独显示。'}</p>
+        ? `实际 ${esc(w.city)}：${Math.round(w.temp)}℃，体感 ${Math.round(w.apparent)}℃ · ${weatherLabel(w.code)} · ${timeAgo(w.fetchedAt)}更新。推荐默认按体感（取实际与体感里较低的值）。`
+        : '设置城市后，可以把今天的体感温度一键带进「今天穿什么」；实际气温会单独说明。'}</p>
     </section>
 
     <section class="card me-card">
@@ -2581,19 +2732,20 @@ function renderMe() {
         <div><strong>${state.outfits.length}</strong><span>套图鉴</span></div>
         <div><strong>${days}</strong><span>天穿过</span></div>
       </div>
+      ${sc.sample ? `<p class="tiny-note me-sample-note">其中示例单品 <b>${sc.sample}</b> 件，你自己的实物 <b>${sc.real}</b> 件；示例会参与推荐和统计。</p>` : ''}
       <div class="me-actions">
         <button type="button" class="menu-row" data-action="export-data">${icon('download', 18)}<span>导出备份</span>${icon('chevron-right', 16)}</button>
         <button type="button" class="menu-row" data-action="import-data">${icon('upload', 18)}<span>导入备份</span>${icon('chevron-right', 16)}</button>
         <button type="button" class="menu-row" data-action="load-sample">${icon('sparkle', 18)}<span>加入示例衣橱</span>${icon('chevron-right', 16)}</button>
+        ${sc.sample ? `<button type="button" class="menu-row danger" data-action="remove-samples">${icon('trash', 18)}<span>移除全部示例（${sc.sample} 件）</span>${icon('chevron-right', 16)}</button>` : ''}
         <button type="button" class="menu-row danger" data-action="clear-data">${icon('trash', 18)}<span>清空所有数据</span>${icon('chevron-right', 16)}</button>
       </div>
       <input id="importFile" type="file" accept=".json,application/json" hidden>
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.6</span></p>
+      <p class="about-title">一身 <span>v0.7</span></p>
       <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
-      <p class="tiny-note">下一步：今天吃什么 · 今晚怎么睡 · 生活小百科</p>
     </section>
 
     <p class="page-foot">衣服是穿给自己的。</p>`;
@@ -2605,6 +2757,10 @@ document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const action = el.dataset.action;
+  if (action === 'modal-backdrop') {
+    if (e.target === el && !state.ui.modal?.busy) closeModal();
+    return;
+  }
   if (action === 'swap-back' || action === 'close-screen') e.preventDefault();
   Promise.resolve(handleAction(action, el)).catch((err) => {
     console.error(err);
@@ -2716,6 +2872,36 @@ document.addEventListener('input', (e) => {
   } else if (t.id === 'bodyHeight' && state.ui.bodyDraft) {
     state.ui.bodyDraft.height = t.value;
     updateBodyProfilePreview();
+  } else if (t.id === 'modalPassword' && state.ui.modal) {
+    state.ui.modal.value = t.value;
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (!state.ui.modal) return;
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    if (!state.ui.modal.busy) closeModal();
+    return;
+  }
+  if (e.key === 'Enter' && e.target?.id === 'modalPassword') {
+    e.preventDefault();
+    void confirmModal();
+    return;
+  }
+  if (e.key !== 'Tab') return;
+  const box = document.querySelector('.modal');
+  if (!box) return;
+  const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled])')];
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
   }
 });
 
@@ -2746,6 +2932,7 @@ document.addEventListener('change', (e) => {
 
 window.addEventListener('hashchange', () => {
   state.route = routeFromHash();
+  state.ui.modal = null;
   state.ui.screen = null;
   state.ui.result = null;
   state.ui.edit = null;
@@ -2762,6 +2949,12 @@ window.addEventListener('hashchange', () => {
 
 async function handleAction(action, el) {
   switch (action) {
+    case 'modal-cancel':
+      if (!state.ui.modal?.busy) closeModal();
+      break;
+    case 'modal-confirm':
+      await confirmModal();
+      break;
     case 'auth-mode': {
       const emailEl = document.getElementById('authEmail');
       if (emailEl) state.ui.authLoginEmail = emailEl.value.trim();
@@ -2825,15 +3018,23 @@ async function handleAction(action, el) {
       render({ resetScroll: true });
       break;
     case 'delete-account': {
-      const pw = prompt('删除账号会清掉所有衣服、图鉴和登录记录。输入密码确认：');
-      if (!pw) break;
-      if (!confirm('最后确认：删除后不能恢复。')) break;
-      await deleteAccount(pw);
-      dropAuth();
-      toast('账号已删除');
-      location.hash = '#/today';
-      state.route = 'today';
-      render({ resetScroll: true });
+      openModal({
+        title: '删除账号和全部数据？',
+        body: '会清掉你的衣服、图鉴、穿着记录、AI 上身图和登录设备，且不可恢复。请输入当前密码确认。',
+        confirmLabel: '删除账号',
+        danger: true,
+        password: true,
+        passwordLabel: '当前密码',
+        passwordPlaceholder: '输入密码确认删除',
+        onSubmit: async (pw) => {
+          await deleteAccount(pw);
+          dropAuth();
+          toast('账号已删除');
+          location.hash = '#/today';
+          state.route = 'today';
+          return true;
+        },
+      });
       break;
     }
     case 'admin-refresh':
@@ -2858,10 +3059,18 @@ async function handleAction(action, el) {
       const wasDisabled = el.dataset.disabled === '1';
       const u = state.ui.admin?.users.find((x) => x.id === id);
       if (!u) break;
-      if (!confirm(`${wasDisabled ? '恢复' : '停用'} ${u.email} 的账号？`)) break;
-      await setUserDisabled(id, !wasDisabled);
-      toast(wasDisabled ? '已恢复这个账号' : '已停用这个账号');
-      await loadAdminData();
+      openModal({
+        title: `${wasDisabled ? '恢复' : '停用'}这个账号？`,
+        body: `${u.email}${wasDisabled ? ' 可以重新登录并使用衣橱。' : ' 会立刻退出登录，之后无法登录，直到你恢复它。'}`,
+        confirmLabel: wasDisabled ? '恢复账号' : '停用账号',
+        danger: !wasDisabled,
+        onSubmit: async () => {
+          await setUserDisabled(id, !wasDisabled);
+          toast(wasDisabled ? '已恢复这个账号' : '已停用这个账号');
+          await loadAdminData();
+          return true;
+        },
+      });
       break;
     }
     case 'scene':
@@ -2877,22 +3086,20 @@ async function handleAction(action, el) {
     case 'use-weather': {
       const w = state.meta.weather;
       if (!w) break;
-      state.ui.temp = Math.round(w.temp);
+      state.ui.temp = feelsLikeTemp(w) ?? Math.round(w.temp);
       updateTempDisplay();
       void patchMeta('lastTemp', state.ui.temp).catch(() => {});
-      toast(`已用 ${w.city} 的实际气温 ${state.ui.temp}℃（体感 ${Math.round(w.apparent)}℃）`);
+      toast(`已按 ${w.city} 的体感 ${state.ui.temp}℃ 来搭（实际 ${Math.round(w.temp)}℃）`);
       break;
     }
     case 'recommend':
       onRecommend();
       break;
-    case 'next-tip':
-      state.ui.tipOffset = (state.ui.tipOffset + 1) % LIFE_TIPS.length;
-      void patchMeta('tipOffset', state.ui.tipOffset).catch(() => {});
-      render();
-      break;
     case 'load-sample':
       await addSample();
+      break;
+    case 'remove-samples':
+      removeSamples();
       break;
     case 'add-item':
       openEditor(null);
@@ -3130,6 +3337,10 @@ function closeScreen() {
   }
   if (state.ui.screen === 'body') state.ui.bodyDraft = null;
   if (state.ui.screen === 'calendar-pick') state.ui.calendarPickDate = '';
+  // 从独立链接打开的图鉴详情，关闭时把地址收回列表，刷新后不再弹回详情。
+  if (state.ui.screen === 'saved' && state.route === 'looks' && looksIdFromHash()) {
+    history.replaceState(null, '', '#/looks');
+  }
   state.ui.screen = null;
   state.ui.result = null;
   state.ui.edit = null;
@@ -3355,15 +3566,22 @@ async function saveEdit() {
   }
 }
 
-async function deleteEditing() {
+function deleteEditing() {
   const e = state.ui.edit;
   if (!e || !e.id) return;
-  if (!confirm(`删除「${e.name}」？含它的图鉴搭配也会被移除。`)) return;
-  await deleteItem(e.id);
-  state.ui.screen = null;
-  state.ui.edit = null;
-  render();
-  toast('删掉了');
+  openModal({
+    title: `删除「${e.name}」？`,
+    body: '这件单品会从衣橱移除，含它的图鉴搭配、日历排期和穿着记录也会一起清理。',
+    confirmLabel: '删除单品',
+    danger: true,
+    onSubmit: async () => {
+      await deleteItem(e.id);
+      state.ui.screen = null;
+      state.ui.edit = null;
+      toast('删掉了');
+      return true;
+    },
+  });
 }
 
 async function deleteItem(id) {
@@ -3476,21 +3694,35 @@ async function wearOutfitById(id) {
 
 function openOutfit(id) {
   if (!state.outfits.some((o) => o.id === id)) return;
-  state.ui.outfitView = id;
-  state.ui.screen = 'saved';
-  render({ newScreen: true });
+  const target = `#/looks/${encodeURIComponent(id)}`;
+  if (location.hash === target) {
+    state.ui.outfitView = id;
+    state.ui.screen = 'saved';
+    render({ newScreen: true });
+    return;
+  }
+  location.hash = target;
 }
 
-async function removeOutfit(id) {
+function removeOutfit(id) {
   const o = state.outfits.find((x) => x.id === id);
   if (!o) return;
-  if (!confirm('从图鉴里删除这套搭配？')) return;
-  const st = await deleteOutfitApi(id);
-  useServerState(st);
-  state.ui.screen = null;
-  state.ui.outfitView = null;
-  render();
-  toast('已删除');
+  openModal({
+    title: '从图鉴里删除这套搭配？',
+    body: '搭配本身、日历里对它的排期和穿着记录会一起移除；衣橱里的单品不受影响。',
+    confirmLabel: '删除搭配',
+    danger: true,
+    onSubmit: async () => {
+      const st = await deleteOutfitApi(id);
+      useServerState(st);
+      if (location.hash.startsWith('#/looks/')) history.replaceState(null, '', '#/looks');
+      state.ui.screen = null;
+      state.ui.outfitView = null;
+      state.ui.modal = null;
+      toast('已删除');
+      return true;
+    },
+  });
 }
 
 function openSwap(itemId) {
@@ -3561,10 +3793,11 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
     state.meta.weather = weather;
     state.ui.cityDraft = weather.city;
     if (apply) {
-      state.ui.temp = weather.temp;
-      await patchMeta('lastTemp', weather.temp);
+      const feel = feelsLikeTemp(weather) ?? weather.temp;
+      state.ui.temp = feel;
+      await patchMeta('lastTemp', feel);
     }
-    if (!silent) toast(`已用 ${weather.city} 的实际气温 ${weather.temp}℃（体感 ${weather.apparent}℃）`);
+    if (!silent) toast(`已按 ${weather.city} 的体感 ${feelsLikeTemp(weather) ?? weather.temp}℃ 来搭（实际 ${weather.temp}℃）`);
     if (silent && state.ready) render();
   } catch (err) {
     console.warn('weather', err);
@@ -3579,27 +3812,57 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
 
 async function addSample() {
   if (sampleBusy) return;
-  if (state.items.length && !confirm('把 26 件示例单品加进衣橱？之后可以逐个删。')) return;
-  sampleBusy = true;
-  document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
-    b.disabled = true;
-    b.setAttribute('aria-busy', 'true');
-  });
-  try {
-    let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
-    const items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
-    const r = await addSampleItems(items);
-    useServerState(r.state);
-    state.ui.catFilter = 'all';
-    render();
-    toast(r.added ? `已加入 ${r.added} 件示例单品` : '这 26 件示例已经在衣橱里了');
-  } finally {
-    sampleBusy = false;
+  const run = async () => {
+    sampleBusy = true;
     document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
-      b.disabled = false;
-      b.removeAttribute('aria-busy');
+      b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
     });
-  }
+    try {
+      let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
+      const items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
+      const r = await addSampleItems(items);
+      useServerState(r.state);
+      state.ui.catFilter = 'all';
+      render();
+      toast(r.added ? `已加入 ${r.added} 件示例单品，随时可一键移除` : '这 26 件示例已经在衣橱里了');
+    } finally {
+      sampleBusy = false;
+      document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
+        b.disabled = false;
+        b.removeAttribute('aria-busy');
+      });
+    }
+  };
+  if (!state.items.length) { await run(); return; }
+  openModal({
+    title: '把 26 件示例加进衣橱？',
+    body: `现在衣橱里有 ${state.items.length} 件单品。示例会和它们放在一起参与推荐与统计，但我们给示例打了标记，之后可以在衣橱或「我的」里一键移除，不会动你自己的实物。`,
+    confirmLabel: '加入示例',
+    onSubmit: async () => { await run(); return true; },
+  });
+}
+
+function removeSamples() {
+  const sampleCount = state.items.filter((it) => it.isSample).length;
+  if (!sampleCount) { toast('衣橱里没有示例单品'); return; }
+  openModal({
+    title: `移除 ${sampleCount} 件示例单品？`,
+    body: '只会删掉带示例标记的单品，以及用到它们的图鉴、日历排期和穿着记录；你自己添加的实物会保留。',
+    confirmLabel: '移除全部示例',
+    danger: true,
+    onSubmit: async () => {
+      const r = await removeSampleItems();
+      useServerState(r.state);
+      state.ui.catFilter = 'all';
+      state.ui.search = '';
+      state.ui.outfitView = null;
+      state.ui.screen = null;
+      if (location.hash.startsWith('#/looks/')) history.replaceState(null, '', '#/looks');
+      toast(`已移除 ${r.removed ?? sampleCount} 件示例单品`);
+      return true;
+    },
+  });
 }
 
 function exportBackup() {
@@ -3627,42 +3890,56 @@ async function importBackupFile(file) {
     toast('这个文件看起来不是一份有效的备份');
     return;
   }
-  if (!confirm(`用备份替换现在的数据？（${data.items.length} 件单品 / ${data.outfits.length} 套图鉴）`)) return;
-  const st = await importData(data);
-  useServerState(st);
-  state.ui.temp = state.meta.weather?.temp ?? state.meta.lastTemp ?? DEFAULT_TEMP;
-  state.ui.cityDraft = state.meta.weather?.city || '';
-  state.ui.scene = state.meta.lastScene ?? '日常';
-  state.ui.tipOffset = Number(state.meta.tipOffset) || 0;
-  state.ui.search = '';
-  state.ui.catFilter = 'all';
-  state.ui.screen = null;
-  state.ui.result = null;
-  state.ui.edit = null;
-  state.ui.outfitView = null;
-  state.ui.swap = null;
-  render({ resetScroll: true });
-  toast('导入完成');
+  openModal({
+    title: '用备份替换现在的数据？',
+    body: `备份里有 ${data.items.length} 件单品 / ${data.outfits.length} 套图鉴。现在账号里的衣橱、图鉴、排期和穿着记录会被整体替换，不能撤销。`,
+    confirmLabel: '替换数据',
+    danger: true,
+    onSubmit: async () => {
+      const st = await importData(data);
+      useServerState(st);
+      state.ui.temp = state.meta.weather?.temp ?? state.meta.lastTemp ?? DEFAULT_TEMP;
+      state.ui.cityDraft = state.meta.weather?.city || '';
+      state.ui.scene = state.meta.lastScene ?? '日常';
+      state.ui.search = '';
+      state.ui.catFilter = 'all';
+      state.ui.screen = null;
+      state.ui.result = null;
+      state.ui.edit = null;
+      state.ui.outfitView = null;
+      state.ui.swap = null;
+      if (location.hash.startsWith('#/looks/')) history.replaceState(null, '', '#/looks');
+      toast('导入完成');
+      return true;
+    },
+  });
 }
 
-async function clearAllData() {
-  if (!confirm('清空所有单品、图鉴和穿着记录？这一步不能恢复。')) return;
-  const st = await clearData();
-  useServerState(st);
-  state.ui.temp = DEFAULT_TEMP;
-  state.ui.scene = '日常';
-  state.ui.requirement = '';
-  state.ui.search = '';
-  state.ui.catFilter = 'all';
-  state.ui.tipOffset = 0;
-  state.ui.cityDraft = '';
-  state.ui.screen = null;
-  state.ui.result = null;
-  state.ui.edit = null;
-  state.ui.outfitView = null;
-  state.ui.swap = null;
-  render({ resetScroll: true });
-  toast('清空了');
+function clearAllData() {
+  openModal({
+    title: '清空所有数据？',
+    body: '所有单品、图鉴、日历排期和穿着记录都会被删除，这一步不能恢复。账号和登录状态会保留。',
+    confirmLabel: '清空全部',
+    danger: true,
+    onSubmit: async () => {
+      const st = await clearData();
+      useServerState(st);
+      state.ui.temp = DEFAULT_TEMP;
+      state.ui.scene = '日常';
+      state.ui.requirement = '';
+      state.ui.search = '';
+      state.ui.catFilter = 'all';
+      state.ui.cityDraft = '';
+      state.ui.screen = null;
+      state.ui.result = null;
+      state.ui.edit = null;
+      state.ui.outfitView = null;
+      state.ui.swap = null;
+      if (location.hash.startsWith('#/looks/')) history.replaceState(null, '', '#/looks');
+      toast('清空了');
+      return true;
+    },
+  });
 }
 
 /* ---------- 启动 ---------- */
@@ -3739,7 +4016,7 @@ async function boot() {
     state.auth = cached.user;
     useServerState(cached.state, { version: cached.version });
     hydrateUiFromState({ reset: true });
-    if (!/^#\/(today|calendar|closet|avatar|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
+    if (!/^#\/(today|calendar|closet|avatar|looks(?:\/[^/?#]+)?|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
     state.route = routeFromHash();
     state.ready = true;
     render({ resetScroll: true });
@@ -3778,7 +4055,7 @@ async function boot() {
     clearTimeout(slowTimer);
   }
 
-  if (!/^#\/(today|calendar|closet|avatar|looks|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
+  if (!/^#\/(today|calendar|closet|avatar|looks(?:\/[^/?#]+)?|me|settings|admin)$/.test(location.hash)) history.replaceState(null, '', '#/today');
   state.route = routeFromHash();
   state.ready = true;
   render({ resetScroll: true });
@@ -3809,6 +4086,7 @@ window.addEventListener('pagehide', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && state.auth) saveStateCache();
+  else if (!document.hidden && state.auth) maybeRefreshWeather();
 });
 window.addEventListener('online', () => {
   if (state.auth && state.ui.offline) void refreshSession();

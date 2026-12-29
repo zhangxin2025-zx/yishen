@@ -120,8 +120,9 @@ try {
   // 点击真人试衣 CTA：进入模特选择页，且带去的是刚选的这一件。
   await click('[data-action="open-tryon-avatar"]');
   await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 真人上身图\\"]")', { timeout: 8000 });
-  const screen = await ev('({ items: [...document.querySelectorAll(".tryon-set .tryon-item b")].map(x => x.innerText.trim()), models: document.querySelectorAll(".tryon-model").length, run: document.querySelector("[data-action=tryon-run]")?.innerText.trim(), title: document.querySelector(".screen-title")?.innerText.trim() })');
+  const screen = await ev('({ items: [...document.querySelectorAll(".tryon-set .tryon-item b")].map(x => x.innerText.trim()), models: document.querySelectorAll(".tryon-model").length, run: document.querySelector("[data-action=tryon-run]")?.innerText.trim(), title: document.querySelector(".screen-title")?.innerText.trim(), own: document.querySelector(".tryon-model-own")?.innerText.trim(), identityNote: document.querySelector(".tryon-identity-note")?.innerText.trim() })');
   ok('进入 AI 真人试衣页时带上了试衣间选中的单品', screen.items.length === picked.chips.length && screen.title === 'AI 真人上身图' && screen.models >= 4 && /生成真人上身图/.test(screen.run || ''), JSON.stringify(screen));
+  ok('“用我的照片”明确提示人物会重绘，不承诺保留原脸', (screen.own || '').includes('人物会重绘') && (screen.identityNote || '').includes('脸和细节可能和本人有差异'), JSON.stringify({ own: screen.own, identityNote: screen.identityNote }));
   await c.screenshot(path.join(OUT, '04-tryon-picker.png'));
 
   // 关闭返回仍停在 AI 模式。

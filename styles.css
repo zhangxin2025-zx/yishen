@@ -650,14 +650,16 @@ img { max-width: 100%; }
 .look-item { background: var(--paper); border: 1px solid var(--line); border-radius: 18px; overflow: hidden; box-shadow: var(--shadow); }
 .look-photo { position: relative; aspect-ratio: 1 / 1; background: var(--bg); display: grid; place-items: center; }
 .look-photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; padding: 6px; box-sizing: border-box; }
+.look-info { display: flex; align-items: center; gap: 8px; }
+.look-info-text { flex: 1; min-width: 0; }
 .swap-dot {
-  position: absolute;
-  right: 8px;
-  bottom: 8px;
+  flex: none;
   background: rgba(251, 247, 239, 0.94);
   border: 1px solid var(--line);
   border-radius: 999px;
-  padding: 5px 9px;
+  padding: 0 9px;
+  min-width: 48px;
+  min-height: 44px;
   font-size: 11px;
   font-weight: 600;
   color: var(--ink);
@@ -667,7 +669,7 @@ img { max-width: 100%; }
   font-family: inherit;
   cursor: pointer;
 }
-.look-info { padding: 9px 10px 11px; }
+.look-info { padding: 8px 8px 9px 10px; }
 .look-name { font-size: 12.5px; font-weight: 600; line-height: 1.35; }
 .look-meta { font-size: 10px; color: var(--muted); margin-top: 3px; }
 .result-actions { display: flex; gap: 10px; margin-bottom: 10px; }
@@ -782,6 +784,81 @@ img { max-width: 100%; }
 .menu-row.danger { color: #a54330; }
 .about .about-title { font-family: var(--serif); font-size: 22px; margin: 0 0 8px; font-weight: 600; }
 .about .about-title span { font-family: var(--sans); font-size: 11px; color: var(--muted); font-weight: 500; }
+
+/* ---------- 站内确认弹层 ---------- */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+  background: rgba(43, 38, 32, 0.46);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+  overflow-y: auto;
+}
+.modal {
+  width: min(100%, 400px);
+  margin: auto;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  padding: 22px 20px 18px;
+  box-shadow: 0 24px 60px rgba(43, 38, 32, 0.24);
+  box-sizing: border-box;
+}
+.modal h3 {
+  font-family: var(--serif);
+  font-size: 22px;
+  line-height: 1.35;
+  font-weight: 700;
+  margin: 0 0 8px;
+  color: var(--ink);
+}
+.modal-body {
+  margin: 0 0 14px;
+  color: var(--ink-2);
+  font-size: 13.5px;
+  line-height: 1.75;
+  white-space: pre-line;
+}
+.modal .field-label { margin: 6px 0 12px; }
+.modal .text-input { width: 100%; min-height: 46px; }
+.modal .form-error { margin-top: 10px; }
+.modal-actions { display: flex; gap: 10px; margin-top: 18px; }
+.modal-actions .btn { flex: 1; min-height: 46px; }
+
+/* 示例衣橱提示条 */
+.sample-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--accent-soft);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.sample-banner > span { flex: 1; min-width: 180px; }
+.sample-banner .text-btn.danger { color: #a54330; min-height: 44px; padding: 0 6px; font-weight: 600; }
+.me-sample-note { margin: -6px 0 12px; line-height: 1.7; }
+
+/* 说明“我的照片”会重绘，避免身份承诺 */
+.tryon-identity-note {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  line-height: 1.65;
+}
 
 /* ---------- Toast ---------- */
 

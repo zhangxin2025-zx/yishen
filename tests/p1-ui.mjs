@@ -152,11 +152,12 @@ try {
   await c.waitFor('!!document.querySelector(".body-card")', { timeout: 12000 });
   ok('刷新后身材档案仍在', (await ev('document.querySelector(".body-card").innerText')).includes('170cm · 梨形'));
   // 清除档案
-  await ev('window.confirm = () => true');
   await click('[data-action="open-body-profile"]');
   await c.waitFor('!!document.querySelector(".screen[aria-label=身材档案]")');
   await click('[data-action="clear-body-profile"]');
-  await c.waitFor('!document.querySelector(".screen")', { timeout: 10000 });
+  await c.waitFor('!!document.querySelector(".modal")', { timeout: 8000 });
+  await click('[data-action="modal-confirm"]');
+  await c.waitFor('!document.querySelector(".screen") && !document.querySelector(".modal")', { timeout: 10000 });
   await sleep(400);
   st = await getState();
   ok('清除档案后服务端不再保留身高/体型', !st.meta.bodyProfile || !st.meta.bodyProfile.height);

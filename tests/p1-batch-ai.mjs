@@ -34,6 +34,8 @@ const env = {
   // 这些都不是真实凭据：所有 AI 调用会在到达网络前被 Fetch 拦截。
   YISHEN_AI_BASE_URL: 'https://mock.invalid/v1', YISHEN_AI_KEY: 'test-key-not-real',
   YISHEN_AI_VISION_MODEL: 'mock-vision', YISHEN_AI_IMAGE_MODEL: 'mock-image', YISHEN_AI_DAILY_LIMIT: '30',
+  // 本轮起首个注册账号不再自动是管理员，所以显式调高普通/新号额度，避免 7 次 mock 调用撞到新号 5 次上限。
+  YISHEN_AI_USER_DAILY_LIMIT: '30', YISHEN_AI_NEW_USER_DAILY_LIMIT: '30',
 };
 const CHILD = spawn(process.execPath, ['server.mjs'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let SERVER_OUT = '';

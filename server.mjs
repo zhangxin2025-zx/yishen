@@ -1,4 +1,4 @@
-// 一身 v0.6 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
+// 一身 v0.7 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.6';
+const VERSION = 'v0.7';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
@@ -29,6 +29,7 @@ const MAX_ITEM_CODE = 1_000_000;
 //   YISHEN_REG_LIMIT_PER_HOUR       每个 IP 每小时最多注册请求数（默认 5；0 = 关闭，测试可用 0 或调大）
 //   YISHEN_AI_USER_DAILY_LIMIT      普通账号每日官方 AI 调用上限（默认 15；0 = 不额外限制，仍受全局上限）
 //   YISHEN_AI_NEW_USER_DAILY_LIMIT  注册 24 小时内新账号的每日上限（默认 5；0 = 沿用普通账号上限）
+//   YISHEN_ADMIN_EMAIL              显式指定管理员邮箱（大小写不敏感；不再自动把第一个注册账号设为管理员）
 function envCount(name, fallback) {
   const raw = process.env[name];
   if (raw === undefined || String(raw).trim() === '') return fallback;
@@ -39,6 +40,7 @@ function envCount(name, fallback) {
 const REG_LIMIT_PER_HOUR = envCount('YISHEN_REG_LIMIT_PER_HOUR', 5);
 const AI_USER_DAILY_LIMIT = envCount('YISHEN_AI_USER_DAILY_LIMIT', 15);
 const AI_NEW_USER_DAILY_LIMIT = envCount('YISHEN_AI_NEW_USER_DAILY_LIMIT', 5);
+const ADMIN_EMAIL = String(process.env.YISHEN_ADMIN_EMAIL || '').trim().toLowerCase();
 const REG_WINDOW_MS = 60 * 60 * 1000;
 const NEW_USER_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -235,12 +237,13 @@ const SCENE_SET = new Set(SCENES);
 const META_KEYS = new Set(['lastTemp', 'lastScene', 'tipOffset', 'weather', 'bodyProfile']);
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, headers = {}) {
     super(message);
     this.status = status;
+    this.headers = headers;
   }
 }
-const bad = (message, status = 400) => new HttpError(status, message);
+const bad = (message, status = 400, headers = {}) => new HttpError(status, message, headers);
 
 /* ---------- 基础工具 ---------- */
 
@@ -1010,6 +1013,31 @@ function deleteItemFromState(state, itemId) {
   return { removedOutfits };
 }
 
+// P8：批量移除示例衣橱。只删除 isSample:true 的单品；包含示例单品的搭配整条删除
+// （即使里面还有实物，因为它已不再完整），再清理指向被删搭配的排期与穿着记录，
+// 并把剩余穿着记录里残留的示例单品 id 去掉。返回删除件数与搭配数，调用方只写一次 state。
+function removeSampleItemsFromState(state) {
+  const sampleItems = state.items.filter((x) => x.isSample);
+  if (!sampleItems.length) return { removed: 0, outfitsRemoved: 0 };
+  const sampleIds = new Set(sampleItems.map((x) => x.id));
+  state.items = state.items.filter((x) => !x.isSample);
+  const removedOutfitIds = new Set();
+  state.outfits = state.outfits.filter((o) => {
+    if (!Array.isArray(o.itemIds) || !o.itemIds.some((id) => sampleIds.has(id))) return true;
+    removedOutfitIds.add(o.id);
+    return false;
+  });
+  if (Array.isArray(state.meta.wearLog)) {
+    state.meta.wearLog = state.meta.wearLog
+      .filter((w) => !removedOutfitIds.has(w.outfitId))
+      .map((w) => ({ ...w, itemIds: (w.itemIds || []).filter((id) => !sampleIds.has(id)) }));
+  }
+  if (Array.isArray(state.meta.calendarPlan) && removedOutfitIds.size) {
+    state.meta.calendarPlan = state.meta.calendarPlan.filter((p) => !removedOutfitIds.has(p.outfitId));
+  }
+  return { removed: sampleItems.length, outfitsRemoved: removedOutfitIds.size };
+}
+
 /* ---------- 审计 / 读接口 ---------- */
 
 function auditRow(row) {
@@ -1156,7 +1184,7 @@ async function readBody(req) {
 }
 
 const rateBuckets = new Map();
-function rateLimit(key, limit, windowMs) {
+function rateLimitInfo(key, limit, windowMs) {
   const t = now();
   let b = rateBuckets.get(key);
   if (!b || t > b.reset) {
@@ -1167,7 +1195,45 @@ function rateLimit(key, limit, windowMs) {
   if (rateBuckets.size > 5000) {
     for (const [k, v] of rateBuckets) if (v.reset < t) rateBuckets.delete(k);
   }
-  return b.n <= limit;
+  return { ok: b.n <= limit, retryAfter: Math.max(1, Math.ceil((b.reset - t) / 1000)) };
+}
+function rateLimit(key, limit, windowMs) {
+  return rateLimitInfo(key, limit, windowMs).ok;
+}
+
+// 登录失败限流（内存固定窗口，进程重启清零）。两个维度分开计：
+// - 邮箱+IP：同一组合 10 分钟内 10 次失败 → 该组合暂时 429。不按邮箱做全局锁定，
+//   否则知道邮箱的人可以故意输错，把受害者从任何 IP 都锁在门外（账号级 DoS）；
+//   其他 IP 用正确密码仍可登录。
+// - IP：同一 IP 10 分钟内跨邮箱累计 20 次失败 → 该 IP 暂时 429，防止换邮箱撞库。
+// 只统计真正 401 的失败；被 429 拒绝的尝试不延长锁定。锁定时返回 Retry-After 秒数。
+const LOGIN_FAIL_WINDOW_MS = 10 * 60_000;
+const LOGIN_FAIL_EMAIL_IP_LIMIT = 10;
+const LOGIN_FAIL_IP_LIMIT = 20;
+const LOGIN_THROTTLE_MESSAGE = '登录尝试太频繁了，请稍后再试';
+const loginFailureBuckets = new Map();
+const loginFailureKey = (kind, value) => kind + ':' + value;
+function loginFailureBlock(key, limit) {
+  const b = loginFailureBuckets.get(key);
+  if (!b || b.n < limit) return 0;
+  const t = now();
+  if (b.reset <= t) {
+    loginFailureBuckets.delete(key);
+    return 0;
+  }
+  return Math.max(1, Math.ceil((b.reset - t) / 1000));
+}
+function recordLoginFailure(key) {
+  const t = now();
+  let b = loginFailureBuckets.get(key);
+  if (!b || b.reset <= t) {
+    b = { n: 0, reset: t + LOGIN_FAIL_WINDOW_MS };
+    loginFailureBuckets.set(key, b);
+  }
+  b.n += 1;
+  if (loginFailureBuckets.size > 5000) {
+    for (const [k, v] of loginFailureBuckets) if (v.reset <= t) loginFailureBuckets.delete(k);
+  }
 }
 
 // 注册专用：每个 IP 每小时最多 REG_LIMIT_PER_HOUR 次「注册请求」（含失败/重复请求），
@@ -1193,6 +1259,7 @@ const WRITE_ACTIONS = {
   'item.update': '修改单品',
   'item.delete': '删除单品',
   'items.sample_add': '加入示例衣橱',
+  'items.sample_remove': '移除示例衣橱',
   'outfit.create': '保存搭配',
   'outfit.delete': '删除搭配',
   'outfit.wear': '记录今天穿什么',
@@ -1226,9 +1293,8 @@ async function handleApi(req, res, url) {
     const password = checkPassword(body.password);
     const name = cleanText(body.name, 30) || email.split('@')[0];
     if (DB.prepare('SELECT id FROM users WHERE email = ?').get(email)) throw bad('这个邮箱已经注册过了，直接登录吧', 409);
-    const isFirst = DB.prepare('SELECT COUNT(*) AS c FROM users').get().c === 0;
-    const adminEmail = String(process.env.YISHEN_ADMIN_EMAIL || '').toLowerCase();
-    const role = isFirst || (adminEmail && email === adminEmail) ? 'admin' : 'user';
+    // 管理员只由 YISHEN_ADMIN_EMAIL 显式指定（大小写不敏感）；不再自动授予第一个注册账号。
+    const role = ADMIN_EMAIL && email === ADMIN_EMAIL ? 'admin' : 'user';
     const id = randomId('usr');
     const t = now();
     DB.exec('BEGIN IMMEDIATE');
@@ -1243,7 +1309,7 @@ async function handleApi(req, res, url) {
       throw e;
     }
     const s = createSession(id, req);
-    audit(id, 'auth.register', role === 'admin' ? '首个账号 · 管理员' : '', req);
+    audit(id, 'auth.register', role === 'admin' ? '管理员 · 邮箱匹配 YISHEN_ADMIN_EMAIL' : '', req);
     audit(id, 'auth.login', '', req);
     const user = DB.prepare('SELECT * FROM users WHERE id = ?').get(id);
     res.setHeader('Set-Cookie', cookieLine(req, s.token, Math.floor(SESSION_TTL / 1000)));
@@ -1251,18 +1317,25 @@ async function handleApi(req, res, url) {
   }
 
   if (m === 'POST' && p === '/api/auth/login') {
-    if (!rateLimit('auth:' + ip, 30, 10 * 60_000)) throw bad('操作太频繁了，稍后再试', 429);
+    // 保留原有按 IP 的 auth 请求令牌桶（30 次/10 分钟，注册与登录共用）：先计数再读 body。
+    const authBucket = rateLimitInfo('auth:' + ip, 30, 10 * 60_000);
+    if (!authBucket.ok) throw bad(LOGIN_THROTTLE_MESSAGE, 429, { 'Retry-After': String(authBucket.retryAfter) });
     const body = await readBody(req);
     const email = cleanText(body.email, 254).toLowerCase();
     const password = String(body.password || '');
-    const since = now() - 10 * 60_000;
-    const fails = DB.prepare(
-      "SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'auth.login_failed' AND detail = ? AND created_at > ?",
-    ).get(email, since).c;
-    if (fails >= 10) throw bad('密码错太多次了，10 分钟后再试', 429);
+    // 失败锁定在验证密码之前检查；两个维度共用同一文案，避免暴露邮箱是否存在。
+    const emailIpKey = loginFailureKey('email-ip', email + '\x00' + ip);
+    const ipKey = loginFailureKey('ip', ip);
+    const lockSeconds = Math.max(
+      loginFailureBlock(emailIpKey, LOGIN_FAIL_EMAIL_IP_LIMIT),
+      loginFailureBlock(ipKey, LOGIN_FAIL_IP_LIMIT),
+    );
+    if (lockSeconds > 0) throw bad(LOGIN_THROTTLE_MESSAGE, 429, { 'Retry-After': String(lockSeconds) });
     const user = DB.prepare('SELECT * FROM users WHERE email = ?').get(email);
     const ok = user ? verifyPassword(password, user.password_hash) : (verifyPassword(password, DUMMY_PASSWORD_HASH), false);
     if (!ok) {
+      recordLoginFailure(emailIpKey);
+      recordLoginFailure(ipKey);
       audit(user?.id || null, 'auth.login_failed', email, req);
       throw bad('邮箱或密码不对', 401);
     }
@@ -1449,6 +1522,15 @@ async function handleApi(req, res, url) {
     writeState(auth.user.id, state);
     audit(auth.user.id, 'items.sample_add', `${added.length} 件示例单品`, req);
     return sendJson(req, res, 200, { state, added: added.length });
+  }
+
+  // P8：登录后写请求，自动经过上面的登录校验与 checkWrite（CSRF / Origin）。
+  if (m === 'POST' && p === '/api/items/remove-samples') {
+    const state = readState(auth.user.id);
+    const { removed, outfitsRemoved } = removeSampleItemsFromState(state);
+    writeState(auth.user.id, state);
+    audit(auth.user.id, 'items.sample_remove', `移除 ${removed} 件示例单品 / ${outfitsRemoved} 套搭配`, req);
+    return sendJson(req, res, 200, { state, removed, outfitsRemoved });
   }
 
   const itemMatch = p.match(/^\/api\/items\/([^/]+)$/);
@@ -1904,6 +1986,12 @@ const server = http.createServer(async (req, res) => {
     const status = err instanceof HttpError ? err.status : 500;
     if (status >= 500) console.error('[api]', req.method, url.pathname, err);
     const message = err instanceof HttpError ? err.message : '服务器出了点问题，稍后再试';
+    // 限流等错误可以自带响应头（例如 Retry-After）；在 sendJson 写入状态行之前设置。
+    if (err instanceof HttpError) {
+      for (const [name, value] of Object.entries(err.headers || {})) {
+        try { res.setHeader(name, value); } catch {}
+      }
+    }
     if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'error', statusCode: status, message });
     if (url.pathname.startsWith('/api/')) {
       sendJson(req, res, status, { message });
@@ -1948,7 +2036,8 @@ server.listen(PORT, HOST, () => {
   for (const x of lanAddresses()) console.log(`  iPhone 同 Wi-Fi： http://${x.address}:${PORT}/   (${x.name})`);
   console.log('');
   console.log(`  数据文件：${DB_FILE}`);
-  console.log('  第一个注册的账号会自动成为管理员。');
+  if (ADMIN_EMAIL) console.log(`  管理员邮箱：${ADMIN_EMAIL}（YISHEN_ADMIN_EMAIL）`);
+  else console.log('  未设置 YISHEN_ADMIN_EMAIL：新注册账号都是普通用户。');
   console.log('  按 Ctrl+C 停止。');
   console.log('');
 });
