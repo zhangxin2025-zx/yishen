@@ -102,8 +102,12 @@ try {
   const savedPhoto = mine && mine.photo
     ? await c.evaluate(`fetch(${JSON.stringify(mine.photo)}).then(async r => ({ ct: r.headers.get('content-type'), len: (await r.arrayBuffer()).byteLength }))`)
     : { ct: '', len: 0 };
+  const savedThumb = mine && mine.thumb
+    ? await c.evaluate(`fetch(${JSON.stringify(mine.thumb)}).then(async r => { const blob = await r.blob(); const bmp = await createImageBitmap(blob); return { ct: r.headers.get('content-type'), len: blob.size, w: bmp.width, h: bmp.height }; })`)
+    : { ct: '', len: 0, w: 0, h: 0 };
   const rawState = await c.evaluate('fetch("/api/state").then(r => r.text())');
   ok('一次保存成功，后台只补抠图并换成透明底 WebP', !!mine && !mine.aiPending && mine.category === 'outer' && mine.color === '米色' && Number(mine.warmth) === 4 && mine.occasions.includes('面试') && /^\/api\/photos\/[a-f0-9]{64}$/.test(mine.photo || '') && savedPhoto.ct === 'image/webp' && !rawState.includes('data:image'), JSON.stringify(mine && { name: mine.name, category: mine.category, photo: mine.photo.slice(0, 24), pending: mine.aiPending, ...savedPhoto, stateHasDataUri: rawState.includes('data:image') }));
+  ok('保存和后台抠图后都生成约 240px 的独立缩略图', !!mine && /^\/api\/photos\/[a-f0-9]{64}$/.test(mine.thumb || '') && mine.thumb !== mine.photo && savedThumb.ct === 'image/webp' && Math.max(savedThumb.w, savedThumb.h) <= 240 && savedThumb.len < savedPhoto.len, JSON.stringify({ thumb: mine?.thumb?.slice(0, 24), ...savedThumb, photoLen: savedPhoto.len }));
   ok('保存后没有重复识别，只调用 1 次识别 + 1 次抠图', recognizeCalls === 1 && cutoutCalls === 1, `recognize=${recognizeCalls}, cutout=${cutoutCalls}`);
   ok('自建单品创建后拿到稳定编号，不再是 No.0', !!mine && Number(mine.code) > 0, JSON.stringify({ code: mine && mine.code }));
 

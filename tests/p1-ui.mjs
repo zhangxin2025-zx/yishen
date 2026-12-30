@@ -111,10 +111,24 @@ try {
   let st = await getState();
   ok('无 AI 批量加入 2 件，且没有待识别废单品', st.items.length === 28 && st.items.slice(-2).every((it) => !it.aiPending && it.photo && it.category), JSON.stringify(st.items.slice(-2).map((it) => ({ name: it.name, category: it.category, warmth: it.warmth }))));
   ok('无 AI 批量仍自动起名', st.items.slice(-2).every((it) => it.name && it.name !== '识别中…'));
+  const batchOwn = st.items.slice(-2).map((it) => ({ id: it.id, photo: it.photo, thumb: it.thumb || '' }));
+  const thumbInfo = await ev(`(async () => {
+    const out = [];
+    for (const it of ${JSON.stringify(batchOwn)}) {
+      const p = await fetch(it.photo).then(async r => ({ bytes: (await r.arrayBuffer()).byteLength }));
+      const tb = it.thumb ? await fetch(it.thumb).then(r => r.blob()) : null;
+      const bmp = tb ? await createImageBitmap(tb) : null;
+      out.push({ id: it.id, photo: it.photo, thumb: it.thumb, photoBytes: p.bytes, thumbBytes: tb?.size || 0, thumbCt: tb?.type || '', tw: bmp?.width || 0, th: bmp?.height || 0 });
+    }
+    return out;
+  })()`);
+  ok('批量加入的实物会自动生成约 240px 的 WebP 缩略图', thumbInfo.length === 2 && thumbInfo.every((t) => /^\/api\/photos\/[a-f0-9]{64}$/.test(t.thumb) && t.thumb !== t.photo && t.thumbCt === 'image/webp' && Math.max(t.tw, t.th) <= 240 && t.thumbBytes > 0 && t.thumbBytes < t.photoBytes), JSON.stringify(thumbInfo.map((t) => ({ ...t, photo: t.photo.slice(0, 20), thumb: t.thumb.slice(0, 20) }))));
 
   await click('[data-action="close-screen"]');
   await c.waitFor('!document.querySelector(".screen")', { timeout: 8000 });
   await c.waitFor('document.querySelectorAll(".item-card").length === 28', { timeout: 10000 });
+  const closetSrcs = await ev('[...document.querySelectorAll(".item-card img")].map(i => i.getAttribute("src"))');
+  ok('衣橱列表里的实物图片改用缩略图地址', thumbInfo.every((t) => closetSrcs.includes(t.thumb)) && thumbInfo.every((t) => !closetSrcs.includes(t.photo)), JSON.stringify({ total: closetSrcs.length, thumbs: thumbInfo.map((t) => t.thumb.slice(0, 20)) }));
 
   // 一次最多 9 张：10 张只读前 9 张，且还没点开始时不写入。
   await click('[data-action="batch-add"]');

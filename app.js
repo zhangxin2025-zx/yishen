@@ -1,4 +1,4 @@
-// 一身 · 电子衣橱 PWA —— v0.8 账号版（原图独立存储 · AI 成图短地址）
+// 一身 · 电子衣橱 PWA —— v0.9 账号版（列表缩略图）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
@@ -979,7 +979,7 @@ function calendarCoverHtml(outfit, itemsOverride = null) {
   if (!items.length) return `<div class="cal-cover cal-cover-empty">${icon('shirt', 22)}</div>`;
   const covers = items.slice(0, 4);
   return `<div class="cal-cover c${Math.min(covers.length, 4)}">${covers
-    .map((it) => `<span class="cal-cover-cell">${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : icon('shirt', 18)}</span>`)
+    .map((it) => `<span class="cal-cover-cell">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="" loading="lazy">` : icon('shirt', 18)}</span>`)
     .join('')}</div>`;
 }
 
@@ -1227,7 +1227,7 @@ function renderClosetList() {
     .map(
       (it) => `<button type="button" class="item-card${it.aiPending ? ' is-ai-pending' : ''}" data-action="open-item" data-id="${esc(it.id)}">
         <div class="item-photo">
-          ${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : `<span class="photo-fallback">${icon('shirt', 34)}</span>`}
+          ${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="" loading="lazy">` : `<span class="photo-fallback">${icon('shirt', 34)}</span>`}
           <span class="item-code">${it.aiPending ? 'AI 处理中' : `No.${it.code}`}</span>
         </div>
         <div class="item-name">${esc(it.name || '识别中…')}</div>
@@ -1359,7 +1359,7 @@ function renderBatchEntry(entry, index, ai, b) {
   const locked = b.busy || b.started;
   return `<div class="batch-row ${entry.status === 'done' ? 'is-done' : ''} ${entry.status === 'error' ? 'is-error' : ''}">
     <div class="batch-thumb">
-      ${entry.photo ? `<img src="${esc(entry.photo)}" alt="">` : icon('image', 24)}
+      ${(entry.thumb || entry.photo) ? `<img src="${esc(entry.thumb || entry.photo)}" alt="">` : icon('image', 24)}
       <span class="batch-index">${index + 1}</span>
     </div>
     <div class="batch-main">
@@ -1463,8 +1463,10 @@ async function addBatchPhotos(files) {
   for (const file of selected) {
     try {
       const data = await shrinkImage(file);
+      let thumb = '';
+      try { thumb = await makeThumbDataUri(data); } catch {}
       b.entries.push({
-        key: newId(), id: newId(), photo: data,
+        key: newId(), id: newId(), photo: data, thumb,
         name: '', category: '', color: '其他', warmth: 0, occasions: ['日常'], note: '',
         status: 'ready', error: '', stage: '', createdAt: Date.now(),
       });
@@ -1498,6 +1500,7 @@ async function processBatchEntry(entry) {
           occasions: [...(entry.occasions || ['日常'])],
           note: entry.note || '',
           photo: entry.photo,
+          thumb: entry.thumb || '',
           createdAt: entry.createdAt || Date.now(),
           updatedAt: Date.now(),
           aiPending: '',
@@ -1536,6 +1539,7 @@ async function processBatchEntry(entry) {
       occasions: ['日常'],
       note: '',
       photo: entry.photo,
+      thumb: entry.thumb || '',
       createdAt: entry.createdAt || Date.now(),
       updatedAt: Date.now(),
       aiPending: 'recognize',
@@ -1741,7 +1745,7 @@ function avatarRailHtml(slot) {
   const options = pool.map((it) => {
     const active = selectedId === it.id;
     return `<button type="button" class="avatar-option ${active ? 'is-active' : ''}" draggable="true" data-avatar-option="${esc(it.id)}" data-action="avatar-item" data-id="${esc(it.id)}" aria-pressed="${active}" title="拖入人台，或点一下">
-      <span class="avatar-option-thumb"><img src="${esc(it.photo)}" alt="" loading="lazy"></span>
+      <span class="avatar-option-thumb"><img src="${esc(itemThumb(it))}" alt="" loading="lazy"></span>
       <span class="avatar-option-name">${esc(it.name || CAT_LABEL[slot] || '单品')}</span>
     </button>`;
   }).join('');
@@ -1799,7 +1803,7 @@ function avatarAiHeroHtml() {
     .map((id) => state.items.find((it) => it.id === id))
     .filter(Boolean);
   const model = getVirtualModel(state.ui.renderModel || recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL);
-  const chips = picked.map((it) => `<span class="avatar-ai-chip">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : ''}<span>${esc(it.name || CAT_LABEL[it.category] || '单品')}</span></span>`).join('');
+  const chips = picked.map((it) => `<span class="avatar-ai-chip">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : ''}<span>${esc(it.name || CAT_LABEL[it.category] || '单品')}</span></span>`).join('');
   const outfit = picked.length
     ? `<div class="avatar-ai-outfit"><span class="avatar-ai-outfit-label">这套要穿</span><div class="avatar-ai-chips">${chips}</div></div>`
     : '<div class="avatar-ai-outfit"><span class="avatar-ai-outfit-label">这套要穿</span><p class="avatar-ai-empty">先从下面挑单品：上装、下装、连衣裙、外套、鞋或配饰都可以。</p></div>';
@@ -1983,7 +1987,7 @@ function titleForTemp(temp) {
 function renderLookItem(it) {
   return `<div class="look-item">
     <div class="look-photo">
-      ${it.photo ? `<img src="${esc(it.photo)}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}
+      ${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}
     </div>
     <div class="look-info">
       <div class="look-info-text">
@@ -2063,7 +2067,7 @@ function renderSavedOutfit() {
           <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${renderModel ? ` · ${esc(renderModel.name)}` : ''}</span>
         </div>
         <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存真人上身图</button>` : ''}
-        <div class="outfit-grid">${items.map((it) => `<div class="look-item"><div class="look-photo">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}</div><div class="look-info"><div class="look-name">${esc(it.name)}</div><div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div></div></div>`).join('')}</div>
+        <div class="outfit-grid">${items.map((it) => `<div class="look-item"><div class="look-photo">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}</div><div class="look-info"><div class="look-name">${esc(it.name)}</div><div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div></div></div>`).join('')}</div>
         <p class="tiny-note center">${shortDate(o.createdAt)} 收藏 · 最近穿：${(o.wornDates || []).slice(-1)[0] || '还没穿过'}</p>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-outfit" data-id="${esc(o.id)}" ${isToday ? 'disabled' : ''}>${isToday ? '今天已经穿这套了' : '今天穿这套'}</button>
         <button type="button" class="link-btn center danger" data-action="delete-outfit" data-id="${esc(o.id)}">删除这套搭配</button>
@@ -2101,7 +2105,7 @@ function renderSwap() {
                 (it) => {
                   const thin = Number(it.warmth || 3) < minWarmth(it.category);
                   return `<button type="button" class="swap-row ${thin ? 'is-thin' : ''}" data-action="swap-pick" data-id="${esc(it.id)}">
-                  <span class="swap-thumb">${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 24)}</span>
+                  <span class="swap-thumb">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : icon('shirt', 24)}</span>
                   <span class="swap-main"><b>${esc(it.name)}</b><small>${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''} · ${esc((it.occasions || []).join(' / '))}${thin ? ` · ${r.temp}℃ 偏薄` : ''}</small></span>
                   <span class="swap-go">${icon('chevron-right', 18)}</span>
                 </button>`;
@@ -2135,7 +2139,7 @@ function renderTryon() {
       </header>
       <div class="screen-body">
         <p class="hint">选一个 AI 虚拟模特，或换成你自己的全身照，把这一套生成真人上身图。这是穿搭示意，不一定完全准确。</p>
-        <div class="tryon-set">${items.map((it) => `<div class="tryon-item"><span>${it.photo ? `<img src="${esc(it.photo)}" alt="">` : icon('shirt', 22)}</span><b>${esc(it.name)}</b></div>`).join('')}</div>
+        <div class="tryon-set">${items.map((it) => `<div class="tryon-item"><span>${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : icon('shirt', 22)}</span><b>${esc(it.name)}</b></div>`).join('')}</div>
         <div class="tryon-model-grid" role="group" aria-label="选择人物">
           ${VIRTUAL_MODELS.map((m) => `<button type="button" class="tryon-model ${!own && model.id === m.id ? 'is-active' : ''}" data-action="tryon-model" data-model="${esc(m.id)}" aria-pressed="${!own && model.id === m.id}">
             <span class="tryon-model-photo"><img src="${esc(m.asset)}" alt="${esc(m.name)}"></span>
@@ -2311,6 +2315,8 @@ async function runAiCutout() {
     const trimmed = await cutoutAndTrim(e.photo, e.name || '');
     if (!state.ui.edit) return;
     state.ui.edit.photo = trimmed;
+    state.ui.edit.thumb = '';
+    try { state.ui.edit.thumb = await makeThumbDataUri(trimmed); } catch {}
     toast('抠好了，底已经变透明');
   } finally {
     state.ui.aiBusy = '';
@@ -2466,6 +2472,30 @@ function releaseTryonResult(t) {
   }
 }
 
+// 列表/图鉴封面优先用约 240px 的缩略图；原图只在编辑、试穿和抠图时按需加载。
+function itemThumb(it) {
+  return it?.thumb || it?.photo || '';
+}
+
+async function makeThumbDataUri(photo, maxDim = 240, quality = 0.72) {
+  if (!photo) return '';
+  // 示例 SVG 本身已经很小，服务端会直接把它当缩略图用。
+  if (/^data:image\/svg\+xml/i.test(photo)) return photo;
+  const img = await loadImageForCanvas(photo);
+  const w = img.naturalWidth || img.width || 1;
+  const h = img.naturalHeight || img.height || 1;
+  const scale = Math.min(1, maxDim / Math.max(w, h));
+  const outW = Math.max(1, Math.round(w * scale));
+  const outH = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  // 不铺底色，保留抠图后的透明通道。
+  canvas.getContext('2d').drawImage(img, 0, 0, outW, outH);
+  const webp = canvas.toDataURL('image/webp', quality);
+  return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png');
+}
+
 async function runTryon(force = false) {
   const t = state.ui.tryon;
   if (!t || t.busy) return;
@@ -2588,7 +2618,7 @@ function renderOutfitCard(o) {
       ${renderUrl
         ? `<img src="${esc(renderUrl)}" alt="${esc(items.slice(0, 3).map((i) => i.name).join('、'))} 的 AI 真人上身图" loading="lazy">
            <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${o.renderModel ? ` · ${esc(getVirtualModel(o.renderModel).name)}` : ''}</span>`
-        : `${covers.map((it) => `<span class="cover-cell">${it.photo ? `<img src="${esc(it.photo)}" alt="" loading="lazy">` : icon('shirt', 24)}</span>`).join('')}
+        : `${covers.map((it) => `<span class="cover-cell">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="" loading="lazy">` : icon('shirt', 24)}</span>`).join('')}
            ${items.length > 4 ? `<span class="cover-more">+${items.length - 4}</span>` : ''}`}
     </div>
     <div class="look-card-body">
@@ -2793,7 +2823,7 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.8</span></p>
+      <p class="about-title">一身 <span>v0.9</span></p>
       <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
     </section>
 
@@ -3335,6 +3365,7 @@ async function handleAction(action, el) {
     case 'remove-photo':
       if (state.ui.edit) {
         state.ui.edit.photo = '';
+        state.ui.edit.thumb = '';
         render();
       }
       break;
@@ -3410,7 +3441,7 @@ function openEditor(item) {
   state.ui.calendarPickDate = '';
   state.ui.edit = item
     ? { ...item, occasions: [...(item.occasions || [])] }
-    : { id: null, code: null, name: '', category: '', color: '', warmth: 0, occasions: ['日常'], note: '', photo: '', createdAt: null };
+    : { id: null, code: null, name: '', category: '', color: '', warmth: 0, occasions: ['日常'], note: '', photo: '', thumb: '', createdAt: null };
   state.ui.screen = 'item';
   state.ui.savingEdit = false;
   state.ui.aiBusy = '';
@@ -3424,8 +3455,19 @@ async function handlePhotoFile(file) {
   const data = await shrinkImage(file);
   if (!state.ui.edit) return;
   state.ui.edit.photo = data;
+  state.ui.edit.thumb = '';
   state.ui.aiFilled = false;
   render();
+  // 小图在后台生成；若用户很快保存，saveEdit 会再兜底生成一次。
+  void (async () => {
+    try {
+      const thumb = await makeThumbDataUri(data);
+      if (state.ui.edit && state.ui.edit.photo === data) {
+        state.ui.edit.thumb = thumb;
+        if (state.ui.screen === 'item') render();
+      }
+    } catch {}
+  })();
   // 选图后默认让 AI 先识别并填好；用户确认后再保存，保存后继续后台抠图。
   const e = state.ui.edit;
   if (!e.id && aiAvailable() && !state.ui.aiBusy && !e.name && !e.category && !e.warmth) {
@@ -3491,6 +3533,8 @@ function kickAiEnrichment(itemId, { silent = false } = {}) {
       const target = state.items.find((x) => x.id === itemId);
       if (!target || !target.aiPending) return { ok: true, item: target };
       target.photo = trimmed;
+      target.thumb = '';
+      try { target.thumb = await makeThumbDataUri(trimmed); } catch {}
       target.aiPending = '';
       const saved = await saveItem(target);
       replaceItem(saved);
@@ -3578,6 +3622,10 @@ async function saveEdit() {
     ? (needsRecognition ? 'recognize' : (quickAdd && !alreadyCutout ? 'cutout' : ''))
     : (e.aiPending || '');
   const name = (e.name || '').trim() || (needsRecognition ? '识别中…' : `${e.color || ''}${CAT_LABEL[e.category] || '单品'}`);
+  let thumb = e.thumb || '';
+  if (e.photo && !thumb) {
+    try { thumb = await makeThumbDataUri(e.photo); } catch {}
+  }
   const item = {
     // 先固定 id 和编号：网络慢时重复点「保存」也只会 upsert 同一条，不会多出几件。
     id: e.id || (e._draftId ||= newId()),
@@ -3589,6 +3637,7 @@ async function saveEdit() {
     occasions: e.occasions && e.occasions.length ? e.occasions : ['日常'],
     note: e.note || '',
     photo: e.photo || '',
+    thumb,
     createdAt: e.createdAt || Date.now(),
     updatedAt: Date.now(),
     aiPending,
@@ -3928,7 +3977,15 @@ async function exportBackup() {
     if (photo && !photo.startsWith('data:')) {
       try { photo = await photoDataUri(photo); } catch { missing += 1; }
     }
-    items.push({ ...it, photo });
+    let thumb = it.thumb || '';
+    if (thumb && !thumb.startsWith('data:')) {
+      try { thumb = await photoDataUri(thumb); } catch { thumb = ''; }
+    }
+    // 旧备份可能没有 thumb；导出时顺手补一份小图，导入后列表能直接用小图。
+    if (!thumb && photo) {
+      try { thumb = await makeThumbDataUri(photo); } catch {}
+    }
+    items.push({ ...it, photo, thumb });
   }
   const payload = { app: 'yishen', version: 1, exportedAt: new Date().toISOString(), items, outfits: state.outfits, meta: state.meta };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });

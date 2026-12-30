@@ -1,4 +1,4 @@
-// 一身 v0.8 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
+// 一身 v0.9 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -16,12 +16,13 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.8';
+const VERSION = 'v0.9';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
 const MAX_BODY = 30 * 1024 * 1024;
 const MAX_PHOTO = 2_000_000;
+const MAX_THUMB = 600_000;
 const MAX_ITEMS = 2000;
 const MAX_ITEM_CODE = 1_000_000;
 
@@ -872,27 +873,39 @@ function storePhotoFromDataUri(userId, dataUri) {
   return insertPhotoBytes(userId, parsed.mime, parsed.data);
 }
 
-// 写入前解析单品 photo：data URI 入库并返回 URL；已有 URL 必须属于当前用户。
-function resolveItemPhoto(userId, photo) {
-  if (!photo) return '';
-  if (photo.startsWith('data:image/')) return storePhotoFromDataUri(userId, photo);
+function storedPhotoMime(userId, photo) {
   const hash = photoHashFromUrl(photo);
-  if (!hash) throw bad('照片格式不对');
-  const row = DB.prepare('SELECT 1 AS ok FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash);
-  if (!row) throw bad('这张照片不存在或不属于当前账号', 400);
-  return photo;
+  if (!hash) return '';
+  const row = DB.prepare('SELECT mime FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash);
+  return row ? row.mime : '';
 }
 
 function resolveItemPhotos(userId, items) {
-  // 先校验所有已存 URL 的归属（不写库），全部通过后再解码入库，避免半途失败留下脏数据。
+  const belongsToUser = DB.prepare('SELECT 1 AS ok FROM item_photos WHERE user_id = ? AND hash = ?');
+  // 先校验所有已存 URL 的归属、所有 data URI 是否能解码（不写库）；全部通过后再入库，
+  // 避免半途失败留下孤儿 BLOB 或只换了一半的 state。
   for (const item of items) {
-    const hash = photoHashFromUrl(item.photo);
-    if (hash && !DB.prepare('SELECT 1 AS ok FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash)) {
-      throw bad('这张照片不存在或不属于当前账号', 400);
+    for (const field of ['photo', 'thumb']) {
+      const value = typeof item[field] === 'string' ? item[field] : '';
+      if (!value) continue;
+      if (value.startsWith('data:image/')) {
+        if (!decodePhotoDataUri(value)) throw bad(field === 'photo' ? '照片格式不对' : '缩略图格式不对');
+        continue;
+      }
+      const hash = photoHashFromUrl(value);
+      if (!hash) throw bad(field === 'photo' ? '照片格式不对' : '缩略图格式不对');
+      if (!belongsToUser.get(userId, hash)) {
+        throw bad(field === 'photo' ? '这张照片不存在或不属于当前账号' : '这张缩略图不存在或不属于当前账号', 400);
+      }
     }
   }
   for (const item of items) {
     if (item.photo.startsWith('data:image/')) item.photo = storePhotoFromDataUri(userId, item.photo);
+    if (item.thumb.startsWith('data:image/')) item.thumb = storePhotoFromDataUri(userId, item.thumb);
+    // SVG 示例本身就是几 KB 的矢量图，不必再生成位图缩略图；直接复用原图 URL。
+    if (!item.thumb && item.photo && storedPhotoMime(userId, item.photo) === 'image/svg+xml') {
+      item.thumb = item.photo;
+    }
   }
   return items;
 }
@@ -905,6 +918,48 @@ function storedPhotoDataUri(userId, photo) {
   const row = DB.prepare('SELECT mime, data FROM item_photos WHERE user_id = ? AND hash = ?').get(userId, hash);
   if (!row) return '';
   return `data:${row.mime};base64,${Buffer.from(row.data).toString('base64')}`;
+}
+
+/* ---------- 单品缩略图：启动时用 Pillow 补图，helper 不可用时降级跳过 ---------- */
+
+const THUMB_SCRIPT = path.join(ROOT, 'tools', 'make-thumb.py');
+const THUMB_MAX_DIM = 240;
+const THUMB_QUALITY = 72;
+const THUMB_TIMEOUT_MS = 15000;
+
+// 优先 YISHEN_THUMB_PYTHON，其次现有 REMBG_PYTHON（默认生产 venv），最后尝试 PATH 里的 python3。
+function resolveThumbPython() {
+  const candidates = [
+    String(process.env.YISHEN_THUMB_PYTHON || '').trim(),
+    String(REMBG_PYTHON || '').trim(),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    if (candidate === 'python3' || fs.existsSync(candidate)) return candidate;
+  }
+  return 'python3';
+}
+
+// 调 tools/make-thumb.py：stdin JSON，stdout 一行 data:image/webp;base64,...。失败/超时都 reject，由调用方降级。
+function makeThumbDataUri(python, imageDataUri) {
+  if (!python || !fs.existsSync(THUMB_SCRIPT)) return Promise.reject(new Error('thumbnail helper missing'));
+  return new Promise((resolve, reject) => {
+    const child = execFile(python, [THUMB_SCRIPT], {
+      timeout: THUMB_TIMEOUT_MS,
+      maxBuffer: 4 * 1024 * 1024,
+      encoding: 'utf8',
+    }, (err, stdout, stderr) => {
+      if (err) { reject(new Error(String(stderr || err.message).slice(0, 200))); return; }
+      const s = String(stdout || '').trim();
+      if (!/^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/.test(s)) {
+        reject(new Error('thumbnail helper returned no webp'));
+        return;
+      }
+      resolve(s);
+    });
+    child.stdin.end(JSON.stringify({ image: imageDataUri, maxDim: THUMB_MAX_DIM, quality: THUMB_QUALITY }), 'utf8');
+    child.stdin.on('error', () => {});
+  });
 }
 
 function sanitizeItem(input) {
@@ -920,6 +975,9 @@ function sanitizeItem(input) {
   const photo = typeof input.photo === 'string' ? input.photo : '';
   if (photo.length > MAX_PHOTO) throw bad('这张照片太大了', 413);
   if (photo && !/^data:image\//.test(photo) && !PHOTO_URL_RE.test(photo)) throw bad('照片格式不对');
+  const thumb = typeof input.thumb === 'string' ? input.thumb : '';
+  if (thumb.length > MAX_THUMB) throw bad('这张缩略图太大了', 413);
+  if (thumb && !/^data:image\//.test(thumb) && !PHOTO_URL_RE.test(thumb)) throw bad('缩略图格式不对');
   const occasions = Array.isArray(input.occasions) ? [...new Set(input.occasions.filter((x) => SCENE_SET.has(x)))] : [];
   return {
     id,
@@ -931,6 +989,7 @@ function sanitizeItem(input) {
     occasions: occasions.length ? occasions : ['日常'],
     note: cleanText(input.note, 500),
     photo,
+    thumb,
     createdAt: Number(input.createdAt) || now(),
     updatedAt: now(),
     isSample: Boolean(input.isSample),
@@ -1070,13 +1129,15 @@ function readState(userId) {
   }
 }
 
-// 只保留当前 state 里仍被 items[].photo 引用的图片；删单品/移示例/清空/导入覆盖后旧图自动释放。
+// 只保留当前 state 里仍被 items[].photo 或 items[].thumb 引用的图片；删单品/移示例/清空/导入覆盖后旧图自动释放。
 // 逐行删除而不是 NOT IN (?,?,...)：衣橱最多 2000 件，避免超过 SQLite 绑定变量上限。
 function pruneUnreferencedPhotos(userId, state) {
   const keep = new Set();
   for (const item of Array.isArray(state?.items) ? state.items : []) {
-    const hash = photoHashFromUrl(item?.photo);
-    if (hash) keep.add(hash);
+    const photo = photoHashFromUrl(item?.photo);
+    if (photo) keep.add(photo);
+    const thumb = photoHashFromUrl(item?.thumb);
+    if (thumb) keep.add(thumb);
   }
   const existing = DB.prepare('SELECT hash FROM item_photos WHERE user_id = ?').all(userId);
   const del = DB.prepare('DELETE FROM item_photos WHERE user_id = ? AND hash = ?');
@@ -1101,14 +1162,24 @@ function writeState(userId, state) {
   return state;
 }
 
-// 启动迁移：把旧 state JSON 里的 data:image 原图入库并替换为 URL。先插图、再写回 state，
-// 整体在同一事务里，进程中途退出会回滚，不会出现「state 还是 data URI」或「图已换 URL 但 BLOB 丢了」。
-// 幂等：再次启动时 state 里已没有 data:image，不会改动任何账号的 version。
-function migrateItemPhotos() {
+// 启动迁移：把旧 state JSON 里的 data:image 原图/缩略图入库并替换为 URL，再给缺失缩略图的单品补图。
+// 先插图、再写回 state，整体在同一事务里，进程中途退出会回滚，不会出现「state 还是 data URI」或「图已换 URL 但 BLOB 丢了」。
+// 幂等：再次启动时 state 里已没有 data:image、thumb 均已就绪/无可补，不会改动任何账号的 version。
+// 缩略图生成失败不中断启动：helper 不可用时记住并跳过本轮的补图，其余迁移照常完成。
+async function migrateItemPhotos() {
   const rows = DB.prepare('SELECT user_id, data FROM states').all();
   let migratedPhotos = 0;
   let migratedUsers = 0;
   let droppedPhotos = 0;
+  let migratedThumbs = 0;
+  let generatedThumbs = 0;
+  let reusedSvgThumbs = 0;
+  let droppedThumbs = 0;
+  let skippedThumbs = 0;
+  let thumbPython = '';
+  let thumbHelperUnavailable = false;
+  const photoOwnerStmt = DB.prepare('SELECT 1 AS ok FROM item_photos WHERE user_id = ? AND hash = ?');
+  const photoMimeStmt = DB.prepare('SELECT mime FROM item_photos WHERE user_id = ? AND hash = ?');
   DB.exec('BEGIN IMMEDIATE');
   try {
     for (const row of rows) {
@@ -1117,18 +1188,85 @@ function migrateItemPhotos() {
       if (!state || !Array.isArray(state.items)) continue;
       let changed = false;
       for (const item of state.items) {
-        if (!item || typeof item.photo !== 'string' || !item.photo.startsWith('data:image/')) continue;
-        const parsed = decodePhotoDataUri(item.photo);
-        if (!parsed) {
-          // 无法解码的旧照片留着只会让 state 继续膨胀，也无法展示；清空并计数（日志不输出图片内容）。
-          item.photo = '';
-          droppedPhotos += 1;
-          changed = true;
-          continue;
+        if (!item || typeof item !== 'object') continue;
+
+        // 1) 原图 data URI -> URL。
+        if (typeof item.photo === 'string' && item.photo.startsWith('data:image/')) {
+          const parsed = decodePhotoDataUri(item.photo);
+          if (!parsed) {
+            // 无法解码的旧照片留着只会让 state 继续膨胀，也无法展示；清空并计数（日志不输出图片内容）。
+            item.photo = '';
+            droppedPhotos += 1;
+            changed = true;
+          } else {
+            item.photo = insertPhotoBytes(row.user_id, parsed.mime, parsed.data);
+            migratedPhotos += 1;
+            changed = true;
+          }
         }
-        item.photo = insertPhotoBytes(row.user_id, parsed.mime, parsed.data);
-        migratedPhotos += 1;
-        changed = true;
+
+        // 2) thumb data URI -> URL；已有 URL 但库里没有（或不属于本用户）/格式非法 -> 清空。
+        if (typeof item.thumb === 'string' && item.thumb.startsWith('data:image/')) {
+          const parsed = decodePhotoDataUri(item.thumb);
+          if (!parsed) {
+            item.thumb = '';
+            droppedThumbs += 1;
+            changed = true;
+          } else {
+            item.thumb = insertPhotoBytes(row.user_id, parsed.mime, parsed.data);
+            migratedThumbs += 1;
+            changed = true;
+          }
+        } else if (item.thumb !== undefined && item.thumb !== null && item.thumb !== '' && typeof item.thumb !== 'string') {
+          item.thumb = '';
+          droppedThumbs += 1;
+          changed = true;
+        } else if (typeof item.thumb === 'string' && item.thumb) {
+          const hash = photoHashFromUrl(item.thumb);
+          if (!hash || !photoOwnerStmt.get(row.user_id, hash)) {
+            item.thumb = '';
+            droppedThumbs += 1;
+            changed = true;
+          }
+        } else if (item.thumb === null) {
+          item.thumb = '';
+          droppedThumbs += 1;
+          changed = true;
+        }
+
+        // 3) thumb 仍为空且有 photo URL：SVG 直接复用；位图用 Pillow 生成（失败则本轮跳过）。
+        if (!item.thumb && typeof item.photo === 'string' && item.photo) {
+          const photoHash = photoHashFromUrl(item.photo);
+          const prow = photoHash ? photoMimeStmt.get(row.user_id, photoHash) : null;
+          if (prow && prow.mime === 'image/svg+xml') {
+            item.thumb = item.photo;
+            reusedSvgThumbs += 1;
+            changed = true;
+          } else if (prow && typeof prow.mime === 'string' && prow.mime.startsWith('image/')) {
+            if (thumbHelperUnavailable) {
+              skippedThumbs += 1;
+            } else {
+              const source = storedPhotoDataUri(row.user_id, item.photo);
+              if (!source) {
+                skippedThumbs += 1;
+              } else {
+                if (!thumbPython) thumbPython = resolveThumbPython();
+                try {
+                  const thumbDataUri = await makeThumbDataUri(thumbPython, source);
+                  const parsed = decodePhotoDataUri(thumbDataUri);
+                  if (!parsed || parsed.mime !== 'image/webp') throw new Error('thumbnail helper returned non-webp');
+                  item.thumb = insertPhotoBytes(row.user_id, parsed.mime, parsed.data);
+                  generatedThumbs += 1;
+                  changed = true;
+                } catch {
+                  // 不记录 helper 的原始输出，避免任何图片内容进入日志；只记住不可用并跳过本轮剩余补图。
+                  thumbHelperUnavailable = true;
+                  skippedThumbs += 1;
+                }
+              }
+            }
+          }
+        }
       }
       if (changed) {
         DB.prepare('UPDATE states SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ?')
@@ -1141,10 +1279,13 @@ function migrateItemPhotos() {
     DB.exec('ROLLBACK');
     throw err;
   }
-  if (migratedPhotos || droppedPhotos) {
-    console.log(`[media] 启动迁移：${migratedPhotos} 张单品原图已入库并替换为 URL（${migratedUsers} 个账号），清理 ${droppedPhotos} 张无法解码的旧照片。`);
+  if (migratedPhotos || droppedPhotos || migratedThumbs || generatedThumbs || reusedSvgThumbs || droppedThumbs) {
+    console.log(`[media] 启动迁移：${migratedPhotos} 张单品原图已入库并替换为 URL（${migratedUsers} 个账号），清理 ${droppedPhotos} 张无法解码的旧照片；缩略图：回写入库 ${migratedThumbs} 张、SVG 复用 ${reusedSvgThumbs} 张、新生成 ${generatedThumbs} 张、清理 ${droppedThumbs} 张${skippedThumbs ? `、跳过 ${skippedThumbs} 张（helper 不可用）` : ''}。`);
   }
-  return { migratedPhotos, migratedUsers, droppedPhotos };
+  if (skippedThumbs) {
+    console.warn(`[media] 缩略图 helper 不可用，本次启动跳过 ${skippedThumbs} 张补图（下次启动会重试）。`);
+  }
+  return { migratedPhotos, migratedUsers, droppedPhotos, migratedThumbs, generatedThumbs, reusedSvgThumbs, droppedThumbs, skippedThumbs };
 }
 
 function stateRecord(userId) {
@@ -1688,15 +1829,19 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/items') {
     const body = await readBody(req);
     const item = sanitizeItem(body.item);
-    // 先入库/校验归属，再参与重复检测：内容寻址下同一原图得到同一个 URL，x.photo === item.photo 仍成立。
-    item.photo = resolveItemPhoto(auth.user.id, item.photo);
+    // 先入库/校验归属（photo 与 thumb 一起），再参与重复检测：内容寻址下同一原图得到同一个 URL，x.photo === item.photo 仍成立。
+    resolveItemPhotos(auth.user.id, [item]);
     const state = readState(auth.user.id);
     const i = state.items.findIndex((x) => x.id === item.id);
     if (i < 0) {
       // 同一件照片在 12 秒内被重复提交（重复点击/页面重渲染后重点）：只保留第一次那条。
       const recent = state.items.find((x) => x.category === item.category && x.name === item.name
         && x.photo === item.photo && now() - Number(x.createdAt || 0) < 12000);
-      if (recent) return sendJson(req, res, 200, { item: recent, deduplicated: true });
+      if (recent) {
+        // 去重丢弃新条目时，刚入库但未被引用的新缩略图一并释放，避免留下孤儿 BLOB。
+        pruneUnreferencedPhotos(auth.user.id, state);
+        return sendJson(req, res, 200, { item: recent, deduplicated: true });
+      }
       if (state.items.length >= MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
       item.code = assignItemCode(state.items, item);
       state.items.push(item);
@@ -2248,8 +2393,9 @@ function lanAddresses() {
   return out;
 }
 
-// 先完成旧数据迁移，再开始监听端口，保证第一个 /api/state 请求拿到的就已经是 URL。
-migrateItemPhotos();
+// 先完成旧数据迁移（含潜在的单品缩略图补图），再开始监听端口，保证健康检查与第一个 /api/state
+// 请求拿到的就已经是最终状态；补图失败只跳过，不会让服务起不来。
+await migrateItemPhotos();
 
 server.listen(PORT, HOST, () => {
   console.log('');

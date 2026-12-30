@@ -1,7 +1,7 @@
-// E1 后端：单品原图独立存储（item_photos）+ /api/photos 受鉴权读取 + 启动迁移 + 自动清理。
+// E1 后端：单品原图/缩略图独立存储（item_photos）+ /api/photos 受鉴权读取 + 启动迁移/补图 + 自动清理。
 // 自己起随机端口临时 server 和临时 DB，不碰生产数据、不调用真实 AI。输出简洁 PASS/FAIL。
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -22,6 +22,13 @@ const PNG_A_URI = 'data:image/png;base64,' + PNG_A.toString('base64');
 const PNG_B_URI = 'data:image/png;base64,' + PNG_B.toString('base64');
 const SVG_TEXT = '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="#c33"/></svg>';
 const SVG_URI = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(SVG_TEXT);
+// 合法的 1x1 WebP（46 字节，比上面的 1x1 PNG 小），用来验证缩略图存储与读取。
+const WEBP_TINY = Buffer.from('UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v89WAAAAA==', 'base64');
+const WEBP_TINY_URI = 'data:image/webp;base64,' + WEBP_TINY.toString('base64');
+
+// 默认测试环境指向一个必定失败的 helper，确保“补图不可用”的降级路径在所有机器上都可复现。
+// 需要验证真实补图时，用例会显式传 YISHEN_THUMB_PYTHON 指向成功 stub。
+let FAIL_THUMB_PY = '';
 
 function cleanEnv() {
   return {
@@ -35,6 +42,7 @@ function cleanEnv() {
     YISHEN_AI_NEW_USER_DAILY_LIMIT: '',
     YISHEN_ADMIN_EMAIL: '',
     YISHEN_REMBG_PYTHON: '/nonexistent/yishen-test-rembg-python',
+    YISHEN_THUMB_PYTHON: FAIL_THUMB_PY || '/nonexistent/yishen-test-thumb-python',
     YISHEN_REG_LIMIT_PER_HOUR: '0',
   };
 }
@@ -49,12 +57,12 @@ async function freePort() {
 
 const servers = [];
 
-async function startServer({ dbFile }) {
+async function startServer({ dbFile, env = {} }) {
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const child = spawn(process.execPath, ['server.mjs'], {
     cwd: ROOT,
-    env: { ...cleanEnv(), PORT: String(port), HOST: '127.0.0.1', YISHEN_DB: dbFile },
+    env: { ...cleanEnv(), PORT: String(port), HOST: '127.0.0.1', YISHEN_DB: dbFile, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
@@ -180,6 +188,8 @@ async function step(name, fn) {
 }
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'ys-media-test-'));
+FAIL_THUMB_PY = path.join(TMP, 'fail-thumb-python.sh');
+fs.writeFileSync(FAIL_THUMB_PY, '#!/bin/sh\nexit 3\n', { mode: 0o755 });
 const DB_FILE = path.join(TMP, 'media.sqlite');
 let migratedVersion = 0;
 let migratedPhotos = [];
@@ -465,6 +475,159 @@ try {
     assert.equal(photoRows(DB_FILE, E.user.id).length, 1);
   });
 
+  await step('thumb 契约：允许空串/URL，非法格式 400、超长 413、引用别人/不存在的图 400，旧客户端不传时为空', async () => {
+    const V = await newUser(srv, 'thumb-contract');
+    const noThumb = await V.request('POST', '/api/items', {
+      item: makeItem('v1', { name: '旧客户端无 thumb', photo: PNG_A_URI }),
+    });
+    assert.equal(noThumb.status, 201, JSON.stringify(noThumb.data));
+    assert.equal(noThumb.data.item.thumb, '', '旧客户端不传 thumb 时返回空串');
+    const before = JSON.parse(await readStateText(V));
+    assert.equal(before.items.find((x) => x.id === 'v1').thumb, '', 'state 中旧客户端单品 thumb 为空');
+    const rowsBefore = photoRows(DB_FILE, V.user.id).length;
+
+    const badUrl = await V.request('POST', '/api/items', {
+      item: makeItem('v2', { photo: '', thumb: 'https://example.test/thumb.webp' }),
+    });
+    assert.equal(badUrl.status, 400, 'https 缩略图必须拒绝');
+    const badData = await V.request('POST', '/api/items', {
+      item: makeItem('v3', { photo: PNG_B_URI, thumb: 'data:image/webp;base64,@@@' }),
+    });
+    assert.equal(badData.status, 400, '无法解码的缩略图 data URI 必须拒绝');
+    assert.equal(photoRows(DB_FILE, V.user.id).length, rowsBefore, '校验失败时连原图也不能先入库');
+    const huge = 'data:image/webp;base64,' + 'A'.repeat(600_000);
+    const hugeRes = await V.request('POST', '/api/items', {
+      item: makeItem('v4', { photo: '', thumb: huge }),
+    });
+    assert.equal(hugeRes.status, 413, '超过 MAX_THUMB 的缩略图必须 413');
+
+    const other = await newUser(srv, 'thumb-contract-other');
+    const otherItem = await other.request('POST', '/api/items', {
+      item: makeItem('o1', { photo: PNG_B_URI }),
+    });
+    assert.equal(otherItem.status, 201);
+    const stealThumb = await V.request('POST', '/api/items', {
+      item: makeItem('v5', { photo: '', thumb: otherItem.data.item.photo }),
+    });
+    assert.equal(stealThumb.status, 400, '引用别人的缩略图 URL 必须 400');
+    const missingThumb = await V.request('POST', '/api/items', {
+      item: makeItem('v6', { photo: '', thumb: '/api/photos/' + 'b'.repeat(64) }),
+    });
+    assert.equal(missingThumb.status, 400, '引用不存在的缩略图 URL 必须 400');
+
+    assert.equal(photoRows(DB_FILE, V.user.id).length, rowsBefore, '被拒绝的缩略图写入不能留下 BLOB');
+    const after = JSON.parse(await readStateText(V));
+    assert.deepEqual(after.items.map((x) => x.id), ['v1'], '被拒绝的写入不能改动 state');
+  });
+
+  await step('上传带 thumb：photo/thumb 都转独立 URL，thumb 为更小的 image/webp，删除后一起 404 且 DB 行释放', async () => {
+    const T = await newUser(srv, 'thumb-upload');
+    const r = await T.request('POST', '/api/items', {
+      item: makeItem('t1', { name: '带缩略图的白T', photo: PNG_A_URI, thumb: WEBP_TINY_URI }),
+    });
+    assert.equal(r.status, 201, JSON.stringify(r.data).slice(0, 300));
+    const photoUrl = r.data.item.photo;
+    const thumbUrl = r.data.item.thumb;
+    const photoHash = sha256(PNG_A);
+    const thumbHash = sha256(WEBP_TINY);
+    assert.equal(photoUrl, `/api/photos/${photoHash}`);
+    assert.equal(thumbUrl, `/api/photos/${thumbHash}`);
+    assert.equal(PHOTO_URL.test(thumbUrl), true);
+
+    const text = await readStateText(T);
+    assert.ok(!text.includes('data:image'), 'state 不应含 data:image');
+    const st = JSON.parse(text);
+    assert.equal(st.items[0].photo, photoUrl);
+    assert.equal(st.items[0].thumb, thumbUrl);
+
+    const rows = photoRows(DB_FILE, T.user.id);
+    assert.equal(rows.length, 2, '原图和缩略图各存一行');
+    assert.deepEqual(rows.map((x) => x.mime).sort(), ['image/png', 'image/webp']);
+    assert.ok(Buffer.from(rows.find((x) => x.hash === thumbHash).data).equals(WEBP_TINY), '缩略图 BLOB 应原样入库');
+
+    const photoRes = await T.raw(photoUrl);
+    assert.equal(photoRes.status, 200);
+    assert.equal(photoRes.headers.get('content-type'), 'image/png');
+    const photoBytes = Buffer.from(await photoRes.arrayBuffer());
+    assert.ok(photoBytes.equals(PNG_A));
+
+    const thumbRes = await T.raw(thumbUrl);
+    assert.equal(thumbRes.status, 200);
+    assert.equal(thumbRes.headers.get('content-type'), 'image/webp');
+    assert.equal(thumbRes.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+    assert.equal(thumbRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.ok(thumbRes.headers.get('etag'), '缩略图应带 ETag');
+    const thumbBytes = Buffer.from(await thumbRes.arrayBuffer());
+    assert.ok(thumbBytes.equals(WEBP_TINY));
+    assert.ok(thumbBytes.length < photoBytes.length, '缩略图字节数应小于原图');
+    const thumbHead = await T.raw(thumbUrl, { method: 'HEAD' });
+    assert.equal(thumbHead.status, 200);
+    assert.equal(Number(thumbHead.headers.get('content-length')), WEBP_TINY.length);
+
+    const del = await T.request('DELETE', '/api/items/t1');
+    assert.equal(del.status, 200);
+    assert.ok(!JSON.stringify(del.data.state).includes('data:image'));
+    assert.equal((await T.raw(photoUrl)).status, 404, '删除单品后原图应 404');
+    assert.equal((await T.raw(thumbUrl)).status, 404, '删除单品后缩略图应 404');
+    assert.equal(photoRows(DB_FILE, T.user.id).length, 0, '删除单品后原图与缩略图 DB 行都应释放');
+  });
+
+  await step('共享原图/缩略图：任一单品仍引用时不误删，最后一条删除后一起释放', async () => {
+    const S = await newUser(srv, 'thumb-share');
+    const r1 = await S.request('POST', '/api/items', {
+      item: makeItem('s1', { name: '共享图一', photo: PNG_B_URI, thumb: WEBP_TINY_URI }),
+    });
+    const r2 = await S.request('POST', '/api/items', {
+      item: makeItem('s2', { name: '共享图二', photo: PNG_B_URI, thumb: WEBP_TINY_URI }),
+    });
+    assert.equal(r1.status, 201, JSON.stringify(r1.data).slice(0, 300));
+    assert.equal(r2.status, 201, JSON.stringify(r2.data).slice(0, 300));
+    const photoUrl = r1.data.item.photo;
+    const thumbUrl = r1.data.item.thumb;
+    assert.equal(r2.data.item.photo, photoUrl);
+    assert.equal(r2.data.item.thumb, thumbUrl);
+    assert.equal(photoRows(DB_FILE, S.user.id).length, 2, '共享原图和缩略图各只存一行');
+
+    assert.equal((await S.request('DELETE', '/api/items/s1')).status, 200);
+    assert.equal((await S.raw(photoUrl)).status, 200, '仍有单品引用时原图不能删');
+    assert.equal((await S.raw(thumbUrl)).status, 200, '仍有单品引用时缩略图不能删');
+    assert.equal(photoRows(DB_FILE, S.user.id).length, 2);
+
+    assert.equal((await S.request('DELETE', '/api/items/s2')).status, 200);
+    assert.equal((await S.raw(photoUrl)).status, 404);
+    assert.equal((await S.raw(thumbUrl)).status, 404);
+    assert.equal(photoRows(DB_FILE, S.user.id).length, 0);
+  });
+
+  await step('SVG 无 thumb：导入与示例都自动复用 photo URL，不额外生成/入库缩略图', async () => {
+    const I = await newUser(srv, 'thumb-svg');
+    const imp = await I.request('POST', '/api/import', {
+      items: [makeItem('svg-imp', { name: '导入SVG', photo: SVG_URI })], outfits: [], meta: {},
+    });
+    assert.equal(imp.status, 200, JSON.stringify(imp.data).slice(0, 300));
+    const impItem = imp.data.state.items.find((x) => x.id === 'svg-imp');
+    const svgUrl = `/api/photos/${sha256(Buffer.from(SVG_TEXT, 'utf8'))}`;
+    assert.equal(impItem.photo, svgUrl);
+    assert.equal(impItem.thumb, svgUrl, '导入的 SVG 无 thumb 时 thumb 应等于 photo URL');
+    assert.equal(photoRows(DB_FILE, I.user.id).length, 1, 'SVG 复用 URL，不应多存一张缩略图');
+
+    const samples = makeSampleItems('thumb-svg');
+    const smp = await I.request('POST', '/api/items/sample', { items: samples });
+    assert.equal(smp.status, 200, JSON.stringify(smp.data).slice(0, 300));
+    assert.equal(smp.data.added, samples.length);
+    const text = await readStateText(I);
+    assert.ok(!text.includes('data:image'));
+    const st = JSON.parse(text);
+    for (const sample of samples) {
+      const it = st.items.find((x) => x.id === sample.id);
+      assert.ok(it, `示例 ${sample.id} 应已加入`);
+      assert.match(it.photo, PHOTO_URL);
+      assert.equal(it.thumb, it.photo, `示例 ${sample.id} 的 thumb 应复用 SVG 原图 URL`);
+    }
+    const expectedRows = new Set(st.items.map((x) => x.photo)).size;
+    assert.equal(photoRows(DB_FILE, I.user.id).length, expectedRows, '只存原图行，SVG 不额外生成缩略图');
+  });
+
   await step('删除账号：item_photos 随 users 外键级联清理', async () => {
     const G = await newUser(srv, 'g');
     const r = await G.request('POST', '/api/items', { item: makeItem('g1', { name: '删号图', photo: PNG_A_URI }) });
@@ -520,6 +683,8 @@ try {
       assert.equal(p2, `/api/photos/${sha256(Buffer.from(SVG_TEXT, 'utf8'))}`);
       assert.equal(p3, '', '无法解码的旧 data URI 应清空，不能继续留在 state');
       assert.equal(p4, '');
+      assert.equal(st.items.find((x) => x.id === 'legacy-2').thumb, p2, '旧 SVG 原图的 thumb 应复用 URL');
+      assert.ok(!st.items.find((x) => x.id === legacyId).thumb, 'helper 不可用时位图 thumb 留空，不影响启动');
 
       const log = srvM.output();
       assert.match(log, /启动迁移：2 张单品原图已入库并替换为 URL（1 个账号），清理 1 张无法解码的旧照片/);
@@ -550,9 +715,181 @@ try {
       assert.equal(photoRows(MIG_DB, F.user.id).length, 2);
       assert.ok(!srvM.output().includes('启动迁移'), '第二次启动不应再报迁移');
     });
+
+    await step('启动迁移补 SVG thumb：无 thumb 的 SVG 原图 -> thumb=photo URL，state 无 data:image；再启动幂等不改 version', async () => {
+      const SVG_DB = path.join(TMP, 'migration-svg.sqlite');
+      let srvS = await startServer({ dbFile: SVG_DB });
+      let U;
+      try {
+        U = await newUser(srvS, 'mig-svg');
+        await srvS.stop();
+        const db = new DatabaseSync(SVG_DB);
+        try {
+          const row = db.prepare('SELECT data FROM states WHERE user_id = ?').get(U.user.id);
+          const legacy = JSON.parse(row.data);
+          legacy.items = [makeItem('legacy-svg', { name: '旧SVG', photo: SVG_URI })];
+          db.prepare('UPDATE states SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ?')
+            .run(JSON.stringify(legacy), Date.now(), U.user.id);
+        } finally { db.close(); }
+
+        srvS = await startServer({ dbFile: SVG_DB });
+        U.base = srvS.base;
+        const text = await readStateText(U);
+        assert.ok(!text.includes('data:image'), '迁移后 state 不应含 data:image');
+        const st = JSON.parse(text);
+        const it = st.items.find((x) => x.id === 'legacy-svg');
+        const expected = `/api/photos/${sha256(Buffer.from(SVG_TEXT, 'utf8'))}`;
+        assert.equal(it.photo, expected);
+        assert.equal(it.thumb, expected, 'SVG 的 thumb 应复用原图 URL');
+        assert.equal(photoRows(SVG_DB, U.user.id).length, 1, 'SVG 不应额外生成位图缩略图');
+        const log1 = srvS.output();
+        assert.match(log1, /启动迁移：1 张单品原图已入库并替换为 URL（1 个账号）/, log1);
+        assert.ok(!log1.includes('data:image'), '迁移日志不能打印图片内容');
+        const version = st.version;
+
+        await srvS.stop();
+        srvS = await startServer({ dbFile: SVG_DB });
+        U.base = srvS.base;
+        const st2 = JSON.parse(await readStateText(U));
+        assert.equal(st2.version, version, '第二次启动不应再改 state version');
+        assert.equal(st2.items.find((x) => x.id === 'legacy-svg').thumb, expected);
+        assert.equal(photoRows(SVG_DB, U.user.id).length, 1);
+        assert.ok(!srvS.output().includes('启动迁移'), '第二次启动不应再报迁移');
+      } finally {
+        await srvS.stop();
+      }
+    });
+
+    await step('启动迁移补位图 thumb：YISHEN_THUMB_PYTHON 指向成功 stub 时生成 WebP 入库，重启幂等', async () => {
+      const stub = path.join(TMP, 'thumb-ok-stub.sh');
+      fs.writeFileSync(stub, ['#!/bin/sh', 'cat >/dev/null', `printf '%s\\n' '${WEBP_TINY_URI}'`, ''].join('\n'), { mode: 0o755 });
+      const BITMAP_DB = path.join(TMP, 'migration-bitmap.sqlite');
+      let srvB = await startServer({ dbFile: BITMAP_DB, env: { YISHEN_THUMB_PYTHON: stub } });
+      let U;
+      try {
+        U = await newUser(srvB, 'mig-bmp');
+        await srvB.stop();
+        const db = new DatabaseSync(BITMAP_DB);
+        try {
+          const row = db.prepare('SELECT data FROM states WHERE user_id = ?').get(U.user.id);
+          const legacy = JSON.parse(row.data);
+          legacy.items = [makeItem('legacy-bmp', { name: '旧位图', photo: PNG_B_URI })];
+          db.prepare('UPDATE states SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ?')
+            .run(JSON.stringify(legacy), Date.now(), U.user.id);
+        } finally { db.close(); }
+
+        srvB = await startServer({ dbFile: BITMAP_DB, env: { YISHEN_THUMB_PYTHON: stub } });
+        U.base = srvB.base;
+        const text = await readStateText(U);
+        assert.ok(!text.includes('data:image'), '迁移后 state 不应含 data:image');
+        const st = JSON.parse(text);
+        const it = st.items.find((x) => x.id === 'legacy-bmp');
+        const photoUrl = `/api/photos/${sha256(PNG_B)}`;
+        const thumbUrl = `/api/photos/${sha256(WEBP_TINY)}`;
+        assert.equal(it.photo, photoUrl);
+        assert.equal(it.thumb, thumbUrl, '位图无 thumb 时应生成并写入 WebP 缩略图 URL');
+
+        const rows = photoRows(BITMAP_DB, U.user.id);
+        assert.equal(rows.length, 2, '原图与生成的缩略图各入库一行');
+        const thumbRow = rows.find((x) => x.hash === sha256(WEBP_TINY));
+        assert.ok(thumbRow, '缩略图应入库');
+        assert.equal(thumbRow.mime, 'image/webp');
+        assert.ok(Buffer.from(thumbRow.data).equals(WEBP_TINY));
+
+        const tr = await U.raw(thumbUrl);
+        assert.equal(tr.status, 200);
+        assert.equal(tr.headers.get('content-type'), 'image/webp');
+        assert.ok(Buffer.from(await tr.arrayBuffer()).equals(WEBP_TINY));
+        assert.match(srvB.output(), /新生成 1 张/, srvB.output());
+        assert.ok(!srvB.output().includes('data:image') && !srvB.output().includes(WEBP_TINY.toString('base64').slice(0, 12)), '补图日志不能打印图片内容');
+        const version = st.version;
+
+        await srvB.stop();
+        srvB = await startServer({ dbFile: BITMAP_DB, env: { YISHEN_THUMB_PYTHON: stub } });
+        U.base = srvB.base;
+        const st2 = JSON.parse(await readStateText(U));
+        assert.equal(st2.version, version, '补图后再次启动不应再改 version');
+        assert.equal(st2.items.find((x) => x.id === 'legacy-bmp').thumb, thumbUrl);
+        assert.equal(photoRows(BITMAP_DB, U.user.id).length, 2);
+        assert.ok(!srvB.output().includes('启动迁移'), '第二次启动不应再报迁移');
+      } finally {
+        await srvB.stop();
+      }
+    });
+
+    await step('补图 helper 失败可降级：清理坏/失效 thumb，位图 thumb 留空，迁移照常完成且不中断启动', async () => {
+      const FAIL_DB = path.join(TMP, 'migration-fail.sqlite');
+      let srvF = await startServer({ dbFile: FAIL_DB, env: { YISHEN_THUMB_PYTHON: FAIL_THUMB_PY } });
+      let U;
+      try {
+        U = await newUser(srvF, 'mig-fail');
+        await srvF.stop();
+        const db = new DatabaseSync(FAIL_DB);
+        try {
+          const row = db.prepare('SELECT data FROM states WHERE user_id = ?').get(U.user.id);
+          const legacy = JSON.parse(row.data);
+          legacy.items = [
+            makeItem('fail-bmp', { name: '位图补图失败', photo: PNG_A_URI }),
+            makeItem('fail-thumb', { name: '坏缩略图', photo: '', thumb: 'data:image/webp;base64,@@@' }),
+            makeItem('stale-thumb', { name: '失效缩略图', photo: '', thumb: '/api/photos/' + 'c'.repeat(64) }),
+          ];
+          db.prepare('UPDATE states SET data = ?, version = version + 1, updated_at = ? WHERE user_id = ?')
+            .run(JSON.stringify(legacy), Date.now(), U.user.id);
+        } finally { db.close(); }
+
+        srvF = await startServer({ dbFile: FAIL_DB, env: { YISHEN_THUMB_PYTHON: FAIL_THUMB_PY } });
+        U.base = srvF.base;
+        const text = await readStateText(U);
+        assert.ok(!text.includes('data:image'), '迁移后 state 不应含 data:image');
+        const st = JSON.parse(text);
+        const bmp = st.items.find((x) => x.id === 'fail-bmp');
+        assert.equal(bmp.photo, `/api/photos/${sha256(PNG_A)}`, '原图迁移不能因补图失败而中断');
+        assert.ok(!bmp.thumb, 'helper 失败时位图 thumb 应留空');
+        assert.equal(st.items.find((x) => x.id === 'fail-thumb').thumb, '', '无法解码的 thumb data URI 应清空');
+        assert.equal(st.items.find((x) => x.id === 'stale-thumb').thumb, '', 'DB 无记录的 thumb URL 应清空');
+        assert.equal(photoRows(FAIL_DB, U.user.id).length, 1, '只入库有效原图，不生成缩略图');
+        const log = srvF.output();
+        assert.match(log, /启动迁移：/, '迁移应完成并记录数量');
+        assert.match(log, /跳过 1 张/, '日志应报告跳过的补图数量');
+        assert.ok(!log.includes('data:image'), '迁移日志不能打印图片内容');
+        const version = st.version;
+
+        // 同一 helper 再次启动：仍跳过补图，但不再改 state/version。
+        await srvF.stop();
+        srvF = await startServer({ dbFile: FAIL_DB, env: { YISHEN_THUMB_PYTHON: FAIL_THUMB_PY } });
+        U.base = srvF.base;
+        const st2 = JSON.parse(await readStateText(U));
+        assert.equal(st2.version, version, '补图失败不应让后续启动反复改 version');
+        assert.equal(photoRows(FAIL_DB, U.user.id).length, 1);
+        assert.ok(!srvF.output().includes('启动迁移'), '第二次启动不应再报迁移');
+      } finally {
+        await srvF.stop();
+      }
+    });
   } finally {
     await srvM.stop();
   }
+
+  await step('tools/make-thumb.py：语法通过、--check 结果明确、非法输入非 0 退出（本地无 Pillow 不算失败）', async () => {
+    const script = path.join(ROOT, 'tools', 'make-thumb.py');
+    const src = fs.readFileSync(script, 'utf8');
+    assert.match(src, /method\s*=\s*4/, 'helper 应使用 WebP method 4');
+    assert.match(src, /payload\.get\('maxDim',\s*240\)/, 'helper 默认 maxDim 应为 240');
+    assert.match(src, /payload\.get\('quality',\s*72\)/, 'helper 默认 quality 应为 72');
+
+    const parse = spawnSync('python3', ['-c', 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())', script], { encoding: 'utf8' });
+    assert.equal(parse.status, 0, parse.stderr || 'python 语法检查失败');
+
+    const chk = spawnSync('python3', [script, '--check'], { encoding: 'utf8' });
+    if (chk.status === 0) {
+      assert.match(chk.stdout, /ok Pillow/, 'Pillow 可用时 --check 应报告 ok');
+    } else {
+      assert.match(String(chk.stderr || ''), /Pillow|WebP/i, '无 Pillow 时 --check 应说明原因');
+    }
+
+    const bad = spawnSync('python3', [script], { input: 'not json', encoding: 'utf8' });
+    assert.notEqual(bad.status, 0, '非法输入必须非 0 退出');
+  });
 } catch (err) {
   failed += 1;
   console.log('FAIL  setup');
