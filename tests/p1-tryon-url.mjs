@@ -1,4 +1,4 @@
-// E3：AI 真人上身图不再把 data URI 塞进 DOM。
+// E3：AI 上身图不再把 data URI 塞进 DOM。
 // 虚拟模特用 /api/ai/renders/<key> 短地址；用我的照片时用临时 blob 地址，离开试衣页即释放。
 // 自己起临时 server + Chrome；AI 请求用 CDP 本地拦截，不消耗真实额度。
 import fs from 'node:fs';
@@ -65,11 +65,11 @@ try {
   await c.evaluate(`document.querySelector('[data-action="load-sample"]').click()`);
   await c.waitFor('document.querySelectorAll(".stat").length === 3', { timeout: 20000 });
 
-  // 点“直接给我搭一套”，再进 AI 真人试衣页。
+  // 点“直接给我搭一套”，再进 AI 上身页。
   await c.evaluate(`document.querySelector('[data-action="recommend"]').click()`);
   await c.waitFor('!!document.querySelector(".screen[aria-label=搭配结果]")', { timeout: 10000 });
   await c.evaluate(`document.querySelector('[data-action="open-tryon"]').click()`);
-  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 真人上身图\\"]")', { timeout: 12000 });
+  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 上身\\"]")', { timeout: 12000 });
 
   const resultPng = await c.evaluate(`(() => { const cv=document.createElement('canvas'); cv.width=320; cv.height=480; const x=cv.getContext('2d'); x.fillStyle='#e8d8c3'; x.fillRect(0,0,320,480); x.fillStyle='#b24f2d'; x.fillRect(70,130,180,240); x.fillStyle='#2b2620'; x.fillRect(120,50,80,70); return cv.toDataURL('image/png'); })()`);
   const resultJpeg = await c.evaluate(`(() => { const cv=document.createElement('canvas'); cv.width=240; cv.height=360; const x=cv.getContext('2d'); x.fillStyle='#d9c7ad'; x.fillRect(0,0,240,360); x.fillStyle='#4f6b52'; x.fillRect(55,90,130,200); x.fillStyle='#2b2620'; x.fillRect(85,35,70,55); return cv.toDataURL('image/jpeg', 0.9); })()`);

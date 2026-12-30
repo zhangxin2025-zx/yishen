@@ -84,7 +84,7 @@ try {
   const aiStatus = await ev('fetch("/api/ai/status").then(r => r.json())');
   ok('假 AI 可用（测试环境）', aiStatus.ready === true, JSON.stringify({ ready: aiStatus.ready }));
   const mode0 = await ev('({ active: document.querySelector(".avatar-mode-btn.is-active")?.innerText.trim(), heading: document.querySelector(".avatar-ai-hero h2")?.innerText.replace(/\\s+/g," "), hasCanvas: !!document.querySelector("#avatarCanvas"), ctaDisabled: document.querySelector("[data-action=open-tryon-avatar]")?.disabled, modelLoaded: document.querySelector(".avatar-ai-hero-model img")?.naturalWidth > 0 })');
-  ok('有 AI 时默认进入 AI 真人试衣，不再先展示人台贴图', mode0.active === 'AI 真人试衣' && mode0.heading === '让真人模特 真正穿上这套' && mode0.hasCanvas === false && mode0.modelLoaded === true, JSON.stringify(mode0));
+  ok('有 AI 时默认进入 AI 上身，不再先展示人台贴图', mode0.active === 'AI 上身' && mode0.heading === '让真人模特 真正穿上这套' && mode0.hasCanvas === false && mode0.modelLoaded === true, JSON.stringify(mode0));
   ok('未选衣服时 CTA 禁用，不会空生成', mode0.ctaDisabled === true);
   await c.screenshot(path.join(OUT, '01-avatar-ai-empty.png'));
 
@@ -92,7 +92,7 @@ try {
   await click('.avatar-option');
   await c.waitFor('document.querySelectorAll(".avatar-ai-chip").length >= 1 && document.querySelector("[data-action=open-tryon-avatar]")?.disabled === false', { timeout: 8000 });
   const picked = await ev('({ chips: [...document.querySelectorAll(".avatar-ai-chip")].map(x => x.innerText.trim()), cta: document.querySelector("[data-action=open-tryon-avatar]")?.innerText.trim(), disabled: document.querySelector("[data-action=open-tryon-avatar]")?.disabled })');
-  ok('点选单品后 hero 立即显示搭配清单并启用真人试衣', picked.chips.length >= 1 && picked.cta.includes('让真人模特穿上这套') && picked.disabled === false, JSON.stringify(picked));
+  ok('点选单品后 hero 立即显示搭配清单并启用 AI 上身', picked.chips.length >= 1 && picked.cta.includes('生成 AI 上身图') && picked.disabled === false, JSON.stringify(picked));
   await c.screenshot(path.join(OUT, '02-avatar-ai-picked.png'));
 
   // 切到快速叠穿：人台画布出现，保留已选单品，并提供回到 AI 的按钮。
@@ -100,7 +100,7 @@ try {
   await c.waitFor('!!document.querySelector("#avatarCanvas") && !!document.querySelector(".avatar-stage")', { timeout: 12000 });
   await c.waitFor('!!document.querySelector("[data-action=open-tryon-avatar]")', { timeout: 12000 });
   const quick = await ev('({ active: document.querySelector(".avatar-mode-btn.is-active")?.innerText.trim(), head: document.querySelector(".avatar-head-sub")?.innerText, cta: document.querySelector("#avatarAiRow [data-action=open-tryon-avatar]")?.innerText.trim(), subtitle: document.querySelector(".avatar-ai-note")?.innerText })');
-  ok('“快速叠穿”保留人台预览并明确标注不是真穿', quick.active === '快速叠穿' && quick.head.includes('只是版型预览') && quick.cta.includes('用 AI 生成真人上身图') && quick.subtitle.includes('才会让 AI 真人穿上这套'), JSON.stringify(quick));
+  ok('“快速叠穿”保留人台预览并明确标注不是真穿', quick.active === '快速叠穿' && quick.head.includes('只是版型预览') && quick.cta.includes('生成 AI 上身图') && quick.subtitle.includes('才会用 AI 生成上身图'), JSON.stringify(quick));
   await c.waitFor('document.querySelector("#avatarCanvas")?.classList.contains("is-ready")', { timeout: 15000 });
   await c.screenshot(path.join(OUT, '03-avatar-quick.png'));
 
@@ -119,16 +119,16 @@ try {
 
   // 点击真人试衣 CTA：进入模特选择页，且带去的是刚选的这一件。
   await click('[data-action="open-tryon-avatar"]');
-  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 真人上身图\\"]")', { timeout: 8000 });
+  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 上身\\"]")', { timeout: 8000 });
   const screen = await ev('({ items: [...document.querySelectorAll(".tryon-set .tryon-item b")].map(x => x.innerText.trim()), models: document.querySelectorAll(".tryon-model").length, run: document.querySelector("[data-action=tryon-run]")?.innerText.trim(), title: document.querySelector(".screen-title")?.innerText.trim(), own: document.querySelector(".tryon-model-own")?.innerText.trim(), identityNote: document.querySelector(".tryon-identity-note")?.innerText.trim() })');
-  ok('进入 AI 真人试衣页时带上了试衣间选中的单品', screen.items.length === picked.chips.length && screen.title === 'AI 真人上身图' && screen.models >= 4 && /生成真人上身图/.test(screen.run || ''), JSON.stringify(screen));
+  ok('进入 AI 上身页时带上了试衣间选中的单品', screen.items.length === picked.chips.length && screen.title === 'AI 上身' && screen.models >= 4 && /生成 AI 上身图/.test(screen.run || ''), JSON.stringify(screen));
   ok('“用我的照片”明确提示人物会重绘，不承诺保留原脸', (screen.own || '').includes('人物会重绘') && (screen.identityNote || '').includes('脸和细节可能和本人有差异'), JSON.stringify({ own: screen.own, identityNote: screen.identityNote }));
   await c.screenshot(path.join(OUT, '04-tryon-picker.png'));
 
   // 关闭返回仍停在 AI 模式。
   await click('[data-action="close-screen"]');
-  await c.waitFor('!!document.querySelector(".avatar-ai-hero") && document.querySelector(".avatar-mode-btn.is-active")?.innerText.includes("AI 真人试衣")', { timeout: 8000 });
-  ok('关闭模特页回到试衣间，仍是 AI 真人试衣模式', true);
+  await c.waitFor('!!document.querySelector(".avatar-ai-hero") && document.querySelector(".avatar-mode-btn.is-active")?.innerText.includes("AI 上身")', { timeout: 8000 });
+  ok('关闭模特页回到试衣间，仍是 AI 上身模式', true);
   ok('整段流程没有误触发 AI 生成', tryonRequests === 0, `tryonRequests=${tryonRequests}`);
   ok('无 JS 运行时错误', c.errors.length === 0, JSON.stringify(c.errors.slice(0, 3)));
 

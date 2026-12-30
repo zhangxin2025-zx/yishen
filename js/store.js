@@ -68,6 +68,11 @@ export const getMe = (opts = {}) => apiRequest('/api/auth/me', opts);
 export const login = (email, password) => apiRequest('/api/auth/login', { method: 'POST', body: { email, password } });
 export const register = (email, password, name) => apiRequest('/api/auth/register', { method: 'POST', body: { email, password, name } });
 export const logout = () => apiRequest('/api/auth/logout', { method: 'POST', body: {} });
+export const resetPassword = (email, code, newPassword) =>
+  apiRequest('/api/auth/reset-password', { method: 'POST', body: { email, code, newPassword } });
+export const getRecoveryInfo = () => apiRequest('/api/auth/recovery');
+export const createRecoveryCode = (currentPassword) =>
+  apiRequest('/api/auth/recovery', { method: 'POST', body: { currentPassword } });
 
 export const getState = (version = '') =>
   apiRequest('/api/state', {

@@ -192,13 +192,13 @@ try {
   await c.evaluate(`document.querySelector('[data-action="recommend"]').click()`);
   await c.waitFor('!!document.querySelector(".screen[aria-label=搭配结果]")', { timeout: 10000 });
   await c.evaluate(`document.querySelector('[data-action="open-tryon"]').click()`);
-  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 真人上身图\\"]")', { timeout: 12000 });
+  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 上身\\"]")', { timeout: 12000 });
 
   // 1) 点生成后请求还挂着，界面立刻回到可离开状态。
   currentMode = 'hold';
   await c.evaluate(`document.querySelector('[data-action="tryon-run"]').click()`);
   await c.waitFor('!!document.querySelector(".tryon-bg-hint")', { timeout: 20000 });
-  const busyUi = await ev(`(() => ({ text: document.querySelector('[data-action="tryon-run"]')?.innerText.trim(), hint: document.querySelector('.tryon-bg-hint')?.innerText.trim() || '', hasScreen: !!document.querySelector('.screen[aria-label="AI 真人上身图"]') }))()`);
+  const busyUi = await ev(`(() => ({ text: document.querySelector('[data-action="tryon-run"]')?.innerText.trim(), hint: document.querySelector('.tryon-bg-hint')?.innerText.trim() || '', hasScreen: !!document.querySelector('.screen[aria-label="AI 上身"]') }))()`);
   ok('生成中立即显示后台提示并可离开', busyUi.hasScreen && busyUi.text.includes('后台') && busyUi.hint.includes('可以离开'), JSON.stringify(busyUi));
   // 故意在图片转换还没提交完时就关掉试衣页，验证搭配上下文在离开后仍被保留。
   await c.evaluate(`document.querySelector('.screen [data-action="close-screen"]').click()`);
@@ -222,11 +222,11 @@ try {
   ok('离开试衣页后任务完成，底部「试衣」出现未读徽标', badge === '1', JSON.stringify({ badge }));
   await c.waitFor(`!JSON.parse(localStorage.getItem('yishen.ai.pending.v1') || '[]').some(p => p.jobId === ${JSON.stringify(firstBody.jobId)})`, { timeout: 8000 });
 
-  // 3) 自动挂图鉴封面：去图鉴应看到这套刚生成的搭配和 AI 封面。
+  // 3) 自动挂图鉴封面：去图鉴应看到这套刚生成的搭配和 AI 上身封面。
   await c.evaluate('location.hash = "#/looks"');
   await c.waitFor('document.querySelectorAll(".look-card").length === 1', { timeout: 10000 });
   const looksUi = await ev(`(() => { const card = document.querySelector('.look-card'); const img = card?.querySelector('.look-cover img'); return { n: document.querySelectorAll('.look-card').length, ai: card?.querySelector('.look-ai-badge')?.innerText.trim() || '', src: img?.getAttribute('src') || '', name: card?.querySelector('.look-card-names')?.innerText || '' }; })()`);
-  ok('未保存的推荐结果生成后自动进图鉴并挂上 AI 封面', looksUi.n === 1 && looksUi.ai.includes('AI 上身') && looksUi.src.startsWith('/api/ai/renders/' + KEY1) && looksUi.name.length > 0, JSON.stringify(looksUi));
+  ok('未保存的推荐结果生成后自动进图鉴并挂上 AI 上身封面', looksUi.n === 1 && looksUi.ai.includes('AI 上身') && looksUi.src.startsWith('/api/ai/renders/' + KEY1) && looksUi.name.length > 0, JSON.stringify(looksUi));
   await c.screenshot(path.join(OUT, '01-looks-cover.png'));
 
   // 4) 进入试衣间看到「最近生成」，未读清除，点开能重新看到成图。
@@ -251,7 +251,7 @@ try {
   await c.evaluate(`document.querySelector('[data-action="recommend"]').click()`);
   await c.waitFor('!!document.querySelector(".screen[aria-label=搭配结果]")', { timeout: 10000 });
   await c.evaluate(`document.querySelector('[data-action="open-tryon"]').click()`);
-  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 真人上身图\\"]")', { timeout: 12000 });
+  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 上身\\"]")', { timeout: 12000 });
   currentMode = 'hold2';
   await c.evaluate(`document.querySelector('[data-action="tryon-run"]').click()`);
   await c.waitFor('!!document.querySelector(".tryon-bg-hint")', { timeout: 20000 });
@@ -275,7 +275,7 @@ try {
   await c.evaluate(`document.querySelector('[data-action="recommend"]').click()`);
   await c.waitFor('!!document.querySelector(".screen[aria-label=搭配结果]")', { timeout: 10000 });
   await c.evaluate(`document.querySelector('[data-action="open-tryon"]').click()`);
-  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 真人上身图\\"]")', { timeout: 12000 });
+  await c.waitFor('!!document.querySelector(".screen[aria-label=\\"AI 上身\\"]")', { timeout: 12000 });
   await c.evaluate(`document.querySelector('[data-action="tryon-model"][data-model="own"]').click()`);
   await c.waitFor('!!document.querySelector("#tryonPhoto")', { timeout: 8000 });
   const { root } = await c.send('DOM.getDocument', { depth: 1 });

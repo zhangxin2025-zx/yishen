@@ -1,4 +1,4 @@
-// 一身 v0.10 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册、AI 任务与额度防护）。
+// 一身 v0.11 —— 静态页面 + Node JSON API（账号、恢复码、会话、数据隔离、审计、注册、AI 任务与额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.10';
+const VERSION = 'v0.11';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
@@ -162,6 +162,13 @@ DB.exec(`
   CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+  );
+
+  -- S5/U4 一次性账号恢复码：每用户只保留一条，重新生成会覆盖旧码；只存 scrypt 哈希，不存明文。
+  CREATE TABLE IF NOT EXISTS recovery_codes (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
   );
 `);
 
@@ -732,6 +739,24 @@ function verifyPassword(password, stored) {
 
 // 不存在的邮箱也走一次等时的 scrypt，避免用耗时判断账号是否存在。
 const DUMMY_PASSWORD_HASH = hashPassword('not-a-real-account-' + crypto.randomBytes(8).toString('hex'));
+
+// S5/U4 恢复码：20 位无歧义字符（31 字符表，约 99 bit 熵）。
+// 展示时按 5 位一组加连字符；校验时忽略大小写、空格和连字符。
+// 与密码一样只存 scrypt 哈希，明文只在生成响应里出现一次。
+const RECOVERY_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const RECOVERY_CODE_LENGTH = 20;
+const RECOVERY_CODE_RE = new RegExp(`^[${RECOVERY_CODE_ALPHABET}]{${RECOVERY_CODE_LENGTH}}$`);
+function generateRecoveryCode() {
+  let out = '';
+  for (let i = 0; i < RECOVERY_CODE_LENGTH; i++) out += RECOVERY_CODE_ALPHABET[crypto.randomInt(RECOVERY_CODE_ALPHABET.length)];
+  return out;
+}
+function formatRecoveryCode(code) {
+  return String(code).match(/.{5}/g)?.join('-') || String(code);
+}
+function normalizeRecoveryCode(raw) {
+  return String(raw ?? '').toUpperCase().replace(/[\s-]+/g, '');
+}
 
 function readCookie(req, name) {
   const raw = req.headers.cookie || '';
@@ -1763,6 +1788,13 @@ function recordLoginFailure(key) {
   }
 }
 
+// S5/U4 恢复码重置失败限流：沿用上面的固定窗口桶结构，但用独立 key 前缀，
+// 只按「邮箱+IP」累计（10 分钟 10 次失败）；不按邮箱全局锁定，避免用错误恢复码把受害者锁在门外。
+// 只统计真正失败的尝试，成功不延长窗口；被 429 拒绝的尝试不计数。
+const RESET_FAIL_EMAIL_IP_LIMIT = 10;
+const RESET_THROTTLE_MESSAGE = '尝试太频繁了，请稍后再试';
+const resetFailureKey = (email, ip) => loginFailureKey('reset-email-ip', email + '\x00' + ip);
+
 // 注册专用：每个 IP 每小时最多 REG_LIMIT_PER_HOUR 次「注册请求」（含失败/重复请求），
 // 计数在内存中，进程重启清零。0 = 关闭（本地自动化测试可用）。
 const registrationBuckets = new Map();
@@ -1875,6 +1907,47 @@ async function handleApi(req, res, url) {
     return sendJson(req, res, 200, { user: publicUser(fresh), csrfToken: s.csrf });
   }
 
+  // S5/U4 忘记密码：邮箱 + 一次性恢复码重置密码（不需要登录，不自动登录）。
+  // 邮箱不存在 / 未生成恢复码 / 恢复码格式或内容不对 / 已过期（用过）统一 400「邮箱或恢复码不对」，
+  // 未知邮箱和未生成恢复码的账号也走一次等时 scrypt，避免按耗时枚举账号。
+  if (m === 'POST' && p === '/api/auth/reset-password') {
+    // 与登录/注册共用按 IP 的 auth 令牌桶（30 次/10 分钟）：先计数再读 body。
+    const authBucket = rateLimitInfo('auth:' + ip, 30, 10 * 60_000);
+    if (!authBucket.ok) throw bad(RESET_THROTTLE_MESSAGE, 429, { 'Retry-After': String(authBucket.retryAfter) });
+    const body = await readBody(req);
+    const email = cleanEmail(body.email);
+    const emailIpKey = resetFailureKey(email, ip);
+    const lockSeconds = loginFailureBlock(emailIpKey, RESET_FAIL_EMAIL_IP_LIMIT);
+    if (lockSeconds > 0) throw bad(RESET_THROTTLE_MESSAGE, 429, { 'Retry-After': String(lockSeconds) });
+    const nextPassword = checkPassword(body.newPassword);
+    const code = normalizeRecoveryCode(body.code);
+    const formatOk = RECOVERY_CODE_RE.test(code);
+    const user = DB.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const rec = user ? DB.prepare('SELECT code_hash FROM recovery_codes WHERE user_id = ?').get(user.id) : null;
+    // formatOk 为 false 时直接算失败（不做 scrypt）；格式合法但邮箱/恢复码不存在时对 dummy 哈希做等时校验。
+    const ok = formatOk && verifyPassword(code, rec ? rec.code_hash : DUMMY_PASSWORD_HASH) && Boolean(user && rec);
+    if (!ok) {
+      recordLoginFailure(emailIpKey);
+      audit(user?.id || null, 'auth.password_reset_failed', email, req);
+      throw bad('邮箱或恢复码不对', 400);
+    }
+    const t = now();
+    DB.exec('BEGIN IMMEDIATE');
+    try {
+      DB.prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?').run(hashPassword(nextPassword), t, user.id);
+      // 所有设备立即退出；恢复码一次性消耗（成功后再次使用会走上面的统一失败路径）。
+      DB.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+      DB.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(user.id);
+      DB.exec('COMMIT');
+    } catch (e) {
+      DB.exec('ROLLBACK');
+      throw e;
+    }
+    // 停用账号允许重置（不自动启用）；登录仍由 disabled 检查拦截。审计绝不写恢复码或密码。
+    audit(user.id, 'auth.password_reset', '使用恢复码重置密码，已退出全部会话', req);
+    return sendJson(req, res, 200, { ok: true });
+  }
+
   if (m === 'GET' && p === '/api/auth/me') {
     const auth = requireAuth(req);
     const u = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
@@ -1943,6 +2016,28 @@ async function handleApi(req, res, url) {
     audit(auth.user.id, 'auth.logout', '', req);
     res.setHeader('Set-Cookie', cookieLine(req, '', 0));
     return sendJson(req, res, 200, { ok: true });
+  }
+
+  // S5/U4 账号恢复码：只返回是否存在和生成时间，绝不返回明文或哈希。
+  if (m === 'GET' && p === '/api/auth/recovery') {
+    const rec = DB.prepare('SELECT created_at FROM recovery_codes WHERE user_id = ?').get(auth.user.id);
+    return sendJson(req, res, 200, { exists: Boolean(rec), createdAt: rec ? rec.created_at : null });
+  }
+
+  // 已登录时生成/重新生成恢复码；明文只在这一个响应里出现，旧码立即失效（覆盖写入）。
+  // 走上面的 checkWrite（CSRF / Origin）校验。
+  if (m === 'POST' && p === '/api/auth/recovery') {
+    const body = await readBody(req);
+    const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
+    if (!verifyPassword(String(body.currentPassword || ''), fresh.password_hash)) throw bad('当前密码不对', 401);
+    const code = generateRecoveryCode();
+    const t = now();
+    DB.prepare(
+      `INSERT INTO recovery_codes (user_id, code_hash, created_at) VALUES (?,?,?)
+       ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash, created_at = excluded.created_at`,
+    ).run(auth.user.id, hashPassword(code), t);
+    audit(auth.user.id, 'account.recovery_create', '', req);
+    return sendJson(req, res, 200, { code: formatRecoveryCode(code), createdAt: t });
   }
 
   if (m === 'POST' && p === '/api/auth/password') {

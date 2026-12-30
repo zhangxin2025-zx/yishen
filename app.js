@@ -1,9 +1,9 @@
-// 一身 · 电子衣橱 PWA —— v0.10 账号版（AI 后台任务 · 最近生成）
+// 一身 · 电子衣橱 PWA —— v0.11 账号版（账号恢复码 · AI 上身）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
   ApiError, setCsrfToken, getCsrfToken, onUnauthorized,
-  getMe, login, register, logout,
+  getMe, login, register, logout, resetPassword, getRecoveryInfo, createRecoveryCode,
   getState, saveItem, addSampleItems, removeSampleItems, deleteItem as deleteItemApi,
   saveOutfit, wearOutfit as wearOutfitApi, setCalendarPlan, deleteOutfit as deleteOutfitApi,
   patchMeta, importData, clearData,
@@ -40,10 +40,13 @@ const state = {
     authBusy: false,
     authLoginEmail: '',
     authError: '',
+    authNotice: '',
     bootError: '',
     offline: false,
     syncing: false,
     settingsLoaded: false,
+    recovery: null,
+    recoveryCode: '',
     sessions: [],
     audits: [],
     admin: null,
@@ -83,7 +86,7 @@ let sampleBusy = false;
 let avatarView = null;
 let avatarImportSeq = 0;
 let modalReturnFocus = null;
-// AI 试穿后台任务：内存里跟踪正在进行的请求，localStorage 只存任务元数据（不存照片/结果）。
+// AI 上身后台任务：内存里跟踪正在进行的请求，localStorage 只存任务元数据（不存照片/结果）。
 const AI_PENDING_KEY = 'yishen.ai.pending.v1';
 const aiJobRunners = new Map();
 const aiRecentBlobUrls = new Map();
@@ -171,6 +174,32 @@ function toast(message) {
   requestAnimationFrame(() => el.classList.add('show'));
   clearTimeout(toast._timer);
   toast._timer = setTimeout(() => el.classList.remove('show'), 2400);
+}
+
+async function copyText(text) {
+  const value = String(text || '');
+  if (!value) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {}
+  // 非安全上下文/旧浏览器：退回选中文本 + execCommand。
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = value;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 /* ---------- 站内确认弹层 ---------- */
@@ -398,6 +427,10 @@ function dropAuth() {
   state.ui.renderModel = DEFAULT_VIRTUAL_MODEL;
   state.ui.authBusy = false;
   state.ui.authError = '';
+  state.ui.authMode = 'login';
+  state.ui.authNotice = '';
+  state.ui.recovery = null;
+  state.ui.recoveryCode = '';
   state.ui.bootError = '';
   state.ui.offline = false;
   state.ui.syncing = false;
@@ -436,12 +469,22 @@ function maybeRefreshWeather() {
 
 async function submitAuth() {
   if (state.ui.authBusy) return;
+  const mode = state.ui.authMode;
+  const reset = mode === 'reset';
   const email = (document.getElementById('authEmail')?.value || '').trim();
   const password = document.getElementById('authPassword')?.value || '';
+  const code = (document.getElementById('authRecoveryCode')?.value || '').trim();
+  const again = document.getElementById('authPassword2')?.value || '';
   const name = (document.getElementById('authName')?.value || '').trim();
   state.ui.authLoginEmail = email;
-  if (!email || !password) {
-    state.ui.authError = '请填邮箱和密码';
+  state.ui.authNotice = '';
+  if (!email || !password || (reset && !code)) {
+    state.ui.authError = reset ? '请填邮箱、恢复码和新密码' : '请填邮箱和密码';
+    render();
+    return;
+  }
+  if (reset && password !== again) {
+    state.ui.authError = '两次输入的新密码不一样';
     render();
     return;
   }
@@ -450,7 +493,18 @@ async function submitAuth() {
   const btn = document.querySelector('#authForm button[type="submit"]');
   if (btn) { btn.disabled = true; btn.textContent = '请稍等…'; }
   try {
-    const result = state.ui.authMode === 'register'
+    if (reset) {
+      await resetPassword(email, code, password);
+      state.ui.authBusy = false;
+      state.ui.authMode = 'login';
+      state.ui.authLoginEmail = email;
+      state.ui.authNotice = '密码已重置，请用新密码登录';
+      state.ui.authError = '';
+      render({ resetScroll: true });
+      toast('密码已重置，请用新密码登录');
+      return;
+    }
+    const result = mode === 'register'
       ? await register(email, password, name)
       : await login(email, password);
     setCsrfToken(result.csrfToken);
@@ -475,12 +529,16 @@ async function submitAuth() {
 async function loadSettingsData() {
   if (!state.auth) return;
   try {
-    const [audits, sessions, ai, myAi] = await Promise.all([getSecurityAudit(), listSessions(), getAiStatus().catch(() => null), getMyAiConfig().catch(() => null)]);
+    const [audits, sessions, ai, myAi, recovery] = await Promise.all([
+      getSecurityAudit(), listSessions(), getAiStatus().catch(() => null), getMyAiConfig().catch(() => null),
+      getRecoveryInfo().catch(() => null),
+    ]);
     if (!state.auth) return;
     state.ui.audits = audits;
     state.ui.sessions = sessions;
     if (ai) state.ui.aiStatus = ai;
     state.ui.myAiConfig = myAi;
+    if (recovery) state.ui.recovery = recovery;
     state.ui.settingsLoaded = true;
     if (state.route === 'settings') render();
   } catch (err) {
@@ -506,6 +564,8 @@ async function loadAdminData() {
 
 function afterRouteEnter() {
   if (!state.auth) return;
+  // 恢复码明文只在设置页本次停留期间显示；离开设置页就不再留在界面上。
+  if (state.route !== 'settings') state.ui.recoveryCode = '';
   ensureAiJobsStarted();
   if (state.route === 'settings') void loadSettingsData();
   else if (state.route === 'admin') void loadAdminData();
@@ -598,8 +658,9 @@ function renderScreen() {
 /* ---------- 登录 / 启动 ---------- */
 
 function renderAuth() {
-  const mode = state.ui.authMode === 'register' ? 'register' : 'login';
+  const mode = state.ui.authMode === 'register' ? 'register' : state.ui.authMode === 'reset' ? 'reset' : 'login';
   const busy = state.ui.authBusy;
+  const reset = mode === 'reset';
   return `
     <main class="page auth-page">
       <header class="auth-hero">
@@ -608,10 +669,13 @@ function renderAuth() {
         <p class="hero-sub">你的衣橱，只有你的账号能看见。</p>
       </header>
       <section class="card auth-card">
-        <div class="auth-tabs" role="tablist">
-          <button type="button" class="auth-tab ${mode === 'login' ? 'is-active' : ''}" data-action="auth-mode" data-mode="login">登录</button>
-          <button type="button" class="auth-tab ${mode === 'register' ? 'is-active' : ''}" data-action="auth-mode" data-mode="register">创建账号</button>
-        </div>
+        ${reset
+          ? `<button type="button" class="back-link auth-back" data-action="auth-mode" data-mode="login">${icon('arrow-left', 16)} 返回登录</button>`
+          : `<div class="auth-tabs" role="tablist">
+              <button type="button" class="auth-tab ${mode === 'login' ? 'is-active' : ''}" data-action="auth-mode" data-mode="login">登录</button>
+              <button type="button" class="auth-tab ${mode === 'register' ? 'is-active' : ''}" data-action="auth-mode" data-mode="register">创建账号</button>
+            </div>`}
+        ${state.ui.authNotice ? `<p class="form-notice" role="status">${esc(state.ui.authNotice)}</p>` : ''}
         <form id="authForm" class="auth-form" novalidate>
           ${mode === 'register'
             ? `<label class="field-label">昵称（可选）<input id="authName" class="text-input" maxlength="30" autocomplete="nickname" placeholder="怎么称呼你"></label>`
@@ -619,13 +683,28 @@ function renderAuth() {
           <label class="field-label">邮箱
             <input id="authEmail" class="text-input" type="email" inputmode="email" autocomplete="email" value="${esc(state.ui.authLoginEmail)}" placeholder="you@example.com">
           </label>
-          <label class="field-label">密码
-            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'register' ? 'new-password' : 'current-password'}" placeholder="${mode === 'register' ? '至少 8 位，含字母和数字' : '输入密码'}">
+          ${reset
+            ? `<label class="field-label">恢复码
+                <input id="authRecoveryCode" class="text-input recovery-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX">
+              </label>`
+            : ''}
+          <label class="field-label">${reset ? '新密码' : '密码'}
+            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" placeholder="${mode === 'login' ? '输入密码' : '至少 8 位，含字母和数字'}">
           </label>
+          ${reset
+            ? `<label class="field-label">再输一次新密码
+                <input id="authPassword2" class="text-input" type="password" autocomplete="new-password" placeholder="确认新密码">
+              </label>`
+            : ''}
           ${state.ui.authError ? `<p class="form-error" role="alert">${esc(state.ui.authError)}</p>` : ''}
-          <button type="submit" class="btn btn-primary btn-block btn-lg" ${busy ? 'disabled' : ''}>${busy ? '请稍等…' : mode === 'register' ? '创建账号' : '登录'}</button>
+          <button type="submit" class="btn btn-primary btn-block btn-lg" ${busy ? 'disabled' : ''}>${busy ? '请稍等…' : reset ? '重置密码' : mode === 'register' ? '创建账号' : '登录'}</button>
         </form>
-        <p class="hint auth-note">衣服和照片保存在你的账号里，别的账号看不到。退出后要重新登录。</p>
+        ${reset
+          ? `<p class="hint auth-note">恢复码在「设置 → 账号恢复码」生成，只能使用一次；重置后所有设备都需要用新密码重新登录。</p>`
+          : mode === 'login'
+            ? `<div class="auth-forgot-row"><button type="button" class="link-btn" data-action="auth-mode" data-mode="reset">忘记密码？用恢复码重置</button></div>
+               <p class="hint auth-note">衣服和照片保存在你的账号里，别的账号看不到。记得在设置里提前生成恢复码。</p>`
+            : `<p class="hint auth-note">衣服和照片保存在你的账号里，别的账号看不到。注册后可以在设置里生成恢复码，忘记密码时用来重置。</p>`}
       </section>
     </main>`;
 }
@@ -648,6 +727,9 @@ const AUDIT_LABEL = {
   'auth.login_failed': '登录失败',
   'auth.logout': '退出登录',
   'auth.password_change': '修改密码',
+  'auth.password_reset': '用恢复码重置密码',
+  'auth.password_reset_failed': '恢复码重置失败',
+  'account.recovery_create': '生成账号恢复码',
   'auth.logout_others': '退出其他设备',
   'auth.session_revoke': '退出一个设备',
   'auth.account_delete': '删除账号',
@@ -666,7 +748,7 @@ const AUDIT_LABEL = {
   'admin.role_grant': '设置管理员角色',
   'ai.recognize': 'AI 识别衣物',
   'ai.cutout': 'AI 抠图',
-  'ai.tryon': 'AI 试穿',
+  'ai.tryon': 'AI 上身',
   'ai.config_update': '保存自己的 AI 模型',
   'ai.config_remove': '改回官方 AI 模型',
   'admin.ai_update': '管理员修改官方模型',
@@ -729,7 +811,7 @@ function renderSettings() {
       <div class="card-top"><span class="kicker">${icon('sparkle', 15)} AI 模型</span><span class="role-pill">${state.ui.aiStatus && !state.ui.aiStatus.official && state.ui.aiStatus.ready ? '我的' : state.ui.aiStatus?.tokenPlan ? '套餐' : '官方'}</span></div>
       ${state.ui.aiStatus
         ? (state.ui.aiStatus.ready
-          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 试穿：${esc(state.ui.aiStatus.imageModel)}<br>${state.ui.aiStatus.official ? `今天还能用 <b>${state.ui.aiStatus.remaining}</b> 次（识别、抠图、AI 上身共用；${state.ui.aiStatus.tokenPlan ? '套餐总量以百炼控制台为准' : '所有账号都能用，不用自己填 Key'}）。` : '使用你自己的 Key，不占官方每日额度。'}</p>`
+          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 上身：${esc(state.ui.aiStatus.imageModel)}<br>${state.ui.aiStatus.official ? `今天还能用 <b>${state.ui.aiStatus.remaining}</b> 次（识别、抠图、AI 上身共用；${state.ui.aiStatus.tokenPlan ? '套餐总量以百炼控制台为准' : '所有账号都能用，不用自己填 Key'}）。` : '使用你自己的 Key，不占官方每日额度。'}</p>`
           : '<p class="hint">AI 模型还没有配置。添加单品时手动选类别、颜色和厚薄就能保存；也可以展开下方，填自己的模型。</p>')
         : '<p class="hint">正在加载…</p>'}
       ${state.ui.myAiConfig && state.ui.myAiConfig.configured
@@ -744,7 +826,7 @@ function renderSettings() {
           <input id="aiApiKey" class="text-input" type="password" autocomplete="off" placeholder="${state.ui.myAiConfig?.configured ? '留空表示保持原来的 Key' : 'sk-...'}">
         </label>
         <label class="field-label">识别模型<input id="aiVisionModel" class="text-input" value="${esc(state.ui.myAiConfig?.visionModel || 'qwen3-vl-plus')}"></label>
-        <label class="field-label">抠图 / 试穿模型<input id="aiImageModel" class="text-input" value="${esc(state.ui.myAiConfig?.imageModel || 'qwen-image-2.1-pro')}"></label>
+        <label class="field-label">抠图 / 上身模型<input id="aiImageModel" class="text-input" value="${esc(state.ui.myAiConfig?.imageModel || 'qwen-image-2.1-pro')}"></label>
         <button type="button" class="btn btn-outline btn-block" data-action="save-ai-config">保存我的模型</button>
         ${state.ui.myAiConfig?.configured ? '<button type="button" class="btn btn-ghost btn-block" data-action="remove-ai-config">不用自己的了，改回官方模型</button>' : ''}
       </details>
@@ -757,6 +839,27 @@ function renderSettings() {
       <label class="field-label">再输一次<input id="pwConfirm" class="text-input" type="password" autocomplete="new-password"></label>
       <button type="button" class="btn btn-outline btn-block" data-action="change-password">更新密码</button>
       <p class="hint">改完会自动退出其他设备上的登录。</p>
+    </section>
+
+    <section class="card me-card" id="recoveryCard">
+      <div class="card-top"><span class="kicker">${icon('shield', 15)} 账号恢复码</span><span class="role-pill">${state.ui.recovery?.exists ? '已生成' : (state.ui.settingsLoaded ? '未生成' : '…')}</span></div>
+      <p class="hint">忘记密码时，用邮箱 + 恢复码重置密码，衣服和图鉴不会丢。恢复码只显示一次、只能使用一次；重新生成后旧码立即失效。</p>
+      ${state.ui.recovery?.exists && state.ui.recovery.createdAt ? `<p class="hint">当前恢复码生成于 ${esc(fmtDateTime(state.ui.recovery.createdAt))}。</p>` : ''}
+      ${state.ui.recoveryCode
+        ? `<div class="recovery-code-box" role="status">
+            <span class="recovery-code-label">请立即抄下或保存，关闭后不再显示</span>
+            <code id="recoveryCode" class="recovery-code">${esc(state.ui.recoveryCode)}</code>
+            <div class="recovery-code-actions">
+              <button type="button" class="btn btn-outline btn-sm" data-action="copy-recovery-code">复制恢复码</button>
+              <button type="button" class="btn btn-outline btn-sm" data-action="download-recovery-code">下载 TXT</button>
+            </div>
+            <p class="hint">不要发给别人；客服或管理员不会向你索要恢复码。</p>
+          </div>`
+        : ''}
+      <label class="field-label">当前密码
+        <input id="recoveryPassword" class="text-input" type="password" autocomplete="current-password" placeholder="生成或重新生成前确认本人">
+      </label>
+      <button type="button" class="btn btn-outline btn-block" data-action="generate-recovery">${state.ui.recovery?.exists ? '重新生成恢复码' : '生成恢复码'}</button>
     </section>
 
     <section class="card me-card">
@@ -828,7 +931,7 @@ function renderAdmin() {
         <label class="field-label">Base URL（百炼 workspace / Token Plan 根地址、完整的 .../compatible-mode/v1；也支持 OpenAI 兼容 .../v1）<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
         <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key"></label>
         <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}"></label>
-        <label class="field-label">抠图 / 试穿模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>
+        <label class="field-label">抠图 / 上身模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>
         <label class="field-label">每人每日次数<input id="adminAiLimit" class="text-input" type="number" min="1" max="500" value="${Number(ai.dailyLimit) || 30}"></label>
         <button type="button" class="btn btn-outline btn-block" data-action="save-official-ai">保存官方模型</button>
       </details>
@@ -923,6 +1026,84 @@ function renderStarter() {
     </section>`;
 }
 
+// 要求输入框里的「@ 选单品」联想：插成「12号」，复用现有 parseRequirement 的编号识别。
+function requirementMentionInfo() {
+  const ta = document.getElementById('requirement');
+  if (!ta) return null;
+  const pos = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
+  const before = ta.value.slice(0, pos);
+  const m = /@([^\s@]*)$/.exec(before);
+  if (!m) return null;
+  return { ta, start: pos - m[0].length, end: pos, query: m[1], pos };
+}
+
+function requirementMentionItems(query) {
+  const q = String(query || '').trim().toLowerCase();
+  return state.items
+    .filter((it) => !it.aiPending && Number(it.code) > 0)
+    .filter((it) => {
+      if (!q) return true;
+      return String(it.code).includes(q)
+        || String(it.name || '').toLowerCase().includes(q)
+        || String(it.color || '').toLowerCase().includes(q)
+        || String(CAT_LABEL[it.category] || '').includes(q);
+    })
+    .slice(0, 6);
+}
+
+function hideRequirementMentions() {
+  const box = document.getElementById('reqMentions');
+  if (!box) return;
+  box.hidden = true;
+  box.innerHTML = '';
+}
+
+function updateRequirementMentions() {
+  const box = document.getElementById('reqMentions');
+  if (!box) return;
+  const info = requirementMentionInfo();
+  if (!info) { hideRequirementMentions(); return; }
+  const list = requirementMentionItems(info.query);
+  box.hidden = false;
+  if (!list.length) {
+    box.innerHTML = '<p class="req-mention-empty">没有匹配的单品，可以直接写名称或编号。</p>';
+    return;
+  }
+  box.innerHTML = `<span class="req-mention-tip">选一件写进要求</span>${list.map((it) => `<button type="button" class="req-mention-item" data-action="req-mention" data-id="${esc(it.id)}"><span class="req-mention-code">No.${esc(it.code)}</span><span class="req-mention-name">${esc(it.name || CAT_LABEL[it.category] || '单品')}</span></button>`).join('')}`;
+}
+
+function openRequirementMentions() {
+  const ta = document.getElementById('requirement');
+  if (!ta) return;
+  if (document.activeElement !== ta) ta.focus();
+  const pos = typeof ta.selectionStart === 'number' ? ta.selectionStart : ta.value.length;
+  const before = ta.value.slice(0, pos);
+  if (!/@[^\s@]*$/.test(before)) {
+    ta.value = before + '@' + ta.value.slice(pos);
+    const next = pos + 1;
+    ta.setSelectionRange(next, next);
+    state.ui.requirement = ta.value;
+  }
+  updateRequirementMentions();
+}
+
+function insertRequirementMention(id) {
+  const info = requirementMentionInfo();
+  const ta = info?.ta || document.getElementById('requirement');
+  const it = state.items.find((x) => x.id === id);
+  if (!ta || !it) return;
+  const start = info ? info.start : ta.selectionStart;
+  const end = info ? info.end : ta.selectionStart;
+  const insert = it.code ? `${it.code}号 ` : `${it.name || ''} `;
+  const next = (ta.value.slice(0, start) + insert + ta.value.slice(end)).slice(0, 60);
+  ta.value = next;
+  state.ui.requirement = next;
+  const caret = Math.min(60, start + insert.length);
+  ta.focus();
+  ta.setSelectionRange(caret, caret);
+  hideRequirementMentions();
+}
+
 function renderPlanCard() {
   const choices = ['', ...SCENES];
   return `
@@ -936,7 +1117,14 @@ function renderPlanCard() {
           )
           .join('')}
       </div>
-      <textarea id="requirement" class="req-input" rows="2" maxlength="60" placeholder="想穿哪件？比如：12号；不要裙子">${esc(state.ui.requirement)}</textarea>
+      <div class="req-mention-wrap">
+        <textarea id="requirement" class="req-input" rows="2" maxlength="60" placeholder="想穿哪件？比如：12号；不要裙子（输入 @ 选单品）">${esc(state.ui.requirement)}</textarea>
+        <div id="reqMentions" class="req-mentions" role="group" aria-label="选择单品" hidden></div>
+      </div>
+      <div class="req-mention-row">
+        <button type="button" class="req-mention-btn" data-action="req-mention-open">@ 选单品</button>
+        <span class="hint">也可以直接写「12号」或「不要裙子」</span>
+      </div>
       <button type="button" class="btn btn-primary btn-lg btn-block" data-action="recommend">${icon('sparkle', 18)} 直接给我搭一套</button>
     </section>`;
 }
@@ -1035,7 +1223,7 @@ function renderCalendar() {
     ${renderCalendarShelf()}
     ${!state.outfits.length
       ? `<div class="empty small"><p>图鉴里还没有套装，先去搭一套再来排日历。</p><a class="btn btn-outline btn-sm" href="#/today">去搭一套</a></div>`
-      : `<p class="tiny-note center cal-footnote">排期只是计划，不会计入「穿过」；真正在那天点了「今天就穿」，才会记进穿着记录和统计。${aiAvailable() ? '没有 AI 封面时，可以点那天的「AI 封面」按需生成；同一套同一模特会复用缓存。' : '当前没有配置 AI，日历用单品抠图封面展示。'}</p>`}`;
+      : `<p class="tiny-note center cal-footnote">排期只是计划，不会计入「穿过」；真正在那天点了「今天就穿」，才会记进穿着记录和统计。${aiAvailable() ? '没有 AI 上身封面时，可以点那天的「AI 上身封面」按需生成；同一套同一模特会复用缓存。' : '当前没有配置 AI，日历用单品抠图封面展示。'}</p>`}`;
 }
 
 function renderCalendarDay(date, todayKey) {
@@ -1070,7 +1258,7 @@ function renderCalendarDay(date, todayKey) {
             ${!isWorn && isToday && outfitId ? `<button type="button" class="btn btn-primary btn-sm" data-action="wear-outfit" data-id="${esc(outfitId)}">今天就穿</button>` : ''}
             ${!isWorn ? `<button type="button" class="btn btn-outline btn-sm" data-action="cal-open-pick" data-date="${key}">换一套</button>
               <button type="button" class="btn btn-ghost btn-sm" data-action="cal-clear-day" data-date="${key}">取消</button>` : ''}
-            ${aiAvailable() && !renderUrl && outfitId ? `<button type="button" class="btn btn-outline btn-sm" data-action="cal-generate" data-id="${esc(outfitId)}">${icon('sparkle', 14)} AI 封面</button>` : ''}
+            ${aiAvailable() && !renderUrl && outfitId ? `<button type="button" class="btn btn-outline btn-sm" data-action="cal-generate" data-id="${esc(outfitId)}">${icon('sparkle', 14)} AI 上身封面</button>` : ''}
           </div>
         </div>
       </div>`;
@@ -1781,22 +1969,22 @@ function avatarHasLayer() {
 
 function avatarAiRowHtml() {
   if (avatarMode() === 'quick') {
-    if (!aiAvailable()) return '<p class="avatar-ai-note">当前是快速叠穿版型预览；配置 AI 后可生成真人上身图。</p>';
-    if (!avatarHasLayer()) return '<p class="avatar-ai-note">先在下面选一件单品看版型；想要真人上身，切回上面的「AI 真人试衣」。</p>';
+    if (!aiAvailable()) return '<p class="avatar-ai-note">当前是快速叠穿版型预览；配置 AI 后可生成 AI 上身图。</p>';
+    if (!avatarHasLayer()) return '<p class="avatar-ai-note">先在下面选一件单品看版型；想要 AI 上身，切回上面的「AI 上身」。</p>';
     return `<div class="avatar-ai-row">
-      <button type="button" class="btn btn-primary btn-block" data-action="open-tryon-avatar">${icon('sparkle', 18)} 用 AI 生成真人上身图</button>
-      <p class="avatar-ai-note">当前是快速叠穿版型预览；点这里才会让 AI 真人穿上这套。</p>
+      <button type="button" class="btn btn-primary btn-block" data-action="open-tryon-avatar">${icon('sparkle', 18)} 生成 AI 上身图</button>
+      <p class="avatar-ai-note">当前是快速叠穿版型预览；点这里才会用 AI 生成上身图。</p>
     </div>`;
   }
-  if (!aiAvailable()) return '<p class="avatar-ai-note">配置 AI 后，可把当前搭配生成真人上身图。</p>';
-  if (!avatarHasLayer()) return '<p class="avatar-ai-note">选至少一件单品，就能让真人模特穿上这套。</p>';
+  if (!aiAvailable()) return '<p class="avatar-ai-note">配置 AI 后，可把当前搭配生成 AI 上身图。</p>';
+  if (!avatarHasLayer()) return '<p class="avatar-ai-note">选至少一件单品，就能生成 AI 上身图。</p>';
   return `<div class="avatar-ai-row">
-    <button type="button" class="btn btn-primary btn-block" data-action="open-tryon-avatar">${icon('sparkle', 18)} 让真人模特穿上这套</button>
-    <p class="avatar-ai-note">AI 会重新生成真人上身图，不是把下面的人台贴图截下来</p>
+    <button type="button" class="btn btn-primary btn-block" data-action="open-tryon-avatar">${icon('sparkle', 18)} 生成 AI 上身图</button>
+    <p class="avatar-ai-note">AI 会重新生成真人上身效果，不是把下面的人台贴图截下来</p>
   </div>`;
 }
 
-// 「试衣」优先展示 AI 真人试衣；快速叠穿只作为选衣/看版型的辅助预览。
+// 「试衣」优先展示 AI 上身；快速叠穿只作为选衣/看版型的辅助预览。
 // 旧预览里的「3D 写实试衣」只是把透明图层贴在 3D 人台上，并不是真的穿上。
 function avatarMode() {
   const want = state.ui.avatar?.mode;
@@ -1808,7 +1996,7 @@ function avatarModeSwitchHtml() {
   if (!aiAvailable()) return '';
   const mode = avatarMode();
   return `<div class="avatar-mode-switch" role="tablist" aria-label="试衣方式">
-    <button type="button" class="avatar-mode-btn ${mode === 'ai' ? 'is-active' : ''}" role="tab" aria-selected="${mode === 'ai'}" data-action="avatar-mode" data-mode="ai">${icon('sparkle', 15)} AI 真人试衣</button>
+    <button type="button" class="avatar-mode-btn ${mode === 'ai' ? 'is-active' : ''}" role="tab" aria-selected="${mode === 'ai'}" data-action="avatar-mode" data-mode="ai">${icon('sparkle', 15)} AI 上身</button>
     <button type="button" class="avatar-mode-btn ${mode === 'quick' ? 'is-active' : ''}" role="tab" aria-selected="${mode === 'quick'}" data-action="avatar-mode" data-mode="quick">快速叠穿</button>
   </div>`;
 }
@@ -1822,17 +2010,17 @@ function avatarAiHeroHtml() {
   const outfit = picked.length
     ? `<div class="avatar-ai-outfit"><span class="avatar-ai-outfit-label">这套要穿</span><div class="avatar-ai-chips">${chips}</div></div>`
     : '<div class="avatar-ai-outfit"><span class="avatar-ai-outfit-label">这套要穿</span><p class="avatar-ai-empty">先从下面挑单品：上装、下装、连衣裙、外套、鞋或配饰都可以。</p></div>';
-  return `<section class="avatar-ai-hero" id="avatarAiHero" aria-label="AI 真人试衣">
+  return `<section class="avatar-ai-hero" id="avatarAiHero" aria-label="AI 上身">
     <div class="avatar-ai-hero-top">
       <div class="avatar-ai-hero-copy">
-        <span class="kicker">AI REAL TRY-ON</span>
+        <span class="kicker">AI 上身</span>
         <h2>让真人模特<br>真正穿上这套</h2>
         <p>不是把衣服图片贴到人台上：AI 会按你选的清单重新生成真人上身效果。</p>
       </div>
       <div class="avatar-ai-hero-model"><img src="${esc(model.asset)}" alt="AI 虚拟模特 ${esc(model.name)}"><span>AI 模特 · ${esc(model.name)}</span></div>
     </div>
     ${outfit}
-    <button type="button" class="btn btn-primary btn-lg btn-block" data-action="open-tryon-avatar" ${picked.length ? '' : 'disabled'}>${icon('sparkle', 18)} ${picked.length ? '让真人模特穿上这套' : '先在下面选至少一件单品'}</button>
+    <button type="button" class="btn btn-primary btn-lg btn-block" data-action="open-tryon-avatar" ${picked.length ? '' : 'disabled'}>${icon('sparkle', 18)} ${picked.length ? '生成 AI 上身图' : '先在下面选至少一件单品'}</button>
     <p class="avatar-ai-note">下一步可选虚拟模特或换成你的全身照；同一套同一模特会复用缓存。</p>
   </section>`;
 }
@@ -1919,7 +2107,7 @@ function resetAvatarAll() {
 
 function renderAvatar() {
   const mode = avatarMode();
-  const sub = mode === 'ai' ? 'AI 真人试衣 · 衣服穿在模特身上，不是贴图' : '快速叠穿 · 只是版型预览，不会真的上身';
+  const sub = mode === 'ai' ? 'AI 上身 · 衣服穿在模特身上，不是贴图' : '快速叠穿 · 只是版型预览，不会真的上身';
   const head = `<header class="avatar-head">
     <div>
       <h1>试衣间</h1>
@@ -1940,7 +2128,7 @@ function renderAvatar() {
       ${avatarAiHeroHtml()}
       ${recent}
       ${avatarPickerHtml()}
-      <p class="avatar-ai-foot">想要边选边拖位置？可切到“快速叠穿”看人台预览。真正出片请用上面的 AI 真人试衣。</p>`;
+      <p class="avatar-ai-foot">想要边选边拖位置？可切到“快速叠穿”看人台预览。真正出片请用上面的 AI 上身。</p>`;
   }
   return `${head}
     ${switchHtml}
@@ -2045,7 +2233,7 @@ function renderResult() {
         </div>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-result">${icon('check', 18)} 今天就穿这套</button>
         <button type="button" class="btn btn-outline btn-block" data-action="open-avatar">${icon('user', 18)} 去试衣间试穿这套</button>
-        ${aiAvailable() ? `<button type="button" class="btn btn-primary btn-block" data-action="open-tryon">${icon('sparkle', 18)} 生成真人上身图</button>` : ''}
+        ${aiAvailable() ? `<button type="button" class="btn btn-primary btn-block" data-action="open-tryon">${icon('sparkle', 18)} AI 上身</button>` : ''}
         <p class="tiny-note center">不喜欢某一件？点它旁边的「换」。</p>
       </div>
     </section>`;
@@ -2081,10 +2269,10 @@ function renderSavedOutfit() {
         <h2 class="result-h">${titleForTemp(o.temp)}</h2>
         <p class="result-sub">${esc(describeOutfit(items, o.temp, o.scene || ''))}</p>
         ${renderUrl ? `<div class="saved-render">
-          <img src="${esc(renderUrl)}" alt="这套搭配的 AI 真人上身图">
+          <img src="${esc(renderUrl)}" alt="这套搭配的 AI 上身图">
           <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${renderModel ? ` · ${esc(renderModel.name)}` : ''}</span>
         </div>
-        <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存真人上身图</button>` : ''}
+        <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存 AI 上身图</button>` : ''}
         <div class="outfit-grid">${items.map((it) => `<div class="look-item"><div class="look-photo">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : `<span class="photo-fallback">${icon('shirt', 30)}</span>`}</div><div class="look-info"><div class="look-name">${esc(it.name)}</div><div class="look-meta">${CAT_LABEL[it.category] || ''} · ${esc(it.color || '')} · ${WARMTH_LABEL[it.warmth] || ''}</div></div></div>`).join('')}</div>
         <p class="tiny-note center">${shortDate(o.createdAt)} 收藏 · 最近穿：${(o.wornDates || []).slice(-1)[0] || '还没穿过'}</p>
         <button type="button" class="btn btn-primary btn-lg btn-block" data-action="wear-outfit" data-id="${esc(o.id)}" ${isToday ? 'disabled' : ''}>${isToday ? '今天已经穿这套了' : '今天穿这套'}</button>
@@ -2135,7 +2323,7 @@ function renderSwap() {
     </section>`;
 }
 
-/* ---------- AI 试穿 ---------- */
+/* ---------- AI 上身 ---------- */
 
 function renderTryon() {
   const t = state.ui.tryon;
@@ -2149,14 +2337,14 @@ function renderTryon() {
     ? '当前使用我的模型，不占官方额度'
     : `今天还能用 ${ai?.remaining ?? '—'} 次（每人每天独立额度）`;
   return `
-    <section class="screen" role="dialog" aria-modal="true" aria-label="AI 真人上身图">
+    <section class="screen" role="dialog" aria-modal="true" aria-label="AI 上身">
       <header class="screen-top">
         <button type="button" class="icon-btn" data-action="close-screen" aria-label="返回">${icon('arrow-left', 24)}</button>
-        <span class="screen-title">AI 真人上身图</span>
+        <span class="screen-title">AI 上身</span>
         <span class="icon-btn invisible"></span>
       </header>
       <div class="screen-body">
-        <p class="hint">选一个 AI 虚拟模特，或换成你自己的全身照，把这一套生成真人上身图。这是穿搭示意，不一定完全准确。</p>
+        <p class="hint">选一个 AI 虚拟模特，或换成你自己的全身照，把这一套生成 AI 上身图。这是穿搭示意，不一定完全准确。</p>
         <div class="tryon-set">${items.map((it) => `<div class="tryon-item"><span>${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="">` : icon('shirt', 22)}</span><b>${esc(it.name)}</b></div>`).join('')}</div>
         <div class="tryon-model-grid" role="group" aria-label="选择人物">
           ${VIRTUAL_MODELS.map((m) => `<button type="button" class="tryon-model ${!own && model.id === m.id ? 'is-active' : ''}" data-action="tryon-model" data-model="${esc(m.id)}" aria-pressed="${!own && model.id === m.id}">
@@ -2176,13 +2364,13 @@ function renderTryon() {
           : `<div class="tryon-model-preview"><img src="${esc(model.asset)}" alt="${esc(model.name)}"><div><b>${esc(model.name)}</b><p>${esc(model.note)} · ${esc(model.tagline)}</p><small>AI 虚拟模特，仅作穿搭参考</small></div></div>`}
         ${t.error && !t.busy ? `<p class="tryon-error" role="alert">${esc(t.error)}</p>` : ''}
         ${t.result
-          ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 真人上身图"></div>
+          ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 上身图"></div>
              <div class="tryon-result-actions">
                ${t.renderKey ? `<button type="button" class="btn btn-primary btn-block" data-action="tryon-save" ${t.saving || t.savedId ? 'disabled' : ''}>${t.savedId ? '已存进图鉴' : '存进图鉴'}</button>` : ''}
                <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存图片</button>
                <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" data-force="1" ${t.busy ? 'disabled' : ''}>${t.busy ? '后台生成中…' : '换一张'}</button>
              </div>`
-          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? '已转到后台，正在生成…' : '生成真人上身图'}</button>`}
+          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? '已转到后台，正在生成…' : '生成 AI 上身图'}</button>`}
         ${own && t.result ? '<p class="tiny-note center tryon-identity-note">这张是按你的照片重绘的示意，人物可能和本人有差异。</p>' : ''}
         ${t.busy ? '<p class="hint center tryon-bg-hint">已转到后台生成，可以离开这个页面；好了会在底部「试衣」提示。</p>' : ''}
         <p class="tryon-privacy">${own ? '你的照片只用于本次生成，不会保存在衣橱数据或历史里；成图仅保留到本次刷新前，生成时会发送给 AI 模型服务。' : '虚拟模特由 AI 生成，仅作穿搭参考；有当前搭配时会自动挂成图鉴封面。同一套搭配同一个模特会复用缓存，不重复扣额度。'}</p>
@@ -2517,7 +2705,7 @@ async function makeThumbDataUri(photo, maxDim = 240, quality = 0.72) {
   return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png');
 }
 
-/* ---------- AI 试穿后台任务（v0.10） ---------- */
+/* ---------- AI 上身后台任务（v0.10） ---------- */
 
 // 只在本地存任务元数据（id、单品、时间的；不存本人照片和成图），用来刷新后找回正在跑的任务。
 function readAiPending() {
@@ -2791,7 +2979,7 @@ function finishAiJob(runner, res) {
     state.ui.aiDoneUnseen = (state.ui.aiDoneUnseen || 0) + 1;
     toast('AI 上身图好了，去「试衣」查看');
   } else if (inPlace) {
-    toast(res?.cached ? '这套已经生成过，直接用了上次的上身图' : (attachedId ? '真人上身图好了，已挂到搭配封面' : '真人上身图好了'));
+    toast(res?.cached ? '这套已经生成过，直接用了上次的上身图' : (attachedId ? 'AI 上身图好了，已挂到搭配封面' : 'AI 上身图好了'));
   } else {
     toast('AI 上身图好了');
   }
@@ -3090,7 +3278,7 @@ function renderRecentAiJobsHtml() {
       </div>
       ${jobs.length ? `<span class="recent-ai-count">${jobs.length}</span>` : ''}
     </div>
-    ${jobs.length ? `<div class="recent-ai-list">${cards}</div>` : '<p class="recent-ai-empty">还没有生成记录。选好单品生成真人上身图，好了会在这里和底部「试衣」提示。</p>'}
+    ${jobs.length ? `<div class="recent-ai-list">${cards}</div>` : '<p class="recent-ai-empty">还没有生成记录。选好单品生成 AI 上身图，好了会在这里和底部「试衣」提示。</p>'}
   </section>`;
 }
 
@@ -3227,7 +3415,7 @@ async function saveTryonToLooks() {
     if (!outfitId) return;
     t.outfitId = outfitId;
     t.savedId = true;
-    toast('已存进图鉴，封面用了这张真人上身图');
+    toast('已存进图鉴，封面用了这张 AI 上身图');
   } finally {
     t.saving = false;
     if (state.ui.screen === 'tryon') render();
@@ -3255,7 +3443,7 @@ function renderOutfitCard(o) {
   return `<button type="button" class="look-card" data-action="view-outfit" data-id="${esc(o.id)}">
     <div class="look-cover ${renderUrl ? 'is-render' : `c${Math.min(covers.length, 4)}`}">
       ${renderUrl
-        ? `<img src="${esc(renderUrl)}" alt="${esc(items.slice(0, 3).map((i) => i.name).join('、'))} 的 AI 真人上身图" loading="lazy">
+        ? `<img src="${esc(renderUrl)}" alt="${esc(items.slice(0, 3).map((i) => i.name).join('、'))} 的 AI 上身图" loading="lazy">
            <span class="look-ai-badge">${icon('sparkle', 12)} AI 上身${o.renderModel ? ` · ${esc(getVirtualModel(o.renderModel).name)}` : ''}</span>`
         : `${covers.map((it) => `<span class="cover-cell">${itemThumb(it) ? `<img src="${esc(itemThumb(it))}" alt="" loading="lazy">` : icon('shirt', 24)}</span>`).join('')}
            ${items.length > 4 ? `<span class="cover-more">+${items.length - 4}</span>` : ''}`}
@@ -3462,8 +3650,8 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.10</span></p>
-      <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
+      <p class="about-title">一身 <span>v0.11</span></p>
+      <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成 AI 上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
     </section>
 
     <p class="page-foot">衣服是穿给自己的。</p>`;
@@ -3484,6 +3672,14 @@ document.addEventListener('click', (e) => {
     console.error(err);
     toast(err instanceof ApiError ? err.message : '出了点小问题，再试一次？');
   });
+});
+
+// 点要求输入框以外的地方收起「@ 选单品」联想。
+document.addEventListener('click', (e) => {
+  const target = e.target instanceof Element ? e.target : null;
+  if (!target) return;
+  if (target.closest('.req-mention-wrap') || target.closest('.req-mention-row')) return;
+  hideRequirementMentions();
 });
 
 document.addEventListener('dragstart', (e) => {
@@ -3577,6 +3773,7 @@ document.addEventListener('input', (e) => {
     updateTempDisplay();
   } else if (t.id === 'requirement') {
     state.ui.requirement = t.value;
+    updateRequirementMentions();
   } else if (t.id === 'closet-search') {
     state.ui.search = t.value;
     const list = document.getElementById('closetList');
@@ -3685,8 +3882,9 @@ async function handleAction(action, el) {
     case 'auth-mode': {
       const emailEl = document.getElementById('authEmail');
       if (emailEl) state.ui.authLoginEmail = emailEl.value.trim();
-      state.ui.authMode = el.dataset.mode === 'register' ? 'register' : 'login';
+      state.ui.authMode = ['register', 'reset'].includes(el.dataset.mode) ? el.dataset.mode : 'login';
       state.ui.authError = '';
+      state.ui.authNotice = '';
       render();
       break;
     }
@@ -3714,6 +3912,49 @@ async function handleAction(action, el) {
       const r = await changePassword(cur, next);
       toast(r.revokedSessions ? `密码已更新，已退出其他 ${r.revokedSessions} 个设备` : '密码已更新');
       await loadSettingsData();
+      break;
+    }
+    case 'generate-recovery': {
+      const current = document.getElementById('recoveryPassword')?.value || '';
+      if (!current) { toast('先输入当前密码，确认是本人'); break; }
+      const r = await createRecoveryCode(current);
+      state.ui.recovery = { exists: true, createdAt: r.createdAt };
+      state.ui.recoveryCode = r.code || '';
+      render();
+      toast('恢复码已生成，请立即保存');
+      requestAnimationFrame(() => document.getElementById('recoveryCode')?.scrollIntoView({ block: 'center', behavior: 'smooth' }));
+      break;
+    }
+    case 'copy-recovery-code': {
+      const code = state.ui.recoveryCode || document.getElementById('recoveryCode')?.textContent || '';
+      if (!code) { toast('没有可复制的恢复码'); break; }
+      const copied = await copyText(code);
+      toast(copied ? '恢复码已复制，请保存到安全的地方' : '浏览器不允许自动复制，请长按或手动选中复制');
+      break;
+    }
+    case 'download-recovery-code': {
+      const code = state.ui.recoveryCode || document.getElementById('recoveryCode')?.textContent || '';
+      if (!code) { toast('没有可下载的恢复码'); break; }
+      const text = [
+        '一身 · 账号恢复码',
+        `邮箱：${state.auth?.email || ''}`,
+        `生成时间：${fmtDateTime(state.ui.recovery?.createdAt)}`,
+        '',
+        code,
+        '',
+        '用法：打开登录页 →「忘记密码？用恢复码重置」→ 输入邮箱、这串恢复码和新密码。',
+        '注意：恢复码只能使用一次；重新生成后旧码立即失效。请保存在只有你能看到的地方，不要发给别人。',
+        '',
+      ].join('\n');
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `一身恢复码-${dateKey()}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
+      toast('已下载恢复码，请保存到安全的地方');
       break;
     }
     case 'revoke-session': {
@@ -3821,6 +4062,12 @@ async function handleAction(action, el) {
     }
     case 'recommend':
       onRecommend();
+      break;
+    case 'req-mention-open':
+      openRequirementMentions();
+      break;
+    case 'req-mention':
+      insertRequirementMention(el.dataset.id || '');
       break;
     case 'load-sample':
       await addSample();
