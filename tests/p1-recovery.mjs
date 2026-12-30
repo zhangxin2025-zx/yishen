@@ -103,7 +103,7 @@ try {
   await c.evaluate(`document.querySelector('[data-action="auth-mode"][data-mode="reset"]').click()`);
   await c.waitFor('!!document.querySelector("#authRecoveryCode")', { timeout: 10000 });
   const resetUi = await c.evaluate(`(() => ({ hasEmail: !!document.querySelector("#authEmail"), hasCode: !!document.querySelector("#authRecoveryCode"), hasPw2: !!document.querySelector("#authPassword2"), forgotHidden: !document.querySelector('[data-action="auth-mode"][data-mode="reset"]'), note: document.querySelector(".auth-note")?.innerText || '' }))()`);
-  ok('登录页「忘记密码」进入恢复码重置表单', resetUi.hasEmail && resetUi.hasCode && resetUi.hasPw2 && resetUi.forgotHidden && resetUi.note.includes('只能使用一次'), JSON.stringify(resetUi));
+  ok('登录页「忘记密码」进入恢复码重置表单，并提示登录后重新生成恢复码', resetUi.hasEmail && resetUi.hasCode && resetUi.hasPw2 && resetUi.forgotHidden && resetUi.note.includes('只能使用一次') && resetUi.note.includes('重新生成'), JSON.stringify(resetUi));
 
   // 错误恢复码：统一文案，不泄露邮箱是否存在。
   await c.evaluate(`(() => { document.querySelector('#authEmail').value=${JSON.stringify(email)}; document.querySelector('#authRecoveryCode').value='AAAAA-AAAAA-AAAAA-AAAAA'; document.querySelector('#authPassword').value=${JSON.stringify(newPass)}; document.querySelector('#authPassword2').value=${JSON.stringify(newPass)}; document.querySelector('#authForm').requestSubmit(); return true; })()`);
@@ -120,8 +120,8 @@ try {
   // 正确恢复码重置密码。
   await c.evaluate(`(() => { document.querySelector('#authRecoveryCode').value=${JSON.stringify(generated.code)}; document.querySelector('#authPassword').value=${JSON.stringify(newPass)}; document.querySelector('#authPassword2').value=${JSON.stringify(newPass)}; document.querySelector('#authForm').requestSubmit(); return true; })()`);
   await c.waitFor('!!document.querySelector(".form-notice")', { timeout: 15000 });
-  const afterReset = await c.evaluate(`(() => ({ notice: document.querySelector(".form-notice")?.innerText.trim() || '', loginTab: !!document.querySelector('[data-action="auth-mode"][data-mode="login"]'), email: document.querySelector("#authEmail")?.value || '', resetFieldGone: !document.querySelector("#authRecoveryCode") }))()`);
-  ok('恢复码正确时重置成功并回到登录表单', afterReset.notice.includes('密码已重置') && afterReset.loginTab && afterReset.email === email && afterReset.resetFieldGone, JSON.stringify(afterReset));
+  const afterReset = await c.evaluate(`(() => ({ notice: document.querySelector(".form-notice")?.innerText.trim() || '', toast: document.querySelector(".toast")?.innerText.trim() || '', loginTab: !!document.querySelector('[data-action="auth-mode"][data-mode="login"]'), email: document.querySelector("#authEmail")?.value || '', resetFieldGone: !document.querySelector("#authRecoveryCode") }))()`);
+  ok('恢复码正确时重置成功并回到登录表单，提醒原恢复码已用且登录后重新生成', afterReset.notice.includes('密码已重置') && afterReset.notice.includes('重新生成') && afterReset.notice.includes('设置 → 账号恢复码') && afterReset.toast.includes('重新生成') && afterReset.loginTab && afterReset.email === email && afterReset.resetFieldGone, JSON.stringify(afterReset));
 
   // 服务端：旧会话/旧密码立即失效，恢复码只能用一次。
   const oldSessionAfter = oldCookie ? await apiJson('/api/auth/me', { headers: { Cookie: oldCookie } }) : { status: 0 };

@@ -1,4 +1,4 @@
-// 一身 · 电子衣橱 PWA —— v0.12 账号版（快速叠穿底图 · 构建号与新版提示）
+// 一身 · 电子衣橱 PWA —— v0.13 账号版（否定词修复 · 叠穿遮挡 · 成图缩略图 · 构建号与新版提示）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
@@ -406,6 +406,7 @@ function feelsLikeTemp(w) {
 }
 
 function dropAuth() {
+  const droppedUserId = state.auth?.id || '';
   clearStateCache();
   state.auth = null;
   state.items = [];
@@ -441,7 +442,8 @@ function dropAuth() {
   state.ui.bootError = '';
   state.ui.offline = false;
   state.ui.syncing = false;
-  resetAiJobsUi();
+  // 退出/会话失效时把该账号的后台任务元数据也清掉，避免残留到 localStorage 里。
+  resetAiJobsUi({ userId: droppedUserId, dropPending: true });
   aiJobsAuthId = '';
   aiEnriching.clear();
   setCsrfToken('');
@@ -505,10 +507,10 @@ async function submitAuth() {
       state.ui.authBusy = false;
       state.ui.authMode = 'login';
       state.ui.authLoginEmail = email;
-      state.ui.authNotice = '密码已重置，请用新密码登录';
+      state.ui.authNotice = '密码已重置，请用新密码登录。原恢复码已使用，登录后请到「设置 → 账号恢复码」重新生成。';
       state.ui.authError = '';
       render({ resetScroll: true });
-      toast('密码已重置，请用新密码登录');
+      toast('密码已重置，请用新密码登录；登录后记得重新生成恢复码');
       return;
     }
     const result = mode === 'register'
@@ -713,7 +715,7 @@ function renderAuth() {
           <button type="submit" class="btn btn-primary btn-block btn-lg" ${busy ? 'disabled' : ''}>${busy ? '请稍等…' : reset ? '重置密码' : mode === 'register' ? '创建账号' : '登录'}</button>
         </form>
         ${reset
-          ? `<p class="hint auth-note">恢复码在「设置 → 账号恢复码」生成，只能使用一次；重置后所有设备都需要用新密码重新登录。</p>`
+          ? `<p class="hint auth-note">恢复码在「设置 → 账号恢复码」生成，只能使用一次；重置后所有设备都需要用新密码重新登录。原恢复码使用后即失效，登录后请到「设置 → 账号恢复码」重新生成。</p>`
           : mode === 'login'
             ? `<div class="auth-forgot-row"><button type="button" class="link-btn" data-action="auth-mode" data-mode="reset">忘记密码？用恢复码重置</button></div>
                <p class="hint auth-note">衣服和照片保存在你的账号里，别的账号看不到。记得在设置里提前生成恢复码。</p>`
@@ -824,7 +826,7 @@ function renderSettings() {
       <div class="card-top"><span class="kicker">${icon('sparkle', 15)} AI 模型</span><span class="role-pill">${state.ui.aiStatus && !state.ui.aiStatus.official && state.ui.aiStatus.ready ? '我的' : state.ui.aiStatus?.tokenPlan ? '套餐' : '官方'}</span></div>
       ${state.ui.aiStatus
         ? (state.ui.aiStatus.ready
-          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 上身：${esc(state.ui.aiStatus.imageModel)}<br>${state.ui.aiStatus.official ? `今天还能用 <b>${state.ui.aiStatus.remaining}</b> 次（识别、抠图、AI 上身共用；${state.ui.aiStatus.tokenPlan ? '套餐总量以百炼控制台为准' : '所有账号都能用，不用自己填 Key'}）。` : '使用你自己的 Key，不占官方每日额度。'}</p>`
+          ? `<p class="ai-name">${esc(state.ui.aiStatus.label)}</p><p class="hint">识别：${esc(state.ui.aiStatus.visionModel)}<br>抠图 / 上身：${esc(state.ui.aiStatus.imageModel)}<br>${aiSettingsQuotaHtml(state.ui.aiStatus)}</p>`
           : '<p class="hint">AI 模型还没有配置。添加单品时手动选类别、颜色和厚薄就能保存；也可以展开下方，填自己的模型。</p>')
         : '<p class="hint">正在加载…</p>'}
       ${state.ui.myAiConfig && state.ui.myAiConfig.configured
@@ -925,6 +927,16 @@ function renderAdmin() {
   }
   const s = d.stats;
   const ai = d.ai || {};
+  const aiDailyLimit = Number(ai.dailyLimit) || 30;
+  const aiUserLimit = Number(ai.userDailyLimit);
+  const aiNewUserLimit = Number(ai.newUserDailyLimit);
+  const aiGlobalUsed = Number.isFinite(Number(ai.globalUsed)) ? Math.max(0, Number(ai.globalUsed)) : 0;
+  const aiUserLimitText = aiUserLimit > 0
+    ? `普通账号每日最多 ${aiUserLimit} 次`
+    : '普通账号默认不单独限制（仍受全站总量约束）';
+  const aiNewUserLimitText = aiNewUserLimit > 0
+    ? `新注册 24 小时内最多 ${aiNewUserLimit} 次`
+    : '新注册 24 小时内默认不单独限制（仍受全站总量约束）';
   return `
     <header class="page-head">
       <p class="kicker">ADMIN</p>
@@ -945,10 +957,11 @@ function renderAdmin() {
         <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key"></label>
         <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}"></label>
         <label class="field-label">抠图 / 上身模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>
-        <label class="field-label">每人每日次数<input id="adminAiLimit" class="text-input" type="number" min="1" max="500" value="${Number(ai.dailyLimit) || 30}"></label>
+        <label class="field-label">全站每日总次数<input id="adminAiLimit" class="text-input" type="number" min="1" max="500" value="${aiDailyLimit}"></label>
         <button type="button" class="btn btn-outline btn-block" data-action="save-official-ai">保存官方模型</button>
       </details>
-      <p class="hint">所有账号共用，每人每日 ${Number(ai.dailyLimit) || 30} 次。只有管理员能改。</p>
+      <p class="hint admin-ai-usage">全站今日已用 <b>${aiGlobalUsed}</b> / ${aiDailyLimit} 次。</p>
+      <p class="hint">全站每日总次数（全站每日共 ${aiDailyLimit} 次）；${aiUserLimitText}；${aiNewUserLimitText}。管理员不单独收紧，但仍计入全站总量。只有管理员能改。</p>
     </section>
     <section class="card me-card">
       <div class="card-top"><span class="kicker">${icon('users', 15)} 用户</span><a class="link-btn" href="#/settings">设置</a></div>
@@ -1188,7 +1201,7 @@ function calendarEntryForDate(date) {
 
 function calendarCoverHtml(outfit, itemsOverride = null) {
   const items = itemsOverride || itemsByIds(outfit?.itemIds || []);
-  const renderUrl = outfit ? tryonRenderUrl(outfit) : '';
+  const renderUrl = outfit ? tryonRenderUrl(outfit, { thumb: true }) : '';
   if (renderUrl) {
     return `<div class="cal-cover is-render"><img src="${esc(renderUrl)}" alt="" loading="lazy"></div>`;
   }
@@ -1245,7 +1258,7 @@ function renderCalendarDay(date, todayKey) {
   const entry = calendarEntryForDate(key);
   const dow = '一二三四五六日'[(date.getDay() + 6) % 7];
   const items = entry?.outfit ? itemsByIds(entry.outfit.itemIds) : (entry?.items || []);
-  const renderUrl = entry?.outfit ? tryonRenderUrl(entry.outfit) : '';
+  const renderUrl = entry?.outfit ? tryonRenderUrl(entry.outfit, { thumb: true }) : '';
   let body;
   if (!entry) {
     body = `<button type="button" class="cal-empty-btn" data-action="cal-open-pick" data-date="${key}">${icon('plus', 18)}<span>排一套</span></button>`;
@@ -1325,7 +1338,7 @@ function renderCalendarPicker() {
 
 function renderCalendarPickCard(o) {
   const items = itemsByIds(o.itemIds);
-  const renderUrl = tryonRenderUrl(o);
+  const renderUrl = tryonRenderUrl(o, { thumb: true });
   return `<button type="button" class="cal-pick-row" data-action="cal-pick-outfit" data-id="${esc(o.id)}">
     ${calendarCoverHtml(o)}
     <span class="cal-pick-info">
@@ -1459,6 +1472,27 @@ function aiAvailable() {
   return Boolean(state.ui.aiStatus && state.ui.aiStatus.ready);
 }
 
+function aiLimitPhrase(ai) {
+  const limit = Number(ai?.limit);
+  return limit > 0 ? `每账号每天最多 ${limit} 次` : '';
+}
+
+// 用户侧只说明「我的剩余」和「每账号每日上限」，不暴露全站池。
+function aiSettingsQuotaHtml(ai) {
+  if (!ai) return '';
+  if (ai.official === false && ai.ownConfigured) return '使用你自己的 Key，不占官方每日额度。';
+  const limitText = aiLimitPhrase(ai);
+  const notes = ['识别、抠图、AI 上身共用', ai.tokenPlan ? '套餐总量以百炼控制台为准' : '不用自己填 Key'];
+  const detail = limitText ? `${limitText}；${notes.join('；')}` : notes.join('；');
+  return `今天还能用 <b>${ai.remaining ?? '—'}</b> 次（${detail}）。`;
+}
+
+function aiTryonQuotaText(ai) {
+  if (ai && ai.official === false && ai.ownConfigured) return '当前使用我的模型，不占官方额度';
+  const limitText = aiLimitPhrase(ai);
+  return `今天还能用 ${ai?.remaining ?? '—'} 次${limitText ? `（${limitText}）` : ''}`;
+}
+
 // 名称里已经带颜色时，不再把颜色拼一遍（避免「米色米色单排三扣羊毛大衣」）。
 function taobaoSearchQuery(e) {
   const name = String(e?.name || '').trim();
@@ -1474,7 +1508,10 @@ function renderEditor() {
   const e = state.ui.edit;
   if (!e) return '';
   const aiReady = aiAvailable();
-  const quotaSuffix = aiReady && state.ui.aiStatus?.official ? ` · 今天还能用 ${state.ui.aiStatus.remaining} 次` : '';
+  const quotaLimit = aiLimitPhrase(state.ui.aiStatus);
+  const quotaSuffix = aiReady && state.ui.aiStatus?.official
+    ? ` · 今天还能用 ${state.ui.aiStatus.remaining} 次${quotaLimit ? `（${quotaLimit}）` : ''}`
+    : '';
   let aiHint = '';
   if (e.photo) {
     if (state.ui.aiBusy === 'cutout') aiHint = '正在抠图，大约要等几十秒…';
@@ -1625,7 +1662,7 @@ function renderBatch() {
       </header>
       <div class="screen-body">
         <p class="hint">一次最多 9 张，每张照片当作一件单品。${ai ? 'AI 会逐张识别并抠图，失败的那张可以单独重试。' : '当前没有配置 AI：给每张选好类别和厚薄，再一起放进衣橱。'}</p>
-        ${ai ? `<p class="batch-quota">${icon('sparkle', 14)} 识别和抠图会消耗今日额度${state.ui.aiStatus?.remaining != null ? `，还剩 ${state.ui.aiStatus.remaining} 次` : ''}${state.ui.aiStatus?.tokenPlan ? '（应用内上限，套餐用量以百炼控制台为准）' : ''}。</p>` : ''}
+        ${ai ? `<p class="batch-quota">${icon('sparkle', 14)} 识别和抠图会消耗今日额度${state.ui.aiStatus?.remaining != null ? `，还剩 ${state.ui.aiStatus.remaining} 次` : ''}${aiLimitPhrase(state.ui.aiStatus) ? `（${aiLimitPhrase(state.ui.aiStatus)}）` : ''}${state.ui.aiStatus?.tokenPlan ? '（应用内上限，套餐用量以百炼控制台为准）' : ''}。</p>` : ''}
         ${!entries.length
           ? `<label class="photo-empty batch-upload">${icon('image', 30)}<span>选 1–9 张衣物照片</span><small>可以一次多选，之后还能再加</small><input id="batchPhotos" type="file" accept="image/*" multiple hidden></label>`
           : `<div class="batch-list">${entries.map((e, i) => renderBatchEntry(e, i, ai, b)).join('')}</div>`}
@@ -2252,10 +2289,11 @@ function renderResult() {
     </section>`;
 }
 
-function tryonRenderUrl(o) {
+function tryonRenderUrl(o, { thumb = false } = {}) {
   const key = String(o?.renderKey || '');
   if (!/^[a-f0-9]{32,64}$/.test(key)) return '';
-  return `/api/ai/renders/${key}?v=${Number(o.renderAt) || 0}`;
+  const url = `/api/ai/renders/${key}?v=${Number(o.renderAt) || 0}`;
+  return thumb ? `${url}&w=360` : url;
 }
 
 function renderSavedOutfit() {
@@ -2346,9 +2384,7 @@ function renderTryon() {
   const own = !!t.useOwnPhoto;
   const ai = state.ui.aiStatus;
   const recommended = recommendedModelForProfile(state.meta.bodyProfile);
-  const quotaText = ai && ai.official === false && ai.ownConfigured
-    ? '当前使用我的模型，不占官方额度'
-    : `今天还能用 ${ai?.remaining ?? '—'} 次（每人每天独立额度）`;
+  const quotaText = aiTryonQuotaText(ai);
   return `
     <section class="screen" role="dialog" aria-modal="true" aria-label="AI 上身">
       <header class="screen-top">
@@ -2732,7 +2768,11 @@ function readAiPending() {
 }
 
 function writeAiPending(list) {
-  try { localStorage.setItem(AI_PENDING_KEY, JSON.stringify(list.slice(-40))); } catch {}
+  const next = list.slice(-40);
+  try {
+    if (next.length) localStorage.setItem(AI_PENDING_KEY, JSON.stringify(next));
+    else localStorage.removeItem(AI_PENDING_KEY);
+  } catch {}
 }
 
 function rememberAiPending(entry) {
@@ -2814,8 +2854,11 @@ function releaseAiRecentBlob(jobId) {
 }
 
 // 用我的照片的结果只在当前页面内存里，不写服务端数据库，也不把 data URI 塞进 DOM。
-function aiRecentImageSrc(job) {
-  if (job.renderKey) return `/api/ai/renders/${encodeURIComponent(job.renderKey)}?v=${job.updatedAt || job.createdAt || 0}`;
+function aiRecentImageSrc(job, { thumb = false } = {}) {
+  if (job.renderKey) {
+    const url = `/api/ai/renders/${encodeURIComponent(job.renderKey)}?v=${job.updatedAt || job.createdAt || 0}`;
+    return thumb ? `${url}&w=360` : url;
+  }
   if (!job.image) return '';
   let url = aiRecentBlobUrls.get(job.id);
   if (!url) {
@@ -2876,7 +2919,8 @@ async function refreshAiJobs({ renderIfChanged = true } = {}) {
     else updateAiBadgeDom();
   } catch (err) {
     // 旧版服务端或离线时不影响页面；正在跑的任务仍由本页的请求/轮询负责。
-    if (!(err instanceof ApiError) || err.status !== 404) console.warn('load ai jobs', err);
+    // 会话切换/过期窗口里的 401 和旧版服务端的 404 都静默，避免控制台噪声。
+    if (!(err instanceof ApiError) || (err.status !== 401 && err.status !== 404)) console.warn('load ai jobs', err);
   }
 }
 
@@ -3251,7 +3295,7 @@ function renderRecentAiJobsHtml() {
   const cards = jobs.map((job) => {
     const names = aiJobItemNames(job);
     const time = aiJobTime(job);
-    const image = job.status === 'done' ? aiRecentImageSrc(job) : '';
+    const image = job.status === 'done' ? aiRecentImageSrc(job, { thumb: true }) : '';
     if (job.status === 'done' && image) {
       const tags = [
         job.attachedOutfitId ? '已挂到图鉴封面' : '',
@@ -3452,7 +3496,7 @@ function renderLooks() {
 function renderOutfitCard(o) {
   const items = itemsByIds(o.itemIds);
   const covers = items.slice(0, 4);
-  const renderUrl = tryonRenderUrl(o);
+  const renderUrl = tryonRenderUrl(o, { thumb: true });
   return `<button type="button" class="look-card" data-action="view-outfit" data-id="${esc(o.id)}">
     <div class="look-cover ${renderUrl ? 'is-render' : `c${Math.min(covers.length, 4)}`}">
       ${renderUrl
@@ -3655,7 +3699,7 @@ function renderMe() {
       <div class="me-actions">
         <button type="button" class="menu-row" data-action="export-data">${icon('download', 18)}<span>导出备份</span>${icon('chevron-right', 16)}</button>
         <button type="button" class="menu-row" data-action="import-data">${icon('upload', 18)}<span>导入备份</span>${icon('chevron-right', 16)}</button>
-        <button type="button" class="menu-row" data-action="load-sample">${icon('sparkle', 18)}<span>加入示例衣橱</span>${icon('chevron-right', 16)}</button>
+        <button type="button" class="menu-row" data-action="load-sample">${icon('sparkle', 18)}<span>${sc.sample ? '更新示例插画' : '加入示例衣橱'}</span>${icon('chevron-right', 16)}</button>
         ${sc.sample ? `<button type="button" class="menu-row danger" data-action="remove-samples">${icon('trash', 18)}<span>移除全部示例（${sc.sample} 件）</span>${icon('chevron-right', 16)}</button>` : ''}
         <button type="button" class="menu-row danger" data-action="clear-data">${icon('trash', 18)}<span>清空所有数据</span>${icon('chevron-right', 16)}</button>
       </div>
@@ -4829,6 +4873,7 @@ async function refreshWeather(cityArg, { silent = false, apply = true } = {}) {
 
 async function addSample() {
   if (sampleBusy) return;
+  const updateMode = state.items.some((it) => it.isSample);
   const run = async () => {
     sampleBusy = true;
     document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
@@ -4836,13 +4881,38 @@ async function addSample() {
       b.setAttribute('aria-busy', 'true');
     });
     try {
-      let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
-      const items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
+      let items;
+      if (updateMode) {
+        // 按 isSample + code 幂等 upsert：把已有示例的 code/id 带回去，旧版示例编号被顺延过也不会变成 52 件；
+        // 缺失的示例保留规范 code，由服务端补齐（与非示例编号冲突时服务端会顺延）。
+        const remaining = state.items.filter((it) => it.isSample);
+        items = makeSampleItems().map((it) => {
+          let match = remaining.find((x) => (Number(x.code) || 0) === it.code);
+          if (!match) match = remaining.find((x) => x.name === it.name);
+          if (!match) return it;
+          const idx = remaining.indexOf(match);
+          if (idx >= 0) remaining.splice(idx, 1);
+          return { ...it, id: match.id, code: Number(match.code) || it.code };
+        });
+      } else {
+        let maxCode = state.items.reduce((m, it) => Math.max(m, Number(it.code) || 0), 0);
+        items = makeSampleItems().map((it, i) => ({ ...it, code: maxCode + i + 1 }));
+      }
       const r = await addSampleItems(items);
       useServerState(r.state);
       state.ui.catFilter = 'all';
       render();
-      toast(r.added ? `已加入 ${r.added} 件示例单品，随时可一键移除` : '这 26 件示例已经在衣橱里了');
+      if (updateMode) {
+        const added = Number(r.added) || 0;
+        const updated = Number(r.updated) || 0;
+        const sampleAfter = state.items.filter((it) => it.isSample).length;
+        const summary = `更新 ${updated} 件、补齐 ${added} 件`;
+        toast(added || updated
+          ? `示例插画已刷新：${summary}（共 ${sampleAfter} 件示例）`
+          : `示例插画已是最新：${summary}（共 ${sampleAfter} 件示例）`);
+      } else {
+        toast(r.added ? `已加入 ${r.added} 件示例单品，随时可一键移除` : '这 26 件示例已经在衣橱里了');
+      }
     } finally {
       sampleBusy = false;
       document.querySelectorAll('[data-action="load-sample"]').forEach((b) => {
@@ -4851,7 +4921,7 @@ async function addSample() {
       });
     }
   };
-  if (!state.items.length) { await run(); return; }
+  if (updateMode || !state.items.length) { await run(); return; }
   openModal({
     title: '把 26 件示例加进衣橱？',
     body: `现在衣橱里有 ${state.items.length} 件单品。示例会和它们放在一起参与推荐与统计，但我们给示例打了标记，之后可以在衣橱或「我的」里一键移除，不会动你自己的实物。`,
@@ -5134,15 +5204,52 @@ async function checkForBuildUpdate() {
   } catch {}
 }
 
+// 轻量会话核对：只问 /api/auth/me，发现会话已失效（例如密码被重置）就清屏回登录页。
+// 不重拉衣橱状态，避免定时刷新把用户正在拖的温度/正在输入的城市等界面状态覆盖掉。
+async function validateSession() {
+  if (!state.auth || state.ui.syncing) return;
+  const uid = state.auth.id;
+  try {
+    const me = await getMe({ timeoutMs: 10000 });
+    if (!state.auth || state.auth.id !== uid) return;
+    if (!me) return;
+    setCsrfToken(me.csrfToken);
+    state.auth = me.user;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401 && state.auth) {
+      clearStateCache();
+      dropAuth();
+      state.route = routeFromHash();
+      render({ resetScroll: true });
+      toast('登录已过期，请重新登录');
+    }
+  }
+}
+
 // 页面被切走/关闭前把当前数据落一份到本地，下次启动可以先用它打开。
 window.addEventListener('pagehide', () => {
   if (state.auth) saveStateCache();
 });
+// 回到前台时核对登录态（密码重置会撤销所有会话），天气仍按原来的 1 小时节流，
+// 并在会话核对结束后再触发，避免两个请求同时改界面；构建号检查保持原有 5 分钟周期。
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && state.auth) saveStateCache();
-  else if (!document.hidden && state.auth) maybeRefreshWeather();
-  if (!document.hidden) void checkForBuildUpdate();
+  if (document.hidden) {
+    if (state.auth) saveStateCache();
+    return;
+  }
+  if (state.auth) {
+    // 回到前台时照旧同步一次最新衣橱/额度；同时这条路径会核对会话（401 清屏）。
+    void refreshSession().finally(() => {
+      if (!document.hidden && state.auth) maybeRefreshWeather();
+    });
+  }
+  void checkForBuildUpdate();
 });
+// 每 60 秒核对一次登录态：只在前台、已登录、非 syncing 时发请求，让被重置密码的旧标签页尽快清屏。
+setInterval(() => {
+  if (document.hidden) return;
+  void validateSession();
+}, 60 * 1000);
 window.addEventListener('online', () => {
   if (state.auth && state.ui.offline) void refreshSession();
 });

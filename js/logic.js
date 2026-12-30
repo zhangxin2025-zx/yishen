@@ -76,10 +76,91 @@ export function describeOutfit(itemList, temp, scene = '') {
  * 从一句自然语言里识别：
  *  - 指定单品： "12号" / "#12" / 直接写出名字（"想穿燕麦色毛衣"）
  *  - 排除： "不要裙子" / "不穿外套" / "不要羽绒"
+ *    · 只有真正的大类词（上衣、裤子、裙子、外套、鞋、配饰等）才排除整个分类；
+ *    · 具体品类/款式词（卫衣、毛衣、T恤、衬衫、长款大衣等）只排除名字包含该词的单品；
+ *    · 具体颜色词（米色、白色…）只排除颜色字段精确等于该词的单品；
+ *    · 否定句里出现的单品不会再被按名字加进 must；明确编号优先于否定。
  * 返回 id 集合与给用户看的识别备注。
  */
+const NEG_WORD_SOURCE = '不要|不穿|不想要|不想穿|别穿|去掉';
+const POSITIVE_CUE_RE = /想穿|想要|要穿|换一套|换一件|改穿|改要/;
+const NEG_CATEGORY_WORD_SOURCE =
+  '连衣裙|上衣|上装|裤子|下装|裙子|外套|大衣|羽绒服|羽绒|鞋子|配饰|围巾|帽子|鞋|裙|裤|帽|包';
+const NEG_CATEGORY_BY_WORD = {
+  上衣: 'top',
+  上装: 'top',
+  裤子: 'bottom',
+  下装: 'bottom',
+  裤: 'bottom',
+  裙子: 'dress',
+  连衣裙: 'dress',
+  裙: 'dress',
+  外套: 'outer',
+  大衣: 'outer',
+  羽绒: 'outer',
+  羽绒服: 'outer',
+  鞋: 'shoes',
+  鞋子: 'shoes',
+  配饰: 'accessory',
+  围巾: 'accessory',
+  帽: 'accessory',
+  帽子: 'accessory',
+  包: 'accessory',
+};
+
+function normalizeNegationTerm(term) {
+  return String(term || '')
+    .trim()
+    .replace(/[的了呀啊呢吧嘛]/g, '')
+    .replace(/^(?:搭配|穿|戴|那件|这件|那条|这条|那双|这双|那个|这个|那种|这种|那|这|我的)+/, '')
+    .trim();
+}
+
+/**
+ * 把一个否定片段按并列连接词拆成子项（「T恤和衬衫」→「T恤」「衬衫」）。
+ * 尽量少误伤名字里本来就带连接字的单品：
+ *  - 句首的「和 / 及 / 跟 / 与」当一个词的一部分（如「和风外套」「及膝裙」）；
+ *  - 「高跟鞋 / 低跟鞋 / 粗跟靴」里的「跟」不是连接词。
+ */
+function splitNegationSubterms(term) {
+  const chars = [...String(term || '')];
+  const parts = [];
+  let current = '';
+  const pushCurrent = () => {
+    const t = current.trim();
+    if (t) parts.push(t);
+    current = '';
+  };
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (ch === '或' && chars[i + 1] === '者') {
+      pushCurrent();
+      i++;
+      continue;
+    }
+    const isConnector = '和与及跟、/\\或'.includes(ch);
+    if (!isConnector) {
+      current += ch;
+      continue;
+    }
+    if (ch === '跟' && '高低粗细平中坡厚薄松紧内外后前尖圆方猫'.includes(chars[i - 1] || '')) {
+      current += ch;
+      continue;
+    }
+    if (!current.trim() && ch !== '或' && ch !== '、' && ch !== '/' && ch !== '\\') {
+      // 句首的「和 / 与 / 及 / 跟」保留在子项里，避免拆坏「和风外套」「及膝裙」。
+      current += ch;
+      continue;
+    }
+    pushCurrent();
+  }
+  pushCurrent();
+  return parts;
+}
+
 export function parseRequirement(text, items) {
   const raw = String(text || '').trim();
+  const itemList = Array.isArray(items) ? items : [];
   const mustIds = new Set();
   const excludedIds = new Set();
   const bannedCats = new Set();
@@ -87,55 +168,182 @@ export function parseRequirement(text, items) {
 
   if (!raw) return { mustIds, excludedIds, bannedCats, notes };
 
-  // 12号 / #12
-  const numRe = /(?:#|＃)?\s*(\d+)\s*号|\s*#(\d+)/g;
-  let m;
-  while ((m = numRe.exec(raw)) !== null) {
-    const n = Number(m[1] || m[2]);
-    const it = items.find((x) => Number(x.code) === n);
-    if (it) {
-      mustIds.add(it.id);
-      notes.push(`想穿 No.${n}「${it.name}」`);
-    } else {
-      notes.push(`没有找到 No.${n}`);
-    }
-  }
+  const numericNotes = [];
+  const nameNotes = [];
+  const negNotes = [];
+  const seenNotes = new Set();
+  const negatedItemIds = new Set();
+  const colorWords = new Set(COLORS);
 
-  // 直接写名字（至少两个字，避免误伤）
-  for (const it of items) {
-    if (it.name && it.name.length >= 2 && raw.includes(it.name)) {
-      if (!mustIds.has(it.id)) {
-        mustIds.add(it.id);
-        notes.push(`想穿「${it.name}」`);
-      }
-    }
-  }
+  const addNote = (bucket, note) => {
+    if (!note || seenNotes.has(note)) return;
+    seenNotes.add(note);
+    bucket.push(note);
+  };
 
-  // 否定句。按标点切成小段，哪段有「不要 / 不穿 / 别穿」就处理哪段
+  // 按标点切成小段，哪段有「不要 / 不穿 / 别穿」就处理哪段。
+  // 同一句里允许出现多段否定（如「不要裙子不要毛衣」）。
   const clauses = raw.split(/[，,。.；;\n]/);
+  const positiveParts = [];
+  const negTerms = [];
   for (const clause of clauses) {
-    const neg = clause.match(/不要|不穿|不想穿|别穿|去掉/);
-    if (!neg) continue;
-    const term = clause.slice(neg.index + neg[0].length).replace(/[的了呀啊]/g, '').trim();
-    if (!term) continue;
-    let hit = false;
-    if (/裙/.test(term)) { bannedCats.add('dress'); hit = true; }
-    if (/外套|大衣|羽绒/.test(term)) { bannedCats.add('outer'); hit = true; }
-    if (/鞋/.test(term)) { bannedCats.add('shoes'); hit = true; }
-    if (/配饰|围巾|帽|包/.test(term)) { bannedCats.add('accessory'); hit = true; }
-    if (/上衣|上装|T恤|t恤|衬衫|毛衣|卫衣/.test(term)) { bannedCats.add('top'); hit = true; }
-    if (/裤子|下装|裤/.test(term)) { bannedCats.add('bottom'); hit = true; }
-    // 具体名字/颜色
-    for (const it of items) {
-      if (term.length >= 2 && (it.name.includes(term) || (it.color && term.includes(it.color)))) {
-        excludedIds.add(it.id);
-        hit = true;
+    const negRe = new RegExp(NEG_WORD_SOURCE, 'g');
+    const negs = [...clause.matchAll(negRe)];
+    if (!negs.length) {
+      if (clause.trim()) positiveParts.push(clause);
+      continue;
+    }
+    // 否定词前面如果还有正面描述（如「12号不要裙子」），仍然按明确要求处理。
+    const before = clause.slice(0, negs[0].index);
+    if (before.trim()) positiveParts.push(before);
+    for (let i = 0; i < negs.length; i++) {
+      const start = negs[i].index + negs[i][0].length;
+      const end = i + 1 < negs.length ? negs[i + 1].index : clause.length;
+      const term = normalizeNegationTerm(clause.slice(start, end));
+      if (!term) continue;
+      // 「不要裙子想穿12号」这类没加标点的输入：把「想穿…」之后的正面要求拆出来。
+      const cue = term.match(POSITIVE_CUE_RE);
+      if (cue && cue.index > 0) {
+        const negPart = term.slice(0, cue.index).trim();
+        const posPart = term.slice(cue.index).trim();
+        if (negPart) negTerms.push(negPart);
+        if (posPart) positiveParts.push(posPart);
+      } else {
+        negTerms.push(term);
       }
     }
-    if (hit) notes.push(`不要${term}`);
   }
 
-  // 说了「不要裙子」也可能只是提到「裙子」做排除，不加额外规则
+  // 1) 明确的编号（12号 / #12）：只认正面描述里的编号为必须单品
+  const numRe = /(?:#|＃)\s*(\d+)|(\d+)\s*号/g;
+  for (const part of positiveParts) {
+    let m;
+    while ((m = numRe.exec(part)) !== null) {
+      const n = Number(m[1] || m[2]);
+      const it = itemList.find((x) => Number(x.code) === n);
+      if (it) {
+        if (!mustIds.has(it.id)) {
+          mustIds.add(it.id);
+          addNote(numericNotes, `想穿 No.${n}「${it.name}」`);
+        }
+      } else {
+        addNote(numericNotes, `没有找到 No.${n}`);
+      }
+    }
+  }
+
+  // 2) 先解析否定，记录被否定项，后面按名字匹配 must 时跳过它们。
+  // 并列的否定词拆成子项分别处理（T恤和衬衫、毛衣和外套、卫衣或毛衣……）。
+  const negSubterms = [];
+  for (const term of negTerms) negSubterms.push(...splitNegationSubterms(term));
+  for (const term of negSubterms) {
+    let working = term;
+    let noteTerm = term;
+    let hit = false;
+
+    // 2a) 否定句里的编号，按 code 精确排除（如「不要12号」）
+    const codeRe = /(?:#|＃)\s*(\d+)|(\d+)\s*号/g;
+    const codeMatches = [...working.matchAll(codeRe)];
+    if (codeMatches.length) {
+      // 编号紧跟在否定词后（「不要12号」）才算被否定；
+      // 前面还有别的内容（「不要裙子 12号」）则按明确编号的要求保留。
+      const leading = working.slice(0, codeMatches[0].index).trim();
+      if (leading) {
+        for (const cm of codeMatches) {
+          const n = Number(cm[1] || cm[2]);
+          const it = itemList.find((x) => Number(x.code) === n);
+          if (it) {
+            if (!mustIds.has(it.id)) {
+              mustIds.add(it.id);
+              addNote(numericNotes, `想穿 No.${n}「${it.name}」`);
+            }
+          } else {
+            addNote(numericNotes, `没有找到 No.${n}`);
+          }
+        }
+      } else {
+        for (const cm of codeMatches) {
+          const n = Number(cm[1] || cm[2]);
+          const it = itemList.find((x) => Number(x.code) === n);
+          if (it) {
+            excludedIds.add(it.id);
+            negatedItemIds.add(it.id);
+            hit = true;
+          }
+        }
+      }
+      working = working.replace(codeRe, '').trim();
+      // 编号被当作正面要求时，它不属于否定内容，备注里也不应写成「不要 12号」。
+      if (leading) noteTerm = working.replace(/[和与及跟、\/\\\s]+$/g, '').trim();
+    }
+
+    if (!working) {
+      if (hit) addNote(negNotes, `不要${noteTerm || term}`);
+      continue;
+    }
+
+    // 2b) 真正的大类词：整段都由大类词组成（可用「和/、」等连接）才屏蔽整个分类
+    const categoryRe = new RegExp(NEG_CATEGORY_WORD_SOURCE, 'g');
+    const catChunks = working.match(categoryRe) || [];
+    const leftover = working
+      .replace(categoryRe, '')
+      .replace(/或者|或|和|与|及|跟|、|\/|\\|\s/g, '');
+    if (catChunks.length && !leftover) {
+      for (const chunk of catChunks) {
+        const cat = NEG_CATEGORY_BY_WORD[chunk];
+        if (cat) bannedCats.add(cat);
+      }
+      hit = true;
+    } else if (colorWords.has(working)) {
+      // 2c) 纯颜色词：只按颜色字段精确匹配，不做名称子串匹配
+      for (const it of itemList) {
+        if (it.color === working) {
+          excludedIds.add(it.id);
+          negatedItemIds.add(it.id);
+          hit = true;
+        }
+      }
+    } else if (catChunks.length && colorWords.has(leftover)) {
+      // 2d) 颜色 + 大类（如「黑色连衣裙」）：只排除该分类下颜色精确等于该词的，
+      // 不因为带了颜色就把整个分类都屏蔽掉。
+      const cats = new Set(catChunks.map((chunk) => NEG_CATEGORY_BY_WORD[chunk]).filter(Boolean));
+      for (const it of itemList) {
+        if (cats.has(it.category) && it.color === leftover) {
+          excludedIds.add(it.id);
+          negatedItemIds.add(it.id);
+          hit = true;
+        }
+      }
+    } else if (working.length >= 2) {
+      // 2e) 具体品类/款式/单品名：只排除 name 包含该词的单品，不升级成整个分类
+      const needle = working.toLowerCase();
+      for (const it of itemList) {
+        const name = String(it.name || '').toLowerCase();
+        if (name.includes(needle)) {
+          excludedIds.add(it.id);
+          negatedItemIds.add(it.id);
+          hit = true;
+        }
+      }
+    }
+    if (hit) addNote(negNotes, `不要${noteTerm || term}`);
+  }
+
+  // 3) 按名字匹配 must：只看正面描述，跳过被否定的单品（明确编号的已经保留）
+  const positiveText = positiveParts.join('\n').toLowerCase();
+  for (const it of itemList) {
+    if (!it.name || it.name.length < 2) continue;
+    if (mustIds.has(it.id) || negatedItemIds.has(it.id)) continue;
+    if (positiveText.includes(String(it.name).toLowerCase())) {
+      mustIds.add(it.id);
+      addNote(nameNotes, `想穿「${it.name}」`);
+    }
+  }
+
+  // 4) 明确编号与否定冲突时按编号保留：excludedIds 与 mustIds 求差
+  for (const id of mustIds) excludedIds.delete(id);
+
+  notes.push(...numericNotes, ...nameNotes, ...negNotes);
   return { mustIds, excludedIds, bannedCats, notes };
 }
 
@@ -222,7 +430,12 @@ export function recommend(items, options = {}) {
   }
 
   const parsed = parseRequirement(requirement, items);
-  const usable = items.filter((it) => !parsed.excludedIds.has(it.id) && !parsed.bannedCats.has(it.category));
+  // 明确指定的 must 单品始终保留，不因否定词命中它的分类而被筛掉。
+  const usable = items.filter(
+    (it) =>
+      parsed.mustIds.has(it.id) ||
+      (!parsed.excludedIds.has(it.id) && !parsed.bannedCats.has(it.category))
+  );
   if (!usable.length) {
     return { ok: false, reason: 'empty', message: '按你的要求筛完没有衣服了，换个说法试试。' };
   }

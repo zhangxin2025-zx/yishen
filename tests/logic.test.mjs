@@ -273,3 +273,286 @@ test('显式指定薄单品时 must 仍保留，并提示场合/厚薄不符', (
   const picked = pickedOf(sample, r);
   assert.ok(!picked.some((x) => ['灰色连帽卫衣', '卡其色工装裤', '白色小白鞋'].includes(x.name)));
 });
+
+test('「不要卫衣」只排除卫衣本身，不排除其它上装', () => {
+  const sample = makeSampleItems('neg-hoodie');
+  const hoodie = sample.find((x) => x.name === '灰色连帽卫衣');
+  const parsed = parseRequirement('不要卫衣', sample);
+  assert.ok(parsed.excludedIds.has(hoodie.id));
+  assert.equal(parsed.bannedCats.has('top'), false, '不能把「卫衣」升级成整个上装分类');
+  assert.equal(parsed.bannedCats.size, 0);
+  for (const top of sample.filter((x) => x.category === 'top' && x.id !== hoodie.id)) {
+    assert.ok(!parsed.excludedIds.has(top.id), `其它上装「${top.name}」不应被排除`);
+  }
+  assert.equal(parsed.mustIds.size, 0, '否定句中的单品不能进入 mustIds');
+  assert.ok(!parsed.notes.some((n) => n.startsWith('想穿')), '否定句不应出现「想穿」备注');
+  const r = recommend(sample, {
+    temp: 7,
+    scene: '日常',
+    requirement: '不要卫衣',
+    rng: seeded(53),
+  });
+  assert.equal(r.ok, true);
+  const picked = pickedOf(sample, r);
+  const top = picked.find((x) => x.category === 'top');
+  assert.ok(top, '排除卫衣后仍应选到其它上装');
+  assert.notEqual(top.name, '灰色连帽卫衣');
+  assert.ok(!picked.some((x) => x.category === 'dress'), '不应因为没有上装而退化成连衣裙');
+});
+
+test('「不要燕麦色圆领毛衣」只排除该件，不误伤米色，也不进 mustIds', () => {
+  const sample = makeSampleItems('neg-sweater');
+  const sweater = sample.find((x) => x.name === '燕麦色圆领毛衣');
+  const parsed = parseRequirement('不要燕麦色圆领毛衣', sample);
+  assert.deepEqual([...parsed.excludedIds], [sweater.id], '只应排除这一件毛衣');
+  assert.equal(parsed.mustIds.size, 0, '否定句里的毛衣不能同时成为 must');
+  assert.equal(parsed.bannedCats.size, 0);
+  // 其它同色（颜色字段=米色）的单品不受影响
+  for (const item of sample.filter((x) => x.color === '米色' && x.id !== sweater.id)) {
+    assert.ok(!parsed.excludedIds.has(item.id), `米色单品「${item.name}」不应被误伤`);
+  }
+  assert.ok(parsed.notes.some((n) => n.includes('不要燕麦色圆领毛衣')));
+  assert.ok(!parsed.notes.some((n) => n.startsWith('想穿')), '不应出现误导性的「想穿」备注');
+});
+
+test('「不要米色」只按颜色精确排除米色单品', () => {
+  const sample = makeSampleItems('neg-beige');
+  const parsed = parseRequirement('不要米色', sample);
+  const expected = sample.filter((x) => x.color === '米色').map((x) => x.id);
+  assert.ok(expected.length >= 2);
+  assert.equal(parsed.excludedIds.size, expected.length);
+  for (const id of expected) assert.ok(parsed.excludedIds.has(id), '所有颜色字段为米色的单品都应排除');
+  for (const item of sample.filter((x) => x.color !== '米色')) {
+    assert.ok(!parsed.excludedIds.has(item.id), `非米色单品「${item.name}」不应被排除`);
+  }
+  assert.equal(parsed.bannedCats.size, 0, '颜色否定不应屏蔽整个分类');
+  assert.equal(parsed.mustIds.size, 0);
+  const r = recommend(sample, { temp: 14, requirement: '不要米色', rng: seeded(19) });
+  assert.equal(r.ok, true);
+  const picked = pickedOf(sample, r);
+  assert.ok(picked.every((x) => x.color !== '米色'));
+  assert.ok(picked.some((x) => x.category === 'top'));
+});
+
+test('明确编号与否定冲突时按编号保留 must，其它被否定的单品仍排除', () => {
+  // 1) 编号 + 具体单品否定：must 保留，excludedIds 与 mustIds 求差
+  const sample = makeSampleItems('neg-code');
+  const sweater = sample.find((x) => x.name === '燕麦色圆领毛衣');
+  const parsedCode = parseRequirement('1号；不要燕麦色圆领毛衣', sample);
+  assert.ok(parsedCode.mustIds.has(sweater.id), '明确编号的 must 应保留');
+  assert.ok(!parsedCode.excludedIds.has(sweater.id), 'excludedIds 应与 mustIds 求差');
+  assert.ok(!parsedCode.bannedCats.size);
+  const rCode = recommend(sample, {
+    temp: 9,
+    scene: '面试',
+    requirement: '1号；不要燕麦色圆领毛衣',
+    rng: seeded(31),
+  });
+  assert.equal(rCode.ok, true);
+  assert.ok(rCode.itemIds.includes(sweater.id), '明确编号指定时即使被否定也必须保留');
+
+  // 2) 编号 + 大类否定：bannedCats 不能把 must 单品从推荐里筛掉，其它同类单品仍排除
+  const conflictItems = [
+    { id: 'd-must', code: 14, name: '黑色连衣裙', category: 'dress', color: '黑色', warmth: 4, occasions: ['面试'] },
+    { id: 'd-other', code: 15, name: '红色连衣裙', category: 'dress', color: '红色', warmth: 4, occasions: ['面试'] },
+    { id: 't1', code: 1, name: '白色衬衫', category: 'top', color: '白色', warmth: 4, occasions: ['面试'] },
+    { id: 'b1', code: 2, name: '黑色阔腿裤', category: 'bottom', color: '黑色', warmth: 4, occasions: ['面试'] },
+    { id: 's1', code: 3, name: '黑色短靴', category: 'shoes', color: '黑色', warmth: 4, occasions: ['面试'] },
+    { id: 'o1', code: 4, name: '黑色大衣', category: 'outer', color: '黑色', warmth: 4, occasions: ['面试'] },
+  ];
+  const parsedDress = parseRequirement('14号；不要裙子', conflictItems);
+  assert.ok(parsedDress.mustIds.has('d-must'));
+  assert.ok(parsedDress.bannedCats.has('dress'), '「不要裙子」仍应屏蔽连衣裙分类');
+  assert.ok(!parsedDress.excludedIds.has('d-must'));
+  const rDress = recommend(conflictItems, {
+    temp: 9,
+    scene: '面试',
+    requirement: '14号；不要裙子',
+    rng: seeded(37),
+  });
+  assert.equal(rDress.ok, true);
+  assert.ok(rDress.itemIds.includes('d-must'), 'bannedCats 不应筛掉明确编号的 must 连衣裙');
+  assert.ok(!rDress.itemIds.includes('d-other'), '同一分类里未被指定的连衣裙仍应排除');
+});
+
+test('大类词才屏蔽分类，具体款式词（大衣款式等）只排除对应单品', () => {
+  const sample = makeSampleItems('neg-cat');
+  const pOuter = parseRequirement('不要外套', sample);
+  assert.deepEqual([...pOuter.bannedCats], ['outer']);
+  assert.equal(pOuter.excludedIds.size, 0);
+  const pSkirt = parseRequirement('不要裙子', sample);
+  assert.deepEqual([...pSkirt.bannedCats], ['dress']);
+  assert.equal(pSkirt.excludedIds.size, 0);
+
+  const longCoat = sample.find((x) => x.name === '黑色长款大衣');
+  const pLong = parseRequirement('不要长款大衣', sample);
+  assert.equal(pLong.bannedCats.size, 0, '「长款大衣」是具体款式，不应屏蔽整个外套分类');
+  assert.deepEqual([...pLong.excludedIds], [longCoat.id]);
+
+  const sweater = sample.find((x) => x.name === '燕麦色圆领毛衣');
+  const pSweater = parseRequirement('不要毛衣', sample);
+  assert.equal(pSweater.bannedCats.size, 0, '「毛衣」是具体品类，不应屏蔽整个上装分类');
+  assert.deepEqual([...pSweater.excludedIds], [sweater.id]);
+});
+
+test('7℃ + 面试 + 不要卫衣：仍选剩余上装，不退化薄连衣裙，放宽理由真实', () => {
+  const sample = makeSampleItems('neg-7c');
+  const r = recommend(sample, {
+    temp: 7,
+    scene: '面试',
+    requirement: '不要卫衣',
+    rng: seeded(41),
+  });
+  assert.equal(r.ok, true);
+  const picked = pickedOf(sample, r);
+  const names = picked.map((x) => x.name);
+  assert.ok(!names.includes('灰色连帽卫衣'), '不能选被否定的卫衣');
+  assert.ok(!picked.some((x) => x.category === 'dress'), `不应退化成薄连衣裙：${names.join('、')}`);
+  const top = picked.find((x) => x.category === 'top');
+  assert.ok(top, '应选到剩余的上装');
+  assert.ok((top.occasions || []).includes('面试'), '上装应符合面试场合');
+  assert.ok(picked.some((x) => x.category === 'bottom'));
+
+  // 示例衣橱里面试可用的上装/下装达不到 7℃ 的厚度要求（core 4.2 - 容差 0.8 = 3.4），
+  // 因此厚薄放宽是真实的；但面试有可用单品，场合没有放宽，只应出现一条放宽说明。
+  const interviewTops = sample.filter(
+    (x) => x.category === 'top' && (x.occasions || []).includes('面试') && x.name !== '灰色连帽卫衣'
+  );
+  const interviewBottoms = sample.filter(
+    (x) => x.category === 'bottom' && (x.occasions || []).includes('面试')
+  );
+  assert.ok(interviewTops.length > 0 && interviewTops.every((x) => x.warmth < 3.4));
+  assert.ok(interviewBottoms.length > 0 && interviewBottoms.every((x) => x.warmth < 3.4));
+  assert.equal(r.relaxedCategories.scene.length, 0, '面试有可用单品，不应放宽场合');
+  assert.ok(r.relaxedCategories.warmth.includes('top'));
+  assert.ok(r.relaxedCategories.warmth.includes('bottom'));
+  assert.equal(r.relaxNotes.length, 1, '不应再同时出现「场合 + 厚薄」两条放宽说明');
+  assert.ok(r.relaxNotes[0].includes('已放宽厚薄限制'));
+  assert.ok(r.explanation.includes('已放宽厚薄限制'));
+  assert.ok(!r.explanation.includes('已放宽场合限制'));
+  assert.ok(!r.requestNotes.some((n) => n.startsWith('想穿')), '否定句不应产生想穿 note');
+});
+
+test('所有真正的大类词仍屏蔽整个分类', () => {
+  const sample = makeSampleItems('neg-cat-words');
+  const cases = [
+    ['上衣', 'top'],
+    ['上装', 'top'],
+    ['裤子', 'bottom'],
+    ['下装', 'bottom'],
+    ['裤', 'bottom'],
+    ['裙子', 'dress'],
+    ['连衣裙', 'dress'],
+    ['裙', 'dress'],
+    ['外套', 'outer'],
+    ['大衣', 'outer'],
+    ['羽绒', 'outer'],
+    ['鞋', 'shoes'],
+    ['鞋子', 'shoes'],
+    ['配饰', 'accessory'],
+    ['围巾', 'accessory'],
+    ['帽', 'accessory'],
+    ['包', 'accessory'],
+  ];
+  for (const [word, cat] of cases) {
+    const p = parseRequirement(`不要${word}`, sample);
+    assert.ok(p.bannedCats.has(cat), `「${word}」应屏蔽 ${cat} 分类`);
+    assert.equal(p.bannedCats.size, 1, `「${word}」只应屏蔽一个分类`);
+    assert.equal(p.excludedIds.size, 0);
+  }
+});
+
+test('具体品类词只按名字排除，不升级为分类；大衣款式不屏蔽外套', () => {
+  const sample = makeSampleItems('neg-words');
+  const tee = sample.find((x) => x.name === '白色棉质T恤');
+  const pTee = parseRequirement('不要T恤', sample);
+  assert.equal(pTee.bannedCats.size, 0);
+  assert.deepEqual([...pTee.excludedIds], [tee.id]);
+
+  const shirts = sample.filter((x) => x.name.includes('衬衫')).map((x) => x.id);
+  const pShirt = parseRequirement('不要衬衫', sample);
+  assert.equal(pShirt.bannedCats.size, 0);
+  assert.deepEqual(new Set(pShirt.excludedIds), new Set(shirts));
+  assert.equal(shirts.every((id) => sample.find((x) => x.id === id).category === 'top'), true);
+
+  const pStyle = parseRequirement('不要大衣款式', sample);
+  assert.equal(pStyle.bannedCats.size, 0, '「大衣款式」不是纯大类词，不能屏蔽外套分类');
+  assert.equal(pStyle.excludedIds.size, 0);
+});
+
+test('否定句里的编号按 code 排除；编号在其它内容前仍按明确编号保留', () => {
+  const sample = makeSampleItems('neg-code-only');
+  const item12 = sample.find((x) => x.code === 12);
+  const p1 = parseRequirement('不要12号', sample);
+  assert.ok(p1.excludedIds.has(item12.id));
+  assert.equal(p1.mustIds.size, 0, '被否定的编号不应加入 mustIds');
+  assert.ok(!p1.bannedCats.size);
+  const p2 = parseRequirement('12号 不要裙子', sample);
+  assert.ok(p2.mustIds.has(item12.id), '编号写在否定内容前时仍应保留 must');
+  assert.ok(p2.bannedCats.has('dress'));
+  assert.ok(!p2.excludedIds.has(item12.id));
+  assert.ok(p2.notes.some((n) => n.includes('想穿 No.12')));
+  assert.ok(p2.notes.some((n) => n.includes('不要裙子')));
+});
+
+test('并列的具体品类词：T恤和衬衫只排对应单品，卫衣或毛衣也只排对应单品', () => {
+  const sample = makeSampleItems('neg-and');
+  const tee = sample.find((x) => x.name === '白色棉质T恤');
+  const shirts = sample.filter((x) => x.name.includes('衬衫')).map((x) => x.id);
+  const p = parseRequirement('不要T恤和衬衫', sample);
+  assert.equal(p.bannedCats.size, 0, '并列的具体品类不能升级成整个 top 分类');
+  assert.deepEqual(new Set(p.excludedIds), new Set([tee.id, ...shirts]));
+  assert.equal(p.mustIds.size, 0);
+  assert.ok(p.notes.some((n) => n.includes('不要T恤')));
+  assert.ok(p.notes.some((n) => n.includes('不要衬衫')));
+
+  const hoodie = sample.find((x) => x.name === '灰色连帽卫衣');
+  const sweater = sample.find((x) => x.name === '燕麦色圆领毛衣');
+  const pOr = parseRequirement('不要卫衣或毛衣', sample);
+  assert.equal(pOr.bannedCats.size, 0);
+  assert.deepEqual(new Set(pOr.excludedIds), new Set([hoodie.id, sweater.id]));
+  assert.equal(pOr.mustIds.size, 0);
+});
+
+test('并列否定：毛衣和外套排毛衣并禁外套；颜色+大类在并列中仍只排对应颜色', () => {
+  const sample = makeSampleItems('neg-and-outer');
+  const sweater = sample.find((x) => x.name === '燕麦色圆领毛衣');
+  const p = parseRequirement('不要毛衣和外套', sample);
+  assert.ok(p.excludedIds.has(sweater.id), '并列里的「毛衣」只排对应单品');
+  assert.ok(p.bannedCats.has('outer'), '并列里的「外套」仍应屏蔽整个外套分类');
+  assert.equal(p.bannedCats.has('top'), false, '「毛衣」不应屏蔽上装分类');
+  assert.ok(!p.excludedIds.has(sample.find((x) => x.name === '白色棉质T恤').id));
+  assert.equal(p.mustIds.size, 0);
+
+  const r = recommend(sample, {
+    temp: 9,
+    scene: '面试',
+    requirement: '不要毛衣和外套',
+    rng: seeded(61),
+  });
+  assert.equal(r.ok, true);
+  const picked = pickedOf(sample, r);
+  assert.ok(!picked.some((x) => x.category === 'outer'), '并列否定里的外套应整个分类排除');
+  assert.ok(!picked.some((x) => x.name === '燕麦色圆领毛衣'));
+  assert.ok(picked.some((x) => x.category === 'top'));
+
+  // 具体款式词「长款大衣」与纯大类词「外套」并列时，两者仍分别按名字 / 分类处理
+  const longCoat = sample.find((x) => x.name === '黑色长款大衣');
+  const pLong = parseRequirement('不要长款大衣和外套', sample);
+  assert.ok(pLong.bannedCats.has('outer'));
+  assert.ok(pLong.excludedIds.has(longCoat.id));
+
+  // 颜色 + 大类（「黑色连衣裙」）与具体单品并列：只排黑色连衣裙，不排其它颜色裙子或整个分类
+  const comboItems = [
+    { id: 'd-black', code: 1, name: '黑色连衣裙', category: 'dress', color: '黑色', warmth: 4, occasions: ['面试'] },
+    { id: 'd-red', code: 2, name: '红色连衣裙', category: 'dress', color: '红色', warmth: 4, occasions: ['面试'] },
+    { id: 't-tee', code: 3, name: '白色棉T', category: 'top', color: '白色', warmth: 4, occasions: ['面试'] },
+    { id: 's-black', code: 4, name: '黑色短靴', category: 'shoes', color: '黑色', warmth: 4, occasions: ['面试'] },
+  ];
+  const pCombo = parseRequirement('不要黑色连衣裙和白色棉T', comboItems);
+  assert.equal(pCombo.bannedCats.size, 0, '颜色+大类子项不应屏蔽整个分类');
+  assert.ok(pCombo.excludedIds.has('d-black'), '应排除黑色连衣裙');
+  assert.ok(!pCombo.excludedIds.has('d-red'), '不应误伤其它颜色连衣裙');
+  assert.ok(!pCombo.excludedIds.has('s-black'), '不应排除黑色但不同分类的单品');
+  assert.ok(pCombo.excludedIds.has('t-tee'), '并列的具体单品应按名字排除');
+});

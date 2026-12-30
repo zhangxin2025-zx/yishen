@@ -16,7 +16,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PASSWORD_RULE =
   '密码至少 8 位，且必须同时包含字母和数字；不能是纯数字、纯字母或 12345678、password、11111111 这类常见弱口令';
 const CODE_RE = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{5}(-[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{5}){3}$/;
-const RESET_THROTTLE_MESSAGE = '尝试太频繁了，请稍后再试';
+// v0.13：恢复码重置的 429 文案带剩余秒数，且 N 必须与 Retry-After 一致。
+const RESET_THROTTLE_RE = /^尝试太频繁了，请 (\d+) 秒后再试$/;
+const assertResetThrottle = (res, label = '') => {
+  assert.equal(res.status, 429, label);
+  const m = RESET_THROTTLE_RE.exec(res.data?.message || '');
+  assert.ok(m, `${label} 429 文案应带剩余秒数，实际：${res.data?.message}`);
+  const retry = Number(res.headers.get('retry-after'));
+  assert.ok(Number.isInteger(retry) && retry > 0, `${label} 应带正整数 Retry-After`);
+  assert.equal(Number(m[1]), retry, `${label} 文案秒数应与 Retry-After 一致`);
+  return retry;
+};
 const RESET_FAIL_MESSAGE = '邮箱或恢复码不对';
 const NEW_PASS = 'alpha-new-pass-456';
 
@@ -427,14 +437,12 @@ test('S5/U4 限流：同邮箱+IP 10 次失败后 429，其他 IP 仍可成功�
 
   // 第 11 次：即使恢复码正确，同邮箱+IP 也被 429，并带 Retry-After。
   const locked = await resetPassword(attacker, A_EMAIL, codeA, NEW_PASS);
-  assert.equal(locked.status, 429);
-  assert.equal(locked.data.message, RESET_THROTTLE_MESSAGE);
-  const retry = Number(locked.headers.get('retry-after'));
-  assert.ok(Number.isInteger(retry) && retry > 0 && retry <= 600, '失败限流响应应带 Retry-After 秒数');
+  const retry = assertResetThrottle(locked, '失败锁定');
+  assert.ok(retry <= 600, '失败限流响应应带 Retry-After 秒数');
   // 已锁定的邮箱+IP 即使这次输入弱密码/错误格式，也一律 429，不再进入校验。
   const lockedWeak = await resetPassword(attacker, A_EMAIL, 'bad', '12345678');
-  assert.equal(lockedWeak.status, 429);
-  assert.equal(lockedWeak.data.message, RESET_THROTTLE_MESSAGE);
+  const retryWeak = assertResetThrottle(lockedWeak, '失败锁定（弱密码）');
+  assert.ok(retryWeak <= 600);
 
   // 不按邮箱全局锁定：其他 IP 用正确恢复码仍可重置成功。
   const otherIp = new Client('other-ip', '203.0.113.71', srv.base);
@@ -450,10 +458,8 @@ test('S5/U4 限流：同邮箱+IP 10 次失败后 429，其他 IP 仍可成功�
     assert.equal(r.data.message, '请求格式不对');
   }
   const bucketBlocked = await rawPost(srv.base, '/api/auth/reset-password', '{', BUCKET_IP);
-  assert.equal(bucketBlocked.status, 429);
-  assert.equal(bucketBlocked.data.message, RESET_THROTTLE_MESSAGE);
-  assert.match(bucketBlocked.headers.get('retry-after') || '', /^\d+$/);
-  assert.ok(Number(bucketBlocked.headers.get('retry-after')) > 0);
+  const bucketRetry = assertResetThrottle(bucketBlocked, 'auth 令牌桶');
+  assert.ok(bucketRetry > 0 && bucketRetry <= 600, 'auth 令牌桶的剩余秒数应在 10 分钟窗口内');
 
   // 令牌桶按 IP 独立：另一个 IP（B 账号）仍可正常重置。
   const healthy = await resetPassword(new Client('healthy', '203.0.113.73', srv.base), B_EMAIL, codeB, B_NEW_PASS);

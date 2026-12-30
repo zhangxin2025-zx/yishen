@@ -118,6 +118,11 @@ class Client {
   }
   register(email, password, name) { return this.request('POST', '/api/auth/register', { email, password, name }); }
   login(email, password) { return this.request('POST', '/api/auth/login', { email, password }); }
+  raw(pathname, { method = 'GET', headers = {} } = {}) {
+    const h = { ...headers };
+    if (this.cookie) h.cookie = this.cookie;
+    return fetch(this.base + pathname, { method, headers: h });
+  }
 }
 
 // 起一个独立的临时 server + 临时 DB（随机端口，不碰生产数据；端口不用 9333）。
@@ -336,6 +341,7 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.equal(r.status, 200);
     assert.equal(r.data.stats.users, 2);
     assert.equal(r.data.stats.items, 2);
+    assert.equal(typeof r.data.ai.globalUsed, 'number', 'admin overview should expose today globalUsed');
     assert.ok(r.data.audits.some((a) => a.action === 'item.create' && a.email === A_EMAIL));
     assert.ok(r.data.audits.some((a) => a.action === 'item.create' && a.email === B_EMAIL));
     assert.ok(r.data.audits.some((a) => a.action === 'auth.login_failed') === false);
@@ -651,6 +657,53 @@ test('S1 弱密码：注册/改密拒绝纯数字、常见弱口令；老用户�
   assert.equal(legacy.status, 200, 'legacy weak password must still be able to log in');
 });
 
+test('v0.13 注册拒绝临时/一次性邮箱：大小写与子域不敏感；已有账号仍可登录和重置', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0' });
+  t.after(() => srv.close());
+  const c = new Client('disposable', '198.51.100.155', srv.base);
+  const blockedDomains = [
+    'mailinator.com', '10minutemail.com', 'guerrillamail.com', 'tempmail.com', 'temp-mail.org',
+    'throwawaymail.com', 'yopmail.com', 'trashmail.com', 'sharklasers.com', 'getnada.com',
+    'dispostable.com', 'maildrop.cc', 'mintemail.com', 'fakeinbox.com', 'emailondeck.com',
+    'spamgourmet.com',
+  ];
+  for (const domain of blockedDomains) {
+    const r = await c.register(`someone@${domain}`, 'Alpha-pass-123', 'Disposable');
+    assert.equal(r.status, 400, `${domain} 应被注册拒绝`);
+    assert.match(r.data.message, /临时邮箱/, `${domain} 应明确提示不支持临时邮箱`);
+    assert.equal(r.data.user, undefined, `${domain} 不应创建账号`);
+  }
+  // 大小写不敏感；子域名同样拦截。
+  for (const email of ['MiXeD@MailInator.COM', 'user@sub.mailinator.com', 'a@deep.sub.yopmail.com']) {
+    const r = await c.register(email, 'Alpha-pass-123', 'Disposable');
+    assert.equal(r.status, 400, `${email} 应被注册拒绝`);
+    assert.match(r.data.message, /临时邮箱/);
+  }
+  const db0 = new DatabaseSync(srv.dbFile);
+  assert.equal(db0.prepare('SELECT COUNT(*) AS c FROM users').get().c, 0, '黑名单邮箱不应留下用户记录');
+  db0.close();
+
+  // 普通邮箱仍可正常注册。
+  assert.equal((await c.register('normal-user@example.test', 'Alpha-pass-123', 'Normal')).status, 201);
+
+  // 黑名单只影响新注册：直接写入一个使用临时邮箱域的历史账号，登录与恢复码重置密码必须照常可用。
+  const db = new DatabaseSync(srv.dbFile);
+  const t0 = Date.now();
+  db.prepare('INSERT INTO users (id,email,name,password_hash,role,disabled,created_at,password_changed_at) VALUES (?,?,?,?,?,?,?,?)')
+    .run('usr_legacy_disposable', 'legacy-temp@mailinator.com', 'LegacyTemp', legacyWeakHash('Alpha-pass-123'), 'user', 0, t0, t0);
+  db.prepare('INSERT INTO states (user_id,data,version,updated_at) VALUES (?,?,1,?)')
+    .run('usr_legacy_disposable', JSON.stringify({ items: [], outfits: [], meta: {} }), t0);
+  db.close();
+  const legacyClient = new Client('legacyDisposable', '198.51.100.156', srv.base);
+  assert.equal((await legacyClient.login('legacy-temp@mailinator.com', 'Alpha-pass-123')).status, 200, '已有临时邮箱账号仍可登录');
+  const rec = await legacyClient.request('POST', '/api/auth/recovery', { currentPassword: 'Alpha-pass-123' });
+  assert.equal(rec.status, 200);
+  const reset = await new Client('legacyReset', '198.51.100.157', srv.base)
+    .request('POST', '/api/auth/reset-password', { email: 'legacy-temp@mailinator.com', code: rec.data.code, newPassword: 'Beta-pass-456' });
+  assert.equal(reset.status, 200, `已有临时邮箱账号仍可用恢复码重置：${JSON.stringify(reset.data)}`);
+  assert.equal((await new Client('legacyLoginNew', '198.51.100.158', srv.base).login('legacy-temp@mailinator.com', 'Beta-pass-456')).status, 200);
+});
+
 test('C AI 额度：全局 9/天 + 普通 2/天 + 新号 1/天 硬上限；并发不超发，失败退回，自配 Key 不占官方额度', async (t) => {
   const mock = await startMockAi();
   const srv = await startServer({
@@ -813,6 +866,8 @@ test('C AI 额度：全局 9/天 + 普通 2/天 + 新号 1/天 硬上限；并�
   const overview = await admin.request('GET', '/api/admin/overview');
   assert.equal(overview.status, 200);
   assert.equal(overview.data.ai.dailyLimit, 9);
+  assert.equal(typeof overview.data.ai.globalUsed, 'number', 'admin overview should expose today globalUsed');
+  assert.equal(overview.data.ai.globalUsed, 9, 'globalUsed should match total official AI usage today');
   assert.equal(overview.data.ai.userDailyLimit, 2);
   assert.equal(overview.data.ai.newUserDailyLimit, 1);
   assert.ok(!JSON.stringify(overview.data.ai).includes('test-key-not-real'));
@@ -1214,4 +1269,111 @@ test('P8 移除示例衣橱：只删 isSample 单品，级联清掉包含示例�
   assert.equal(removedAudits.length, 1);
   assert.match(removedAudits[0].detail, /移除 2 件示例单品/);
   assert.match(removedAudits[0].detail, /2 套搭配/);
+});
+
+test('v0.13 示例衣橱刷新幂等：按 isSample + code upsert，只换插画并保留搭配/排期/穿着', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0' });
+  t.after(() => srv.close());
+  const c = new Client('sampleUpsert', '198.51.100.195', srv.base);
+  assert.equal((await c.register('sample-upsert@example.test', 'Alpha-pass-123', 'SampleUpsert')).status, 201);
+
+  const PNG_A = Buffer.from(TINY_PNG_B64, 'base64');
+  const PNG_B = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const WEBP = Buffer.from('UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAUAmJaQAA3AA/v89WAAAAA==', 'base64');
+  const uri = (mime, buf) => `data:${mime};base64,${buf.toString('base64')}`;
+  const sha = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+  const mkSample = (id, code, extra = {}) => ({
+    id, code, name: '示例' + code, category: 'top', color: '白色', warmth: 2, occasions: ['日常'], note: '原始备注',
+    photo: '', thumb: '', isSample: true, createdAt: Date.now(), ...extra,
+  });
+  const photoRows = () => {
+    const db = new DatabaseSync(srv.dbFile);
+    try {
+      return db.prepare('SELECT hash FROM item_photos WHERE user_id = ? ORDER BY hash').all(c.user.id).map((r) => r.hash);
+    } finally {
+      db.close();
+    }
+  };
+
+  // 首次加载 2 件示例（带 PNG 原图）。
+  const first = await c.request('POST', '/api/items/sample', {
+    items: [
+      mkSample('old-1', 1, { photo: uri('image/png', PNG_A) }),
+      mkSample('old-2', 2, { photo: uri('image/png', PNG_A) }),
+    ],
+  });
+  assert.equal(first.status, 200, JSON.stringify(first.data).slice(0, 300));
+  assert.equal(first.data.added, 2);
+  assert.equal(first.data.updated, 0);
+  const firstItem = first.data.state.items.find((x) => x.code === 1);
+  assert.equal(firstItem.photo, `/api/photos/${sha(PNG_A)}`);
+
+  // 用户改了示例的名字/备注，并保存了搭配、排期与穿着记录；刷新示例不能覆盖这些数据。
+  const edit = await c.request('POST', '/api/items', { item: { ...firstItem, name: '我改过的名字', note: '我改过的备注' } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.data).slice(0, 200));
+  assert.equal(edit.data.item.name, '我改过的名字');
+  const outfit = { id: 'upsert-outfit', itemIds: ['old-1', 'old-2'], temp: 18, scene: '日常', createdAt: Date.now(), wornDates: [], signature: 'old-1|old-2' };
+  assert.equal((await c.request('POST', '/api/outfits', { outfit })).status, 201);
+  assert.equal((await c.request('POST', '/api/outfits/upsert-outfit/wear', { date: '2026-12-20' })).status, 200);
+  assert.equal((await c.request('POST', '/api/calendar', { date: '2026-12-21', outfitId: 'upsert-outfit' })).status, 200);
+  const before = (await c.request('GET', '/api/state')).data;
+
+  // 刷新示例：随机新 id、相同 code，新插画（PNG_B + WebP thumb），incoming 里的名字等默认值不应覆盖用户改动。
+  const second = await c.request('POST', '/api/items/sample', {
+    items: [
+      mkSample('new-1', 1, { photo: uri('image/png', PNG_B), thumb: uri('image/webp', WEBP), name: '示例新名字', note: '刷新备注' }),
+      mkSample('new-2', 2, { photo: uri('image/png', PNG_B), thumb: uri('image/webp', WEBP) }),
+    ],
+  });
+  assert.equal(second.status, 200, JSON.stringify(second.data).slice(0, 300));
+  assert.equal(second.data.added, 0, '随机 id 的示例不能重复追加');
+  assert.equal(second.data.updated, 2, '两张示例的 photo/thumb 都变了');
+  const st = second.data.state;
+  assert.equal(st.items.length, before.items.length, '总行数不变');
+  assert.equal(st.items.filter((x) => x.isSample).length, 2);
+  const s1 = st.items.find((x) => x.code === 1);
+  assert.equal(s1.id, 'old-1', '保留原 id，搭配仍能引用');
+  assert.equal(s1.name, '我改过的名字', '刷新不能覆盖用户改过的名字');
+  assert.equal(s1.note, '我改过的备注', '刷新不能覆盖用户改过的备注');
+  assert.equal(s1.category, 'top');
+  assert.equal(s1.createdAt, firstItem.createdAt);
+  assert.equal(s1.photo, `/api/photos/${sha(PNG_B)}`, 'photo 应更新');
+  assert.equal(s1.thumb, `/api/photos/${sha(WEBP)}`, 'thumb 应更新');
+  const pRes = await c.raw(s1.photo);
+  assert.equal(pRes.status, 200);
+  assert.ok(Buffer.from(await pRes.arrayBuffer()).equals(PNG_B), '新原图字节应原样返回');
+  const tRes = await c.raw(s1.thumb);
+  assert.equal(tRes.status, 200);
+  assert.equal(tRes.headers.get('content-type'), 'image/webp');
+  assert.ok(Buffer.from(await tRes.arrayBuffer()).equals(WEBP), '新缩略图字节应原样返回');
+  assert.deepEqual(photoRows().sort(), [sha(PNG_B), sha(WEBP)].sort(), '旧插画 PNG_A 已被释放，只剩新原图与新缩略图');
+
+  // outfit / calendar / worn 数据完全保留。
+  assert.deepEqual(st.outfits, before.outfits, 'outfits 不应被示例刷新改动');
+  assert.deepEqual(st.meta.wearLog, before.meta.wearLog, 'wearLog 不应被示例刷新改动');
+  assert.deepEqual(st.meta.calendarPlan, before.meta.calendarPlan, 'calendarPlan 不应被示例刷新改动');
+  assert.equal(st.outfits[0].itemIds[0], 'old-1', '搭配仍引用稳定的示例 id');
+
+  // 审计 detail 写明加入与更新数量。
+  const audits = (await c.request('GET', '/api/security/audit')).data.audits;
+  const sampleAudits = audits.filter((a) => a.action === 'items.sample_add').reverse();
+  assert.equal(sampleAudits.length, 2);
+  assert.match(sampleAudits[0].detail, /加入 2 件/);
+  assert.match(sampleAudits[0].detail, /更新 0 件/);
+  assert.match(sampleAudits[1].detail, /加入 0 件/);
+  assert.match(sampleAudits[1].detail, /更新 2 件/);
+
+  // 第三次 POST 内容完全相同：不增行，updated 为 0（表示「已是最新」）。
+  const third = await c.request('POST', '/api/items/sample', {
+    items: [
+      mkSample('again-1', 1, { photo: uri('image/png', PNG_B), thumb: uri('image/webp', WEBP) }),
+      mkSample('again-2', 2, { photo: uri('image/png', PNG_B), thumb: uri('image/webp', WEBP) }),
+    ],
+  });
+  assert.equal(third.status, 200);
+  assert.equal(third.data.added, 0);
+  assert.equal(third.data.updated, 0, 'photo/thumb 未变化时不应计入 updated');
+  assert.equal(third.data.state.items.length, before.items.length);
+  assert.equal(third.data.state.items.find((x) => x.code === 1).photo, `/api/photos/${sha(PNG_B)}`);
+  assert.equal(third.data.state.items.find((x) => x.code === 1).name, '我改过的名字');
 });

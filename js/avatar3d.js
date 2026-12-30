@@ -4,10 +4,13 @@
 import { mountMannequin } from './mannequin-art.js';
 import {
   LAYER_ORDER, LAYER_Z, baseVisibility, fitLayer, applyTransform,
-  normalizeTransform, snapTransform, isAdjusted, clamp,
+  normalizeTransform, snapTransform, isAdjusted, clamp, topClipForOuter, baseClipForOuter,
 } from './overlay-layout.js';
 
 const validCats = new Set(LAYER_ORDER);
+// 人台肩宽（底模素材实测：1152 宽图里约 282px，约 0.245 舞台宽，最宽 0.249）。
+// 肩部至少保留 0.26 宽的上装，保证盖住人台肩（约 0.382..0.628）；进入外套袖子后仍按外套轮廓裁。
+const SHOULDER_MIN_WIDTH = 0.26;
 
 async function loadImage(url) {
   return new Promise((resolve, reject) => {
@@ -20,11 +23,13 @@ async function loadImage(url) {
 }
 
 // 量出透明边界：2D 衣片按真实图形范围对齐，而不是按带留白的整张图片。
+// 顺带逐行量出水平轮廓（profile），供 topClipForOuter 裁掉内层上装露在外套外的肩袖。
 async function measureImage(url) {
   const img = await loadImage(url);
   const natW = img.naturalWidth || img.width || 300;
   const natH = img.naturalHeight || img.height || 360;
   let box = { x: 0, y: 0, w: natW, h: natH };
+  let profile = null;
   try {
     const scale = Math.min(1, 1200 / Math.max(natW, natH));
     const w = Math.max(1, Math.round(natW * scale));
@@ -57,11 +62,38 @@ async function measureImage(url) {
         w: (maxX - minX + 1) / scale,
         h: (maxY - minY + 1) / scale,
       };
+      // 64 条横带：每条带记录不透明像素的最左/最右位置（归一化到紧裁框）。
+      // 阈值略高于 bbox 的 10，避开半透明描边，裁剪线更贴着外套实色边缘。
+      const BANDS = 64;
+      const boxW = maxX - minX + 1;
+      const boxH = maxY - minY + 1;
+      profile = [];
+      for (let b = 0; b < BANDS; b++) {
+        const y0 = minY + Math.floor((boxH * b) / BANDS);
+        const y1 = minY + Math.floor((boxH * (b + 1)) / BANDS);
+        let lo = w;
+        let hi = -1;
+        for (let y = y0; y < y1; y++) {
+          for (let x = minX; x <= maxX; x++) {
+            if (data[(y * w + x) * 4 + 3] > 32) {
+              if (x < lo) lo = x;
+              if (x > hi) hi = x;
+            }
+          }
+        }
+        profile.push({
+          y0: (y0 - minY) / boxH,
+          y1: Math.min(1, (y1 - minY) / boxH),
+          min: hi >= 0 ? (lo - minX) / boxW : 0,
+          max: hi >= 0 ? (hi + 1 - minX) / boxW : 0,
+          empty: hi < 0,
+        });
+      }
     }
   } catch {
     // 读像素失败时退回整张图，自动对齐仍可用，只是会包含透明留白。
   }
-  return { natW, natH, ...box };
+  return { natW, natH, ...box, profile };
 }
 
 export async function createAvatarView(canvas, {
@@ -139,12 +171,49 @@ export async function createAvatarView(canvas, {
     stageEl.dataset.baseTrousers = vis.trousers ? '1' : '0';
   }
 
+  // 选了外套时，内层上装的肩袖只保留在外套轮廓以内：
+  // clip-path 加在图层的可视容器上，图层元素本身的尺寸和命中区域不变，
+  // 所以拖拽 / 滚轮缩放 / 回正仍按原来的整张衣片操作。
+  function applyTopClip() {
+    const top = layers.get('top');
+    const outer = layers.get('outer');
+    const active = top && outer && outer.loaded && !outer.failed && outer.geo
+      && top.loaded && !top.failed && top.geo && outer.info?.profile;
+    const pct = (n) => `${Math.round(n * 1e4) / 1e2}%`;
+    if (top) {
+      const poly = active ? topClipForOuter(top.geo, outer.geo, outer.info.profile, { neckMinWidth: SHOULDER_MIN_WIDTH }) : null;
+      const { el, clipEl, geo } = top;
+      if (!poly || !clipEl || !geo) {
+        if (clipEl) clipEl.style.clipPath = '';
+        el.dataset.sleeveClip = '0';
+        delete el.dataset.clipOuter;
+      } else {
+        const parts = poly.map(({ x, y }) => `${pct((x - geo.left) / geo.width)} ${pct((y - geo.top) / geo.height)}`);
+        clipEl.style.clipPath = `polygon(${parts.join(', ')})`;
+        el.dataset.sleeveClip = '1';
+        el.dataset.clipOuter = outer.item?.name || outer.cat;
+      }
+    }
+    // 底模人台：上装本身比人台肩窄时（如卫衣），靠裁剪也盖不住裸肩；
+    // 把外套肩部区间内、外套轮廓外的人台肩膀遮掉（领口以上、外套以下不动）。
+    const basePoly = active ? baseClipForOuter(outer.geo, outer.info.profile, { neckMinWidth: SHOULDER_MIN_WIDTH }) : null;
+    if (basePoly) {
+      const parts = basePoly.map(({ x, y }) => `${pct(x)} ${pct(y)}`);
+      canvas.style.clipPath = `polygon(${parts.join(', ')})`;
+      stageEl.dataset.shoulderMask = '1';
+    } else {
+      canvas.style.clipPath = '';
+      stageEl.dataset.shoulderMask = '0';
+    }
+  }
+
   function layoutLayer(layer) {
     if (!layer.info || layer.failed) return;
     const base = fitLayer(layer.cat, layer.item, { width: layer.info.w, height: layer.info.h });
     layer.base = base;
     const t = normalizeTransform(transformsFor(layer.cat));
     const geo = applyTransform(base, t);
+    layer.geo = geo;
     const { el, img, info } = layer;
     el.style.left = `${geo.left * 100}%`;
     el.style.top = `${geo.top * 100}%`;
@@ -157,6 +226,7 @@ export async function createAvatarView(canvas, {
     img.style.height = `${(info.natH / info.h) * 100}%`;
     img.style.left = `${(-info.x / info.w) * 100}%`;
     img.style.top = `${(-info.y / info.h) * 100}%`;
+    applyTopClip();
   }
 
   function makeLayer(cat, item) {
@@ -171,9 +241,17 @@ export async function createAvatarView(canvas, {
     img.draggable = false;
     img.decoding = 'async';
     img.src = item.photo;
-    el.appendChild(img);
+    // 可视容器：外层裁剪只动它，图层本身的盒子保持完整，拖拽热区不受影响。
+    const clipEl = document.createElement('div');
+    clipEl.className = 'avatar-layer-clip';
+    clipEl.style.position = 'absolute';
+    clipEl.style.inset = '0';
+    clipEl.style.overflow = 'hidden';
+    clipEl.style.pointerEvents = 'none';
+    clipEl.appendChild(img);
+    el.appendChild(clipEl);
     layerRoot.appendChild(el);
-    const layer = { cat, item, el, img, info: null, loaded: false, failed: false };
+    const layer = { cat, item, el, img, clipEl, info: null, loaded: false, failed: false, geo: null };
     layers.set(cat, layer);
     bindLayer(layer);
     return layer;
@@ -182,6 +260,7 @@ export async function createAvatarView(canvas, {
   function dropLayer(layer) {
     layer.el.remove();
     if (layers.get(layer.cat) === layer) layers.delete(layer.cat);
+    applyTopClip();
   }
 
   async function loadLayer(layer) {
@@ -334,6 +413,8 @@ export async function createAvatarView(canvas, {
     realignBtn?.removeEventListener('click', onRealign);
     for (const layer of layers.values()) layer.el.remove();
     layers.clear();
+    canvas.style.clipPath = '';
+    delete stageEl.dataset.shoulderMask;
     stage.dispose();
   }
 

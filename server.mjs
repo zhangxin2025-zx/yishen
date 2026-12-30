@@ -1,4 +1,4 @@
-// 一身 v0.12 —— 静态页面 + Node JSON API（账号、恢复码、会话、数据隔离、审计、注册、AI 任务与额度防护）。
+// 一身 v0.13 —— 静态页面 + Node JSON API（账号、恢复码、会话、数据隔离、审计、注册、AI 任务、成图缩略图与额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -148,6 +148,7 @@ DB.exec(`
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     cache_key TEXT NOT NULL,
     image TEXT NOT NULL,
+    thumb TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT '',
     item_ids TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL,
@@ -195,6 +196,14 @@ DB.exec(`
   const userCols = DB.prepare('PRAGMA table_info(users)').all();
   if (!userCols.some((c) => c.name === 'is_super')) {
     DB.exec('ALTER TABLE users ADD COLUMN is_super INTEGER NOT NULL DEFAULT 0');
+  }
+}
+
+// v0.13：AI 成图缩略图（360px WebP）。旧库没有 thumb 列时补列，历史成图 thumb 为空、按需懒生成。
+{
+  const renderCols = DB.prepare('PRAGMA table_info(ai_renders)').all();
+  if (!renderCols.some((c) => c.name === 'thumb')) {
+    DB.exec("ALTER TABLE ai_renders ADD COLUMN thumb TEXT NOT NULL DEFAULT ''");
   }
 }
 
@@ -898,6 +907,47 @@ function checkWrite(req, auth) {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// 注册临时/一次性邮箱黑名单：只拦新注册，登录 / 重置密码 / 修改邮箱等已有账号流程不受影响。
+// 匹配时大小写不敏感，并同时拒绝这些域名的任意子域名（如 xx.mailinator.com）。
+const DISPOSABLE_EMAIL_DOMAINS = [
+  // 常见一次性/临时邮箱（任务指定）
+  'mailinator.com', '10minutemail.com', 'guerrillamail.com', 'tempmail.com', 'temp-mail.org',
+  'throwawaymail.com', 'yopmail.com', 'trashmail.com', 'sharklasers.com', 'getnada.com',
+  'dispostable.com', 'maildrop.cc', 'mintemail.com', 'fakeinbox.com', 'emailondeck.com',
+  'spamgourmet.com',
+  // 同族 / 其它常见临时邮箱服务
+  'mailinator.net', 'mailinator.org', 'mailinator2.com', 'mailinater.com',
+  '10minutemail.net', '10minutemail.org', '10minutemail.info', '10minutemail.de',
+  '20minutemail.com', '30minutemail.com', '10mail.org',
+  '1secmail.com', '1secmail.net', '1secmail.org',
+  'guerrillamail.info', 'guerrillamail.net', 'guerrillamail.org', 'guerrillamail.biz',
+  'guerrillamail.de', 'grr.la', 'guerrillamailblock.com',
+  'tempmail.net', 'tempmail.org', 'tempmail.io', 'tempmailo.com', 'temp-mail.io',
+  'temp-mail.com', 'temp-mail.net', 'tempr.email', 'tempail.com', 'tempinbox.com',
+  'tmpmail.net', 'tmpmail.org', 'tmpeml.com', 'mailtemp.info', 'mail-temp.com',
+  'yopmail.net', 'yopmail.fr', 'yopmail.org',
+  'trash-mail.com', 'mytrashmail.com', 'trashmail.net', 'trashmail.org',
+  'mailnesia.com', 'mailcatch.com', 'mailnull.com',
+  'getnada.net', 'nada.email', 'inboxkitten.com', 'mail.tm', 'throwaway.email',
+  'throwawaymail.net', 'discard.email', 'discardmail.com', 'discardmail.de',
+  'spam4.me', 'spamfree24.org', 'spamgourmet.net', 'spamgourmet.org', 'burnermail.io',
+  'mohmal.com', 'luxusmail.org', 'getairmail.com', 'harakirimail.com', 'mailbones.com',
+  'mailforspam.com', 'mailsac.com', 'mailpoof.com', 'mailscrap.com', 'mailtothis.com',
+  'mailmoat.com', 'mailnator.com', 'onetimeusemail.com', 'fakeinbox.net',
+];
+const DISPOSABLE_EMAIL_DOMAIN_SET = new Set(DISPOSABLE_EMAIL_DOMAINS);
+function isDisposableEmail(email) {
+  const domain = String(email || '').toLowerCase().split('@').pop() || '';
+  if (!domain) return false;
+  if (DISPOSABLE_EMAIL_DOMAIN_SET.has(domain)) return true;
+  // 子域名（如 x.mailinator.com）同样拦截；逐级截掉标签判断。
+  const labels = domain.split('.');
+  for (let i = 1; i < labels.length - 1; i++) {
+    if (DISPOSABLE_EMAIL_DOMAIN_SET.has(labels.slice(i).join('.'))) return true;
+  }
+  return false;
+}
+
 function cleanText(value, max = 200) {
   return String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').trim().slice(0, max);
 }
@@ -1119,6 +1169,11 @@ function storedPhotoDataUri(userId, photo) {
 const THUMB_SCRIPT = path.join(ROOT, 'tools', 'make-thumb.py');
 const THUMB_MAX_DIM = 240;
 const THUMB_QUALITY = 72;
+// AI 成图缩略图（GET /api/ai/renders/<key>?w=... 使用）：比单品列表的 240px 稍大，用于图鉴封面网格。
+const RENDER_THUMB_MAX_DIM = 360;
+const RENDER_THUMB_QUALITY = 72;
+// w 在 1..512 之间视为「要缩略图」；其它值/不传仍返回原图。
+const RENDER_THUMB_W_MAX = 512;
 const THUMB_TIMEOUT_MS = 15000;
 
 // 优先 YISHEN_THUMB_PYTHON，其次现有 REMBG_PYTHON（默认生产 venv），最后尝试 PATH 里的 python3。
@@ -1135,7 +1190,8 @@ function resolveThumbPython() {
 }
 
 // 调 tools/make-thumb.py：stdin JSON，stdout 一行 data:image/webp;base64,...。失败/超时都 reject，由调用方降级。
-function makeThumbDataUri(python, imageDataUri) {
+// maxDim/quality 可选，默认沿用单品缩略图的 240/72；AI 成图传 360。
+function makeThumbDataUri(python, imageDataUri, maxDim = THUMB_MAX_DIM, quality = THUMB_QUALITY) {
   if (!python || !fs.existsSync(THUMB_SCRIPT)) return Promise.reject(new Error('thumbnail helper missing'));
   return new Promise((resolve, reject) => {
     const child = execFile(python, [THUMB_SCRIPT], {
@@ -1151,9 +1207,22 @@ function makeThumbDataUri(python, imageDataUri) {
       }
       resolve(s);
     });
-    child.stdin.end(JSON.stringify({ image: imageDataUri, maxDim: THUMB_MAX_DIM, quality: THUMB_QUALITY }), 'utf8');
+    child.stdin.end(JSON.stringify({ image: imageDataUri, maxDim, quality }), 'utf8');
     child.stdin.on('error', () => {});
   });
+}
+
+// AI 成图缩略图：生成失败/helper 不可用时返回空串，绝不阻断成图入库或原图读取。
+async function makeRenderThumb(python, imageDataUri) {
+  try {
+    if (!python || !fs.existsSync(THUMB_SCRIPT)) return '';
+    const dataUri = await makeThumbDataUri(python, imageDataUri, RENDER_THUMB_MAX_DIM, RENDER_THUMB_QUALITY);
+    const parsed = decodePhotoDataUri(dataUri);
+    if (!parsed || parsed.mime !== 'image/webp' || !parsed.data.length) return '';
+    return dataUri;
+  } catch {
+    return '';
+  }
 }
 
 function sanitizeItem(input) {
@@ -1646,6 +1715,8 @@ function adminAiView() {
     visionModel: AI_CONFIG.visionModel,
     imageModel: AI_CONFIG.imageModel,
     dailyLimit: AI_CONFIG.dailyLimit,
+    // 全站今日已用官方 AI 次数（与 dailyLimit 配套，管理后台显示「已用 X / Y 次」）。
+    globalUsed: aiGlobalUsed(),
     // 每个账号的每日上限（普通 / 新注册 24 小时内）；管理员只受上面的全站上限约束。
     userDailyLimit: AI_USER_DAILY_LIMIT,
     newUserDailyLimit: AI_NEW_USER_DAILY_LIMIT,
@@ -1811,7 +1882,8 @@ function recordLoginFailure(key) {
 // 只按「邮箱+IP」累计（10 分钟 10 次失败）；不按邮箱全局锁定，避免用错误恢复码把受害者锁在门外。
 // 只统计真正失败的尝试，成功不延长窗口；被 429 拒绝的尝试不计数。
 const RESET_FAIL_EMAIL_IP_LIMIT = 10;
-const RESET_THROTTLE_MESSAGE = '尝试太频繁了，请稍后再试';
+// v0.13：reset 相关 429 的文案带剩余秒数，N 与 Retry-After 响应头一致（前端倒计时用）。
+const resetThrottleMessage = (seconds) => `尝试太频繁了，请 ${Math.max(1, Math.ceil(Number(seconds) || 0))} 秒后再试`;
 const resetFailureKey = (email, ip) => loginFailureKey('reset-email-ip', email + '\x00' + ip);
 
 // 注册专用：每个 IP 每小时最多 REG_LIMIT_PER_HOUR 次「注册请求」（含失败/重复请求），
@@ -1868,6 +1940,7 @@ async function handleApi(req, res, url) {
     if (!rateLimit('auth:' + ip, 30, 10 * 60_000)) throw bad('操作太频繁了，稍后再试', 429);
     const body = await readBody(req);
     const email = cleanEmail(body.email);
+    if (isDisposableEmail(email)) throw bad('不支持临时邮箱注册，请使用常用邮箱');
     const password = checkPassword(body.password);
     const name = cleanText(body.name, 30) || email.split('@')[0];
     if (DB.prepare('SELECT id FROM users WHERE email = ?').get(email)) throw bad('这个邮箱已经注册过了，直接登录吧', 409);
@@ -1932,12 +2005,16 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/auth/reset-password') {
     // 与登录/注册共用按 IP 的 auth 令牌桶（30 次/10 分钟）：先计数再读 body。
     const authBucket = rateLimitInfo('auth:' + ip, 30, 10 * 60_000);
-    if (!authBucket.ok) throw bad(RESET_THROTTLE_MESSAGE, 429, { 'Retry-After': String(authBucket.retryAfter) });
+    if (!authBucket.ok) {
+      throw bad(resetThrottleMessage(authBucket.retryAfter), 429, { 'Retry-After': String(authBucket.retryAfter) });
+    }
     const body = await readBody(req);
     const email = cleanEmail(body.email);
     const emailIpKey = resetFailureKey(email, ip);
     const lockSeconds = loginFailureBlock(emailIpKey, RESET_FAIL_EMAIL_IP_LIMIT);
-    if (lockSeconds > 0) throw bad(RESET_THROTTLE_MESSAGE, 429, { 'Retry-After': String(lockSeconds) });
+    if (lockSeconds > 0) {
+      throw bad(resetThrottleMessage(lockSeconds), 429, { 'Retry-After': String(lockSeconds) });
+    }
     const nextPassword = checkPassword(body.newPassword);
     const code = normalizeRecoveryCode(body.code);
     const formatOk = RECOVERY_CODE_RE.test(code);
@@ -1980,19 +2057,42 @@ async function handleApi(req, res, url) {
   // 图鉴里的 AI 真人上身图：只允许本人按缓存 key 读取，图片不进 state JSON。
   const aiRenderMatch = p.match(/^\/api\/ai\/renders\/([a-f0-9]{32,64})$/);
   if (m === 'GET' && aiRenderMatch) {
-    const row = DB.prepare('SELECT image FROM ai_renders WHERE user_id = ? AND cache_key = ?')
+    const row = DB.prepare('SELECT image, thumb FROM ai_renders WHERE user_id = ? AND cache_key = ?')
       .get(auth.user.id, aiRenderMatch[1]);
     if (!row) throw bad('这张 AI 上身图不存在或已过期', 404);
     const parts = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=\s]+)$/.exec(row.image);
     if (!parts) throw bad('这张 AI 上身图格式不对', 500);
-    const img = Buffer.from(parts[2], 'base64');
-    res.writeHead(200, {
-      ...commonHeaders(req),
-      'Content-Type': `image/${parts[1]}`,
-      'Cache-Control': 'private, max-age=31536000, immutable',
-      'Content-Length': String(img.length),
-    });
-    res.end(img);
+    const sendRenderImage = (mime, img) => {
+      res.writeHead(200, {
+        ...commonHeaders(req),
+        'Content-Type': mime,
+        'Cache-Control': 'private, max-age=31536000, immutable',
+        'Content-Length': String(img.length),
+      });
+      res.end(img);
+    };
+    const WEBP_DATA_URI_RE = /^data:image\/webp;base64,([A-Za-z0-9+/=\s]+)$/;
+    const wParam = url.searchParams.get('w');
+    const wantThumb = wParam !== null && /^\d+$/.test(wParam)
+      && Number(wParam) >= 1 && Number(wParam) <= RENDER_THUMB_W_MAX;
+    if (wantThumb) {
+      // 有缩略图直接返回；旧数据没有 thumb 时按需生成并回写（下一次请求命中）；生成失败回退原图。
+      const stored = WEBP_DATA_URI_RE.exec(typeof row.thumb === 'string' ? row.thumb : '');
+      if (stored) {
+        sendRenderImage('image/webp', Buffer.from(stored[1], 'base64'));
+        return;
+      }
+      const generated = await makeRenderThumb(resolveThumbPython(), row.image);
+      const genParts = generated ? WEBP_DATA_URI_RE.exec(generated) : null;
+      if (genParts) {
+        DB.prepare('UPDATE ai_renders SET thumb = ? WHERE user_id = ? AND cache_key = ?')
+          .run(generated, auth.user.id, aiRenderMatch[1]);
+        sendRenderImage('image/webp', Buffer.from(genParts[1], 'base64'));
+        return;
+      }
+      // 缩略图生成失败：回退原图，行为与没有 w 时一致。
+    }
+    sendRenderImage(`image/${parts[1]}`, Buffer.from(parts[2], 'base64'));
     return;
   }
 
@@ -2190,27 +2290,61 @@ async function handleApi(req, res, url) {
     if (!Array.isArray(body.items)) throw bad('示例数据不对');
     const state = readState(auth.user.id);
     const incoming = body.items.slice(0, 100).map(sanitizeItem);
-    const combined = [...state.items];
-    const seenIds = new Set(state.items.map((x) => x.id));
-    const fresh = [];
-    for (const x of incoming) {
-      if (seenIds.has(x.id)) continue;
-      seenIds.add(x.id);
-      fresh.push(x);
+    // v0.13：示例按 isSample + code 做 upsert。新版本示例的 id 每次加载都随机生成，但 code 稳定（1..26），
+    // 所以重复 POST 不能按 id 追加；旧版条目即使 id 不同，也按 code 只换插画（photo/thumb）。
+    // 已匹配的示例保留原 id（搭配/排期/穿着记录仍引用它）与原 code，不触碰 outfit/calendar/worn 数据。
+    const byId = new Map(state.items.map((x) => [x.id, x]));
+    const sampleByCode = new Map();
+    for (const x of state.items) {
+      const code = Number(x.code);
+      if (x.isSample && isItemCode(code)) sampleByCode.set(code, x);
     }
-    if (state.items.length + fresh.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
-    // 只给真正会加入的示例图入库，重复 id 被跳过时不会留下孤儿 BLOB。
-    resolveItemPhotos(auth.user.id, fresh);
+    const seenNewIds = new Set();
+    const addList = [];
+    const updateList = [];
+    for (const x of incoming) {
+      const code = Number(x.code);
+      const sameId = byId.get(x.id);
+      if (sameId) {
+        // 保留现有按 id 去重：同 id 已存在时绝不追加；只有双方都是示例且 code 相同才按 code 刷新。
+        if (x.isSample && sameId.isSample && isItemCode(code) && Number(sameId.code) === code) {
+          updateList.push({ target: sameId, incoming: x });
+        }
+        continue;
+      }
+      if (seenNewIds.has(x.id)) continue;
+      if (x.isSample && isItemCode(code)) {
+        const existing = sampleByCode.get(code);
+        if (existing) {
+          updateList.push({ target: existing, incoming: x });
+          continue;
+        }
+      }
+      seenNewIds.add(x.id);
+      addList.push(x);
+    }
+    if (state.items.length + addList.length > MAX_ITEMS) throw bad(`衣橱最多保存 ${MAX_ITEMS} 件单品`);
+    // 只给真正会加入/更新的示例图入库，重复 id 被跳过时不会留下孤儿 BLOB。
+    resolveItemPhotos(auth.user.id, [...addList, ...updateList.map((u) => u.incoming)]);
     const added = [];
-    for (const x of fresh) {
-      x.code = assignItemCode(combined, x);
-      combined.push(x);
+    for (const x of addList) {
+      x.code = assignItemCode(state.items, x);
+      state.items.push(x);
       added.push(x);
     }
-    state.items.push(...added);
+    const updated = [];
+    for (const { target, incoming: x } of updateList) {
+      const idx = state.items.indexOf(target);
+      if (idx < 0) continue;
+      // 刷新示例只换插画：保留用户可能改过的 id/code/name/category/color/warmth/occasions/note/createdAt 等字段。
+      if (x.photo === target.photo && x.thumb === target.thumb) continue;
+      const next = { ...target, photo: x.photo, thumb: x.thumb, updatedAt: now() };
+      state.items[idx] = next;
+      updated.push(next);
+    }
     writeState(auth.user.id, state);
-    audit(auth.user.id, 'items.sample_add', `${added.length} 件示例单品`, req);
-    return sendJson(req, res, 200, { state, added: added.length });
+    audit(auth.user.id, 'items.sample_add', `加入 ${added.length} 件、更新 ${updated.length} 件示例单品`, req);
+    return sendJson(req, res, 200, { state, added: added.length, updated: updated.length });
   }
 
   // P8：登录后写请求，自动经过上面的登录校验与 checkWrite（CSRF / Origin）。
@@ -2606,12 +2740,14 @@ async function handleApi(req, res, url) {
       if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
       const image = `data:image/png;base64,${b64}`;
       if (virtualModel) {
+        // 入库时尽量预生成 360px WebP 缩略图；失败/helper 不可用不阻断成图入库（thumb 留空，读取时再懒生成）。
+        const thumb = await makeRenderThumb(resolveThumbPython(), image);
         DB.prepare(
-          `INSERT INTO ai_renders (user_id, cache_key, image, model_id, item_ids, created_at)
-           VALUES (?,?,?,?,?,?)
-           ON CONFLICT(user_id, cache_key) DO UPDATE SET image = excluded.image, model_id = excluded.model_id,
-             item_ids = excluded.item_ids, created_at = excluded.created_at`,
-        ).run(auth.user.id, renderKey, image, virtualModel.id, JSON.stringify(ids), now());
+          `INSERT INTO ai_renders (user_id, cache_key, image, thumb, model_id, item_ids, created_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(user_id, cache_key) DO UPDATE SET image = excluded.image, thumb = excluded.thumb,
+             model_id = excluded.model_id, item_ids = excluded.item_ids, created_at = excluded.created_at`,
+        ).run(auth.user.id, renderKey, image, thumb, virtualModel.id, JSON.stringify(ids), now());
         pruneAiRenders(auth.user.id);
       }
       audit(auth.user.id, 'ai.tryon', `${ids.length} 件${virtualModel ? ` · 虚拟模特 ${virtualModel.name}` : ''}`, req);
