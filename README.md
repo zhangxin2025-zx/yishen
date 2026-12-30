@@ -1,4 +1,4 @@
-# 一身 · 今天穿什么（v0.11 账号恢复码 · AI 上身命名统一 · 要求里 @ 选单品 · AI 后台任务 · 穿搭日历）
+# 一身 · 今天穿什么（v0.12 快速叠穿底图 · 构建号与新版提示 · 原子发布 · 账号恢复码 · AI 后台任务）
 
 电子衣橱 PWA。v0.2 从「本地单机」改成了有账号、有服务端隔离的版本：
 
@@ -11,9 +11,18 @@
 - 批量添加 1–9 张、可选且私有的身材档案、周穿搭日历（v0.5）
 
 > ⚠️ GitHub Pages `https://zhangxin2025-zx.github.io/yishen/` 仍是 **v0.1 纯静态版**（没有账号）。
-> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.11 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
+> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.12 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
 
 ![v0.2：登录 / 今天 / 设置 / 管理后台](screenshots/v0.2/overview.png)
+
+### v0.12 快速叠穿底图、构建号与原子发布
+
+- **D2 底模穿帮修复**：新增「无上衣 + 直筒长裤」底图 `assets/mannequin-base-trousers.webp`。选了上装时不再叠白色底 T 恤，也不会露出白袖子；只选下装时仍保留白 T 恤打底，只选连衣裙时仍是素体底图。上装肩线同时略微上移、加宽，避免底模肩头从毛衣边缘露出来。
+- **E4 构建号统一**：`build.json` 是页面版本、Service Worker 缓存名和 `/api/health` 的唯一来源。服务端启动时把版本注入 `<meta name="app-version">`、把构建号注入 `<meta name="build">` 和 `sw.js` 的 `CACHE`；health 只返回 `{ok, time, build}`，不暴露页面版本号（延续 S6 的约束），构建号本身是 git 短号 + 发布时间。
+- **有新版本时提示刷新**：页面在加载、重新可见以及每 5 分钟检查 `/api/health` 的 `build`；发现服务端构建号变化后在顶部显示「有新版本可用 / 点击刷新」。Service Worker 接管新版本时也不再直接 reload，避免打断正在填写的单品或 AI 任务；用户点击刷新后才重新加载。
+- **原子发布**：新增 [tools/deploy-release.sh](tools/deploy-release.sh) 和 [tools/yishen.service](tools/yishen.service)。发布脚本把 git ref clone 成不可变 release（`/opt/yishen-releases/<build>`），写入本次 `build.json`，再用 rename 原子替换 `/opt/yishen-current` 软链，重启服务并核对 health 里的 build；健康检查失败会回滚旧软链。生产 unit 的 WorkingDirectory / ExecStart 指向 `/opt/yishen-current`，不再在服务目录里 `git reset --hard`。
+- **发布命令（生产机 root）**：`tools/deploy-release.sh`（默认从 `origin main` clone，发布到 `/opt/yishen-releases`，软链 `/opt/yishen-current`）。发布前仍应备份 `/var/lib/yishen/yishen.sqlite`；数据库迁移不是 release 切换的一部分。
+- **仍然没做**：P7「用我的照片」的人脸保持（仍是重绘示意，界面明确提示）；邮箱验证 / 通过邮件找回；隧道稳定性。
 
 ### v0.11 账号恢复码、AI 上身命名统一与 @ 选单品
 
@@ -180,13 +189,13 @@ node server.mjs
 - **静态文件白名单**：`server.mjs`、`data/`、`.git/`、`tests/` 等通过 HTTP 拿不到
 - **请求体上限** 30 MB；照片 data URL 上限约 2 MB；每人最多 2000 件单品
 
-已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、AI 额度、单品编号、管理员引导、登录失败双维度限流、示例批量移除），`tests/media.test.mjs`（原图/缩略图独立存储、鉴权读取、越权/未登录、启动迁移与补图、去重、共享、清理与删账号级联），`tests/ai-jobs.test.mjs`（AI 任务持久化、自动挂封面/自动建图鉴、重启恢复、失败可见、清理与隔离，自己起临时 server + 本地 mock AI，不消耗真实额度），以及 `tests/recovery.test.mjs`（恢复码生成/重生成、一次性、错误码统一、等时校验、会话全失效、审计、双维度限流、停用账号、清空保留、删账号级联与旧库自动建表，9 条，自己起临时 server，不调用 AI）。
+已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、AI 额度、单品编号、管理员引导、登录失败双维度限流、示例批量移除），`tests/media.test.mjs`（原图/缩略图独立存储、鉴权读取、越权/未登录、启动迁移与补图、去重、共享、清理与删账号级联），`tests/ai-jobs.test.mjs`（AI 任务持久化、自动挂封面/自动建图鉴、重启恢复、失败可见、清理与隔离，自己起临时 server + 本地 mock AI，不消耗真实额度），`tests/recovery.test.mjs`（恢复码生成/重生成、一次性、错误码统一、等时校验、会话全失效、审计、双维度限流、停用账号、清空保留、删账号级联与旧库自动建表，9 条，自己起临时 server，不调用 AI），以及 `tests/build.test.mjs` / `tests/release.test.mjs`（构建号一致注入、release 软链原子切换与回滚路径）。
 还有浏览器冒烟 `tests/smoke.mjs`（注册 → 添加 → 设置 → 后台 → 退出登录 → 第二个账号隔离）。
 P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据：
 
 - `tests/p1-ui.mjs`：无 AI 环境下的批量 1–9 张、可选身材档案、周穿搭日历排期/已穿/拖拽、「换一套」保留要求、偏薄单品标灰，以及批量实物生成缩略图和列表改用缩略图（28 项）
 - `tests/p1-batch-ai.mjs`：假 AI 配置 + CDP 本地拦截，验证识别失败逐张重试、抠图失败先保留原图、不产生重复（14 项，不消耗真实额度）
-- `tests/p1-avatar-ai.mjs`：假 AI 配置下验证试衣间默认 AI 上身、单品清单联动、快速叠穿切换、离开再回来保留选择、进入模特选择页，以及「用我的照片」会重绘的提示（12 项，不触发真实生成）
+- `tests/p1-avatar-ai.mjs`：假 AI 配置下验证试衣间默认 AI 上身、单品清单联动、快速叠穿切换、离开再回来保留选择、进入模特选择页，以及「用我的照片」会重绘的提示（13 项，不触发真实生成）
 - `tests/p1-editor-ai.mjs`：假 AI 配置下验证选图后自动填表、一次保存、保存后只抠图不重复识别、生成缩略图、编辑旧图重新识别、创建即拿到编号、淘宝搜同款不重复颜色（9 项，不消耗真实额度）
 - `tests/p1-audit-next.mjs`：验证站内弹层（Esc/取消/密码框/错误重试）、示例一键移除及级联清理、`#/looks/<id>` 刷新保持、首个账号为普通用户、体感温度默认值（20 项）
 - `tests/p1-reset-cache.mjs`：验证 `/reset` 能清掉旧缓存、切到新版并保留登录态（5 项）
@@ -194,15 +203,18 @@ P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据�
 - `tests/p1-ai-jobs.mjs`：提交后立刻可离开、未读徽标、试衣间「最近生成」、自动进图鉴并挂封面、刷新后从服务端历史/待办任务找回，以及用我的照片只留本次页面（10 项，本地 mock，不调真实 AI）
 - `tests/p1-recovery.mjs`：设置页生成恢复码需当前密码、只显示一次并支持复制/下载、元数据不泄露明文、登录页用恢复码重置、错误码统一文案、未知邮箱同文案、旧会话/旧密码失效、恢复码一次性、新密码可登录（14 项，不调真实 AI）
 - `tests/p1-mention.mjs`：需求框输入 `@` 弹出最多 6 个候选、按名称过滤、点选插入「N号」并收起、「@ 选单品」按钮插入、推荐结果识别编号、衣橱 `No.` 加粗（7 项，不调真实 AI）
+- `tests/p1-build.mjs`：页面 meta / SW 缓存 / health 构建号一致；服务端构建变化时提示「有新版本可用 / 点击刷新」，不自动打断当前页面（5 项）
 
 ```bash
 node tests/logic.test.mjs        # 20 条搭配逻辑单测（场景/温标硬约束、放宽提示、版型偏好）
 node tests/overlay-layout.test.mjs  # 10 条试衣图层锚点 / 缩放 / 基础装规则
 node tests/assets.test.mjs       # 离线资源、人台/虚拟模特素材、示例衣橱与档案推荐（5 条）
+node tests/build.test.mjs        # 构建号来自 build.json，页面 meta / SW / health 一致（3 条，自己起临时 server）
 node tests/security.test.mjs     # API/隔离/会话/审计/档案/日历/注册限流/弱密码/AI 额度/编号/管理员/登录限流/示例移除（21 条，自己起临时 server）
 node tests/media.test.mjs        # 原图/缩略图独立存储/鉴权/迁移与补图/去重/共享与清理（21 条，自己起临时 server，不调 AI）
 node tests/ai-jobs.test.mjs      # AI 任务持久化/自动挂封面/重启恢复/失败/清理与隔离（8 条，自己起临时 server + mock AI）
 node tests/recovery.test.mjs     # 恢复码生成/重生成/一次性/会话失效/限流/审计/级联（9 条，自己起临时 server，不调 AI）
+node tests/release.test.mjs      # release 原子切换、build.json 写入、从 release 启动后的 health/SW/index（1 条，本地临时 git 仓库）
 node tests/p1-ui.mjs             # 无 AI 浏览器：批量/档案/日历/换一套与换一件/缩略图（自己起临时 server + Chrome）
 node tests/p1-batch-ai.mjs       # 批量 AI 失败重试/抠图降级 + 原图 URL（本地 mock，不耗额度）
 node tests/p1-avatar-ai.mjs      # 试衣间 AI 优先模式与选择保留（本地 mock，不触发真实生成）
@@ -213,6 +225,7 @@ node tests/p1-tryon-url.mjs      # 虚拟模特短地址 / 我的照片 blob 地
 node tests/p1-ai-jobs.mjs        # 后台任务、未读徽标、最近生成、自动挂封面、刷新找回（本地 mock）
 node tests/p1-recovery.mjs       # 设置页生成恢复码、登录页忘记密码重置、旧会话/旧密码失效（自己起临时 server + Chrome）
 node tests/p1-mention.mjs        # 需求框 @ 选单品联想、插入编号、推荐识别、衣橱 No. 加粗（自己起临时 server + Chrome）
+node tests/p1-build.mjs          # 构建号一致与「有新版本可用 / 点击刷新」提示（自己起临时 server + Chrome）
 node tests/p1-reset-cache.mjs    # /reset 清旧缓存但保留登录态（自己起临时 server + Chrome）
 node tests/p1-boot-cache.mjs     # 启动缓存 / 断网打开 / 恢复同步（自己起临时 server + Chrome）
 # 先起 server.mjs，再：
@@ -262,13 +275,16 @@ yishen/
   js/mannequin-art.js             精修人台底图挂载 + 基础装切换
   js/avatar3d.js                  试衣舞台 + 2D 服装图层 / 拖拽缩放
   js/virtual-models.js            3 个固定 AI 虚拟模特 + 身材档案选项/推荐规则的共享清单（前端/服务端共用）
-  assets/mannequin-*.webp         3 张同姿势 3:4 棚拍人台底图（T 恤长裤 / T 恤 / 素体）
+  assets/mannequin-*.webp         4 张同姿势 3:4 棚拍人台底图（T 恤长裤 / T 恤 / 无上衣长裤 / 素体）
   assets/models/*.webp            小禾 / 阿岚 / 南南 3 张 AI 虚拟模特全身照
   js/garments.js                  26 件示例单品的分版型 SVG 商品插画
   js/sample.js                    示例衣橱数据
   js/store.js                     API 客户端
   server.mjs                      Node API + 静态（node:sqlite）
-  sw.js                           离线缓存（CACHE 版本与 CORE 资源清单）
+  build.json                      版本号与构建号（生产由发布脚本写入）
+  sw.js                           离线缓存（CACHE 构建号与 CORE 资源清单）
+  tools/deploy-release.sh         原子发布：不可变 release + current 软链切换 + health 校验/回滚
+  tools/yishen.service            生产 systemd unit（指向 /opt/yishen-current）
   tests/                          logic / security / assets / layout / P1 浏览器测试 / chrome smoke
   screenshots/                    各版本界面截图（v0.5 为批量、档案与日历）
   data/                           本地 SQLite（gitignore）

@@ -9,14 +9,14 @@ export const LAYER_ORDER = ['bottom', 'dress', 'top', 'shoes', 'outer', 'accesso
 export const LAYER_Z = { bottom: 10, dress: 20, top: 20, shoes: 25, outer: 30, accessory: 35 };
 
 const CENTER_X = 0.5;
-const SHOULDER_Y = 0.2;
+const SHOULDER_Y = 0.185;
 const WAIST_Y = 0.425;
 const GROUND_Y = 0.956;
 
 // box 是“自然比例下的最大框”；squash 只把平铺衣片水平收窄一点，
 // 让较宽的服装插画贴合这套细长人台（高度不变，不拉伸变形）。
 const FITS = {
-  top: { anchor: [CENTER_X, SHOULDER_Y], box: [0.42, 0.34], align: 'top', squash: 0.8 },
+  top: { anchor: [CENTER_X, SHOULDER_Y], box: [0.45, 0.35], align: 'top', squash: 0.84 },
   bottom: { anchor: [CENTER_X, WAIST_Y], box: [0.44, 0.49], align: 'top', squash: 0.74 },
   dress: { anchor: [CENTER_X, SHOULDER_Y], box: [0.55, 0.64], align: 'top', squash: 0.56 },
   outer: { anchor: [CENTER_X, 0.195], box: [0.46, 0.4], align: 'top', squash: 0.78 },
@@ -92,11 +92,12 @@ export function fitLayer(category, item, info) {
   return { left, top, width, height };
 }
 
-/** 哪些基础装要显示：连衣裙同时收起两件；上装叠在基础 T 恤上；下装收起长裤。 */
+/** 哪些基础装要显示：连衣裙收起两件；选了上装就不再露出白 T 恤；下装收起长裤。 */
 export function baseVisibility(selection = {}, isValid = () => true) {
   const hasDress = Boolean(selection.dress && isValid(selection.dress));
+  const hasTop = Boolean(selection.top && isValid(selection.top));
   const hasBottom = Boolean(selection.bottom && isValid(selection.bottom));
-  return { tee: !hasDress, trousers: !hasBottom && !hasDress };
+  return { tee: !hasDress && !hasTop, trousers: !hasBottom && !hasDress };
 }
 
 export function normalizeTransform(t = {}) {

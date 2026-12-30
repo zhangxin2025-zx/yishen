@@ -1,4 +1,4 @@
-// 一身 v0.11 —— 静态页面 + Node JSON API（账号、恢复码、会话、数据隔离、审计、注册、AI 任务与额度防护）。
+// 一身 v0.12 —— 静态页面 + Node JSON API（账号、恢复码、会话、数据隔离、审计、注册、AI 任务与额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -16,7 +16,26 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.11';
+
+// 页面 meta、Service Worker 缓存名、/api/health 共用同一个构建号。
+// 生产由 tools/deploy-release.sh 写入 build.json；本地开发保留 v0.12.0-dev。
+const safeBuildValue = (value, fallback) => {
+  const s = String(value ?? '').trim();
+  return /^[A-Za-z0-9._-]{1,100}$/.test(s) ? s : fallback;
+};
+const BUILD_INFO = (() => {
+  let file = {};
+  try {
+    file = JSON.parse(fs.readFileSync(path.join(ROOT, 'build.json'), 'utf8'));
+  } catch (err) {
+    console.warn('[build] build.json 读取失败，使用开发构建号', String(err?.message || err).slice(0, 120));
+  }
+  const version = safeBuildValue(process.env.YISHEN_VERSION, safeBuildValue(file.version, 'v0.12.0-dev'));
+  const build = safeBuildValue(process.env.YISHEN_BUILD, safeBuildValue(file.build, `${version}-dev`));
+  return { version, build };
+})();
+const VERSION = BUILD_INFO.version;
+const BUILD = BUILD_INFO.build;
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
@@ -1838,7 +1857,7 @@ async function handleApi(req, res, url) {
 
   /* ===== 不需要登录的接口 ===== */
   if ((m === 'GET' || m === 'HEAD') && p === '/api/health') {
-    return sendJson(req, res, 200, { ok: true, time: now() });
+    return sendJson(req, res, 200, { ok: true, time: now(), build: BUILD });
   }
 
   if (m === 'POST' && p === '/api/auth/register') {
@@ -2658,6 +2677,20 @@ function isAllowedStatic(rel) {
   return rel.startsWith('/js/') || rel.startsWith('/assets/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/');
 }
 
+// 构建号只在服务端注入，避免页面 meta、SW 缓存名、/api/health 三处各写一份。
+function injectBuildMeta(rel, data) {
+  if (rel === '/index.html') {
+    const html = data.toString('utf8')
+      .replaceAll('__YISHEN_VERSION__', VERSION)
+      .replaceAll('__YISHEN_BUILD__', BUILD);
+    return Buffer.from(html);
+  }
+  if (rel === '/sw.js') {
+    return Buffer.from(data.toString('utf8').replaceAll('__YISHEN_BUILD__', BUILD));
+  }
+  return data;
+}
+
 function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
@@ -2683,13 +2716,14 @@ function serveStatic(req, res, url) {
       res.end('404 not found');
       return;
     }
+    const body = injectBuildMeta(rel, data);
     res.writeHead(200, {
       ...commonHeaders(req),
       'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
-      'Content-Length': data.length,
+      'Content-Length': body.length,
     });
-    res.end(req.method === 'HEAD' ? undefined : data);
+    res.end(req.method === 'HEAD' ? undefined : body);
   });
 }
 
@@ -2781,7 +2815,7 @@ await migrateItemPhotos();
 
 server.listen(PORT, HOST, () => {
   console.log('');
-  console.log(`  一身 · 今天穿什么   ${VERSION}（账号版）`);
+  console.log(`  一身 · 今天穿什么   ${VERSION}（构建 ${BUILD}）`);
   console.log('  ---------------------------------------');
   console.log(`  本机打开：      http://localhost:${PORT}/`);
   for (const x of lanAddresses()) console.log(`  iPhone 同 Wi-Fi： http://${x.address}:${PORT}/   (${x.name})`);

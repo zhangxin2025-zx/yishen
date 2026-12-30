@@ -1,4 +1,4 @@
-// 一身 · 电子衣橱 PWA —— v0.11 账号版（账号恢复码 · AI 上身）
+// 一身 · 电子衣橱 PWA —— v0.12 账号版（快速叠穿底图 · 构建号与新版提示）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
@@ -26,6 +26,12 @@ import {
 
 const app = document.getElementById('app');
 const ROUTES = ['today', 'calendar', 'closet', 'avatar', 'looks', 'me', 'settings', 'admin'];
+const metaContent = (name) => {
+  const value = document.querySelector(`meta[name="${name}"]`)?.content || '';
+  return value && !value.startsWith('__') ? value : '';
+};
+const APP_VERSION = metaContent('app-version') || 'v0.12.0';
+const APP_BUILD = metaContent('build');
 
 const state = {
   ready: false,
@@ -42,6 +48,7 @@ const state = {
     authError: '',
     authNotice: '',
     bootError: '',
+    updateAvailable: '',
     offline: false,
     syncing: false,
     settingsLoaded: false,
@@ -573,6 +580,11 @@ function afterRouteEnter() {
 
 /* ---------- 页面渲染 ---------- */
 
+function updateBannerHtml() {
+  if (!state.ui.updateAvailable) return '';
+  return `<div class="net-banner update-banner" role="status"><span>有新版本可用</span><button type="button" class="net-retry" data-action="reload-app">点击刷新</button></div>`;
+}
+
 function render(opts = {}) {
   if (!state.ready) return;
   if (!state.auth) {
@@ -618,7 +630,7 @@ function render(opts = {}) {
   const netBanner = state.ui.offline
     ? `<div class="net-banner" role="status"><span>${state.ui.syncing ? '正在重新连接…' : '网络较慢，当前显示上次同步的数据'}</span><button type="button" class="net-retry" data-action="retry-sync" ${state.ui.syncing ? 'disabled' : ''}>${state.ui.syncing ? '稍等' : '重试'}</button></div>`
     : '';
-  app.innerHTML = `<main class="page">${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}${hasModal ? renderModal() : ''}`;
+  app.innerHTML = `<main class="page">${updateBannerHtml()}${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}${hasModal ? renderModal() : ''}`;
 
   window.scrollTo(0, opts.resetScroll ? 0 : winY);
   const newScreen = document.querySelector('.screen');
@@ -663,6 +675,7 @@ function renderAuth() {
   const reset = mode === 'reset';
   return `
     <main class="page auth-page">
+      ${updateBannerHtml()}
       <header class="auth-hero">
         <span class="brand-mark"><span class="brand-glyph">${icon('hanger', 16)}</span>一身</span>
         <h1>今天<br><em>穿什么</em><span class="q">？</span></h1>
@@ -3650,7 +3663,7 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.11</span></p>
+      <p class="about-title">一身 <span>${esc(APP_VERSION)}</span></p>
       <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成 AI 上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
     </section>
 
@@ -3890,6 +3903,9 @@ async function handleAction(action, el) {
     }
     case 'retry-boot':
       await boot();
+      break;
+    case 'reload-app':
+      location.reload();
       break;
     case 'retry-sync':
       await refreshSession();
@@ -5103,6 +5119,21 @@ onUnauthorized(() => {
   toast('登录已过期，请重新登录');
 });
 
+// 页面、SW 缓存和 /api/health 共用同一个构建号；检测到服务端发布新版就提示刷新，
+// 不自动 reload，避免正在填写的单品或 AI 任务被打断。
+async function checkForBuildUpdate() {
+  if (!APP_BUILD) return;
+  try {
+    const res = await fetch('./api/health', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data?.build || data.build === APP_BUILD || state.ui.updateAvailable === data.build) return;
+    state.ui.updateAvailable = data.build;
+    if (state.ready) render();
+    toast('有新版本，点顶部「点击刷新」使用新版');
+  } catch {}
+}
+
 // 页面被切走/关闭前把当前数据落一份到本地，下次启动可以先用它打开。
 window.addEventListener('pagehide', () => {
   if (state.auth) saveStateCache();
@@ -5110,6 +5141,7 @@ window.addEventListener('pagehide', () => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && state.auth) saveStateCache();
   else if (!document.hidden && state.auth) maybeRefreshWeather();
+  if (!document.hidden) void checkForBuildUpdate();
 });
 window.addEventListener('online', () => {
   if (state.auth && state.ui.offline) void refreshSession();
@@ -5118,12 +5150,14 @@ window.addEventListener('online', () => {
 // PWA：只在 HTTPS / localhost 下注册。局域网 http:// 打开时不注册，但页面照常可用。
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localhost', '127.0.0.1'].includes(location.hostname))) {
   const hadController = Boolean(navigator.serviceWorker.controller);
-  let reloadingForUpdate = false;
+  let updateNotified = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!hadController || reloadingForUpdate) return;
-    reloadingForUpdate = true;
+    if (!hadController || updateNotified) return;
+    updateNotified = true;
+    state.ui.updateAvailable = 'service-worker';
     if (state.ui.edit) { toast('有新版本，保存后刷新页面即可用上新版'); return; }
-    location.reload();
+    if (state.ready) render();
+    toast('有新版本，点顶部「点击刷新」使用新版');
   });
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('./sw.js').then((reg) => {
@@ -5134,3 +5168,7 @@ if ('serviceWorker' in navigator && (location.protocol === 'https:' || ['localho
     }).catch((err) => console.warn('sw register failed', err));
   });
 }
+window.addEventListener('load', () => {
+  void checkForBuildUpdate();
+  setInterval(checkForBuildUpdate, 5 * 60 * 1000);
+});

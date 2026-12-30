@@ -102,6 +102,8 @@ try {
   const quick = await ev('({ active: document.querySelector(".avatar-mode-btn.is-active")?.innerText.trim(), head: document.querySelector(".avatar-head-sub")?.innerText, cta: document.querySelector("#avatarAiRow [data-action=open-tryon-avatar]")?.innerText.trim(), subtitle: document.querySelector(".avatar-ai-note")?.innerText })');
   ok('“快速叠穿”保留人台预览并明确标注不是真穿', quick.active === '快速叠穿' && quick.head.includes('只是版型预览') && quick.cta.includes('生成 AI 上身图') && quick.subtitle.includes('才会用 AI 生成上身图'), JSON.stringify(quick));
   await c.waitFor('document.querySelector("#avatarCanvas")?.classList.contains("is-ready")', { timeout: 15000 });
+  const base = await ev('({ kind: document.querySelector("#avatarCanvas")?.dataset.base || "", tee: document.querySelector("#avatarCanvas")?.parentElement?.dataset.baseTee || "", trousers: document.querySelector("#avatarCanvas")?.parentElement?.dataset.baseTrousers || "" })');
+  ok('选上装后不再露出底模白 T 恤，切到无上衣+长裤底图', base.kind === 'base-trousers' && base.tee === '0' && base.trousers === '1', JSON.stringify(base));
   await c.screenshot(path.join(OUT, '03-avatar-quick.png'));
 
   // 切回 AI：仍保留已选单品。

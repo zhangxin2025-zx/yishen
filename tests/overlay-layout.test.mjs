@@ -85,16 +85,19 @@ test('非法/缺失尺寸不会产生 NaN 或负尺寸', () => {
   }
 });
 
-test('基础装可见性：上装叠在 T 恤上，下装隐藏长裤，连衣裙两者都隐藏', () => {
+test('基础装可见性：上装不再露出白 T 恤，下装隐藏长裤，连衣裙两者都隐藏', () => {
   const valid = () => true;
   assert.deepEqual(baseVisibility({}, valid), { tee: true, trousers: true });
-  assert.deepEqual(baseVisibility({ top: 'a' }, valid), { tee: true, trousers: true });
+  assert.deepEqual(baseVisibility({ top: 'a' }, valid), { tee: false, trousers: true });
   assert.deepEqual(baseVisibility({ bottom: 'b' }, valid), { tee: true, trousers: false });
-  assert.deepEqual(baseVisibility({ top: 'a', bottom: 'b' }, valid), { tee: true, trousers: false });
+  assert.deepEqual(baseVisibility({ top: 'a', bottom: 'b' }, valid), { tee: false, trousers: false });
   assert.deepEqual(baseVisibility({ dress: 'c' }, valid), { tee: false, trousers: false });
   assert.deepEqual(baseVisibility({ dress: 'c', top: 'a', bottom: 'b' }, valid), { tee: false, trousers: false });
   // 已删除 / 无效选品不应隐藏基础装。
   assert.deepEqual(baseVisibility({ top: 'gone' }, () => false), { tee: true, trousers: true });
+  // 只有外套、没选上装时，仍需要白 T 恤打底。
+  assert.deepEqual(baseVisibility({ outer: 'o' }, valid), { tee: true, trousers: true });
+  assert.deepEqual(baseVisibility({ outer: 'o', bottom: 'b' }, valid), { tee: true, trousers: false });
 });
 
 test('位移/缩放归一化：越界值被限制，缺省值回到原位', () => {

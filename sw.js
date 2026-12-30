@@ -1,6 +1,6 @@
 /* 一身 · 离线缓存（只在 HTTPS 或 localhost 下生效） */
-// 改了缓存资源就换版本号；否则已安装的 PWA 还会拿旧的 app.js。
-const CACHE = 'yishen-v0.24.0';
+// 页面 meta、SW 缓存名和 /api/health 共用 build.json 里的构建号；服务器启动时注入。
+const CACHE = 'yishen-__YISHEN_BUILD__';
 const CORE = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const CORE = [
   './js/sample.js',
   './assets/mannequin-tee-trousers.webp',
   './assets/mannequin-tee.webp',
+  './assets/mannequin-base-trousers.webp',
   './assets/mannequin-base.webp',
   './assets/models/xiaohe.webp',
   './assets/models/alan.webp',

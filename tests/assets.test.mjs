@@ -7,13 +7,13 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-test('Service Worker：CACHE 已升级，CORE 文件全部存在，且不再缓存旧 HumanForge 资源', () => {
+test('Service Worker：CACHE 由构建号注入，CORE 文件全部存在，且不再缓存旧 HumanForge 资源', () => {
   const sw = read('sw.js');
   const cache = sw.match(/const CACHE = '([^']+)'/)?.[1] || '';
-  const version = cache.match(/^yishen-v(\d+)\.(\d+)\.(\d+)$/);
-  assert.ok(version, `CACHE 版本号格式不对：${cache}`);
-  const [major, minor, patch] = version.slice(1).map(Number);
-  assert.ok(major > 0 || minor > 6 || (minor === 6 && patch > 0), `CACHE 还是旧版本：${cache}`);
+  assert.equal(cache, 'yishen-__YISHEN_BUILD__', 'SW 缓存名应由服务端注入构建号');
+  const buildInfo = JSON.parse(read('build.json'));
+  assert.match(buildInfo.version, /^v\d+\.\d+\.\d+/, 'build.json version 格式不对');
+  assert.ok(buildInfo.build && !buildInfo.build.includes('__'), 'build.json build 不能为空');
   const coreBlock = sw.match(/const CORE = \[([\s\S]*?)\];/)?.[1] || '';
   const core = [...coreBlock.matchAll(/'(\.\/[^']*)'/g)].map((m) => m[1]);
   assert.ok(core.length >= 15, 'CORE 资源清单异常偏短');
@@ -28,6 +28,7 @@ test('Service Worker：CACHE 已升级，CORE 文件全部存在，且不再缓�
     './js/garments.js',
     './assets/mannequin-tee-trousers.webp',
     './assets/mannequin-tee.webp',
+    './assets/mannequin-base-trousers.webp',
     './assets/mannequin-base.webp',
     './js/virtual-models.js',
     './assets/models/xiaohe.webp',

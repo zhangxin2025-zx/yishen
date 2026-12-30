@@ -1,14 +1,17 @@
 // 精修风格化全身人台插画：三张同一姿势、同一棚拍光线的底图，只负责“人 + 基础装”。
 // 素材均为 3:4（1152×1536）、人台中轴对齐，服装图层由 overlay-layout.js 负责落位。
-// full = 暖白 T 恤 + 炭黑直筒长裤；tee = 只留 T 恤（选下装）；base = 素体打底（选连衣裙）。
+// full = 暖白 T 恤 + 炭黑直筒长裤；tee = 只留 T 恤（选下装）；
+// base-trousers = 不穿上衣 + 直筒长裤（选上装时用，避免毛衣下露出白 T 恤）；
+// base = 素体打底（选连衣裙）。
 
 const ASSETS = {
   full: './assets/mannequin-tee-trousers.webp',
   tee: './assets/mannequin-tee.webp',
+  'base-trousers': './assets/mannequin-base-trousers.webp',
   base: './assets/mannequin-base.webp',
 };
 
-const ORDER = ['full', 'tee', 'base'];
+const ORDER = ['full', 'tee', 'base-trousers', 'base'];
 
 function waitImage(img) {
   if (img.complete && img.naturalWidth > 0) return Promise.resolve();
@@ -42,7 +45,7 @@ export function mountMannequin(el) {
     .catch(() => {});
 
   function applyBase(vis = {}) {
-    const kind = vis.tee && vis.trousers ? 'full' : vis.tee ? 'tee' : 'base';
+    const kind = vis.tee ? (vis.trousers ? 'full' : 'tee') : (vis.trousers ? 'base-trousers' : 'base');
     for (const k of ORDER) images[k].classList.toggle('is-active', k === kind);
     el.dataset.base = kind;
   }

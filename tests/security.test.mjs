@@ -234,9 +234,10 @@ test('v0.2 API：账号隔离、会话、审计、管理员', async (t) => {
     assert.equal(h.status, 200);
     const hj = await h.json();
     assert.equal(hj.ok, true);
-    // S6：健康检查不暴露版本；只保留 ok / time。
+    // S6：健康检查不暴露页面版本；E4 只额外带上构建号（git 短号 + 发布时间）。
     assert.equal('version' in hj, false, 'health must not expose version');
-    assert.equal(JSON.stringify(Object.keys(hj).sort()), JSON.stringify(['ok', 'time']));
+    assert.equal(JSON.stringify(Object.keys(hj).sort()), JSON.stringify(['build', 'ok', 'time']));
+    assert.match(hj.build, /^[A-Za-z0-9._-]+$/, 'health build must be a safe build id');
     assert.ok(Number.isFinite(hj.time));
     assert.match(h.headers.get('content-security-policy') || '', /default-src 'self'/);
     assert.equal(h.headers.get('x-content-type-options'), 'nosniff');

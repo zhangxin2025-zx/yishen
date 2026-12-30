@@ -1,0 +1,22 @@
+[Unit]
+Description=Yishen wardrobe
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=yishen
+Group=yishen
+WorkingDirectory=/opt/yishen-current
+EnvironmentFile=/etc/yishen.env
+ExecStart=/opt/node24/bin/node /opt/yishen-current/server.mjs
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/yishen
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
