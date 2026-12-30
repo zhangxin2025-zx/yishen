@@ -1,4 +1,4 @@
-// 一身 v0.9 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册与 AI 额度防护）。
+// 一身 v0.10 —— 静态页面 + Node JSON API（账号、会话、数据隔离、审计、注册、AI 任务与额度防护）。
 // 只用 Node 内置模块：http、node:sqlite、crypto。开发：node server.mjs
 import http from 'node:http';
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_FILE = process.env.YISHEN_DB || path.join(ROOT, 'data', 'yishen.sqlite');
-const VERSION = 'v0.9';
+const VERSION = 'v0.10';
 
 const SESSION_TTL = 30 * 24 * 60 * 60 * 1000;
 const COOKIE = 'ys_session';
@@ -136,6 +136,29 @@ DB.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_ai_renders_user_time ON ai_renders(user_id, created_at);
 
+  -- AI 试穿任务历史：只存任务元数据和成图引用（render_key -> ai_renders），
+  -- 不存用户上传的人像/衣服照片和成图本体；用户照片试穿仍只走内存 AI_JOBS，不写这张表。
+  CREATE TABLE IF NOT EXISTS ai_jobs (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'tryon',
+    status TEXT NOT NULL DEFAULT 'running',
+    item_ids TEXT NOT NULL DEFAULT '[]',
+    model_id TEXT NOT NULL DEFAULT '',
+    outfit_id TEXT NOT NULL DEFAULT '',
+    attached_outfit_id TEXT NOT NULL DEFAULT '',
+    auto_save INTEGER NOT NULL DEFAULT 0,
+    outfit_draft TEXT NOT NULL DEFAULT '',
+    cached INTEGER NOT NULL DEFAULT 0,
+    render_key TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    status_code INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_jobs_user_time ON ai_jobs(user_id, created_at);
+
   CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -147,6 +170,16 @@ DB.exec(`
   if (!userCols.some((c) => c.name === 'is_super')) {
     DB.exec('ALTER TABLE users ADD COLUMN is_super INTEGER NOT NULL DEFAULT 0');
   }
+}
+
+// 上一个进程里还在 running 的试穿任务在新进程里已无法继续（AI 调用在进程内完成）。
+// 启动时统一标成 error，避免历史列表里永远「生成中」；已完成的 done 不受影响。
+try {
+  DB.prepare(
+    "UPDATE ai_jobs SET status = 'error', error = ?, status_code = ?, updated_at = ? WHERE status = 'running'",
+  ).run('服务重启，任务已中断，请重新试一次', 503, Date.now());
+} catch (err) {
+  console.warn('[ai-jobs] cleanup stale running failed', String(err?.message || err).slice(0, 200));
 }
 
 // 官方模型（所有人共用，管理员通过服务器环境变量配置，Key 不下发到浏览器）。
@@ -198,9 +231,14 @@ const AI_JOBS = new Map();
 function putAiJob(userId, id, value) {
   const key = userId + ':' + id;
   AI_JOBS.delete(key);
-  AI_JOBS.set(key, { ...value, at: now() });
+  // 内存结果也带上 id，方便前端把轮询结果和任务历史合并。
+  AI_JOBS.set(key, { ...value, id, at: now() });
   for (const [k, v] of AI_JOBS) if (now() - v.at > 15 * 60 * 1000) AI_JOBS.delete(k);
   while (AI_JOBS.size > 12) AI_JOBS.delete(AI_JOBS.keys().next().value);
+  // U1：有对应 ai_jobs 行的任务（虚拟模特试穿）同步状态；抠图/照片试穿没有行，只更新 0 行。
+  try { syncAiJobRow(userId, id, value); } catch (err) {
+    console.warn('[ai-jobs] sync failed', String(err?.message || err).slice(0, 200));
+  }
 }
 function getAiJob(userId, id) {
   const v = AI_JOBS.get(userId + ':' + id);
@@ -211,6 +249,118 @@ function getAiJob(userId, id) {
 function aiJobIdFromBody(body) {
   const id = typeof body?.jobId === 'string' ? body.jobId : '';
   return /^[A-Za-z0-9_-]{16,80}$/.test(id) ? id : '';
+}
+
+// 每个账号最多保留最近 30 条试穿任务元数据；成图本体仍由 ai_renders 的 40 条缓存上限管理。
+const AI_JOB_KEEP = 30;
+function aiJobRow(userId, id) {
+  return DB.prepare('SELECT * FROM ai_jobs WHERE user_id = ? AND id = ?').get(userId, id) || null;
+}
+function parseAiJobItemIds(raw) {
+  try {
+    const arr = JSON.parse(raw || '[]');
+    return Array.isArray(arr) ? arr.map((x) => String(x)).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+// 列表/详情对外的统一字段；不包含 image（成图走 /api/ai/renders/<renderKey>）。
+function publicAiJob(row) {
+  return {
+    id: row.id,
+    kind: row.kind || 'tryon',
+    status: row.status || 'running',
+    itemIds: parseAiJobItemIds(row.item_ids),
+    modelId: row.model_id || '',
+    outfitId: row.outfit_id || '',
+    attachedOutfitId: row.attached_outfit_id || '',
+    cached: !!row.cached,
+    error: row.error || '',
+    statusCode: Number(row.status_code) || 0,
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+    renderKey: row.render_key || '',
+  };
+}
+function pruneAiJobs(userId) {
+  DB.prepare(
+    `DELETE FROM ai_jobs
+      WHERE user_id = ?
+        AND rowid NOT IN (
+          SELECT rowid FROM ai_jobs WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ${AI_JOB_KEEP}
+        )`,
+  ).run(userId, userId);
+}
+// 新建虚拟模特试穿任务（running）。只在 jobId + 已校验的虚拟模特时调用。
+function insertAiJob(userId, id, data = {}) {
+  const t = now();
+  DB.prepare(
+    `INSERT INTO ai_jobs (user_id,id,kind,status,item_ids,model_id,outfit_id,attached_outfit_id,auto_save,outfit_draft,cached,render_key,error,status_code,created_at,updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     ON CONFLICT(user_id,id) DO UPDATE SET
+       kind = excluded.kind, status = excluded.status, item_ids = excluded.item_ids, model_id = excluded.model_id,
+       outfit_id = excluded.outfit_id, attached_outfit_id = excluded.attached_outfit_id,
+       auto_save = excluded.auto_save, outfit_draft = excluded.outfit_draft, cached = excluded.cached,
+       render_key = excluded.render_key, error = excluded.error, status_code = excluded.status_code,
+       created_at = excluded.created_at, updated_at = excluded.updated_at`,
+  ).run(
+    userId,
+    id,
+    'tryon',
+    'running',
+    JSON.stringify(Array.isArray(data.itemIds) ? data.itemIds : []),
+    String(data.modelId || ''),
+    String(data.outfitId || ''),
+    '',
+    data.autoSave ? 1 : 0,
+    String(data.outfitDraft || ''),
+    0,
+    '',
+    '',
+    0,
+    t,
+    t,
+  );
+  pruneAiJobs(userId);
+}
+// putAiJob 的值同步到已有行；status=error 时把 message/statusCode 落库，done/running 时清掉旧错误。
+function syncAiJobRow(userId, id, value) {
+  if (!value || typeof value !== 'object') return;
+  const sets = [];
+  const args = [];
+  if (value.status !== undefined) {
+    const status = String(value.status);
+    sets.push('status = ?');
+    args.push(status);
+    if (status === 'error') {
+      sets.push('error = ?');
+      args.push(String(value.message ?? value.error ?? '').slice(0, 500));
+      sets.push('status_code = ?');
+      args.push(Number(value.statusCode) || 0);
+    } else {
+      sets.push('error = ?');
+      args.push('');
+      sets.push('status_code = ?');
+      args.push(Number(value.statusCode) || 0);
+    }
+  }
+  if (value.renderKey !== undefined) {
+    sets.push('render_key = ?');
+    args.push(String(value.renderKey || ''));
+  }
+  if (value.cached !== undefined) {
+    sets.push('cached = ?');
+    args.push(value.cached ? 1 : 0);
+  }
+  if (value.attachedOutfitId !== undefined) {
+    sets.push('attached_outfit_id = ?');
+    args.push(String(value.attachedOutfitId || ''));
+  }
+  if (!sets.length) return;
+  sets.push('updated_at = ?');
+  args.push(now());
+  args.push(userId, id);
+  DB.prepare(`UPDATE ai_jobs SET ${sets.join(', ')} WHERE user_id = ? AND id = ?`).run(...args);
 }
 
 // AI 真人上身图缓存：虚拟模特 + 每件单品 id/updatedAt + 渲染版本。
@@ -1162,6 +1312,69 @@ function writeState(userId, state) {
   return state;
 }
 
+// U1：虚拟模特试穿完成后，把成图挂成图鉴封面。
+// 优先 job 上记录的 outfitId（必须仍存在）；否则 autoSave + outfitDraft 时按 draft 创建/更新套装。
+// draft 的 itemIds 以任务 item_ids 中仍在衣橱里的为准；render* 一律用服务端的值。
+// 任何失败都只记日志，不影响已生成的成图和任务 done 结果。
+function attachTryonOutfit(userId, job, renderKey, modelId, req) {
+  const result = { attachedOutfitId: '' };
+  if (!job) return result;
+  try {
+    const state = readState(userId);
+    const nowTs = now();
+    let attached = null;
+    const outfitId = job.outfit_id || '';
+    if (outfitId) {
+      const i = state.outfits.findIndex((o) => o.id === outfitId);
+      if (i >= 0) {
+        attached = {
+          ...state.outfits[i],
+          renderKey,
+          renderModel: modelId,
+          renderAt: nowTs,
+        };
+        state.outfits[i] = attached;
+        writeState(userId, state);
+        audit(userId, 'ai.tryon_cover', `${outfitId} · ${(attached.itemIds || []).length} 件`, req);
+      }
+    }
+    if (!attached && job.auto_save && job.outfit_draft) {
+      let draft = null;
+      try {
+        draft = sanitizeOutfit(JSON.parse(job.outfit_draft));
+      } catch {
+        draft = null;
+      }
+      if (draft) {
+        const existingItemIds = new Set(state.items.map((x) => x.id));
+        const itemIds = [...new Set(parseAiJobItemIds(job.item_ids))].filter((id) => existingItemIds.has(id));
+        const outfit = {
+          ...draft,
+          itemIds,
+          renderKey,
+          renderModel: modelId,
+          renderAt: nowTs,
+        };
+        const i = state.outfits.findIndex((o) => o.id === outfit.id);
+        if (i >= 0) state.outfits[i] = outfit;
+        else state.outfits.unshift(outfit);
+        writeState(userId, state);
+        audit(userId, 'ai.tryon_autosave', `${outfit.id} · ${outfit.itemIds.length} 件`, req);
+        attached = outfit;
+      }
+    }
+    if (attached) {
+      DB.prepare('UPDATE ai_jobs SET attached_outfit_id = ?, updated_at = ? WHERE user_id = ? AND id = ?')
+        .run(attached.id, now(), userId, job.id);
+      result.attachedOutfitId = attached.id;
+      result.outfit = attached;
+    }
+  } catch (err) {
+    console.warn('[ai-jobs] attach outfit failed', String(err?.message || err).slice(0, 200));
+  }
+  return result;
+}
+
 // 启动迁移：把旧 state JSON 里的 data:image 原图/缩略图入库并替换为 URL，再给缺失缩略图的单品补图。
 // 先插图、再写回 state，整体在同一事务里，进程中途退出会回滚，不会出现「state 还是 data URI」或「图已换 URL 但 BLOB 丢了」。
 // 幂等：再次启动时 state 里已没有 data:image、thumb 均已就绪/无可补，不会改动任何账号的 version。
@@ -2021,7 +2234,8 @@ async function handleApi(req, res, url) {
     const state = emptyState();
     writeState(auth.user.id, state);
     DB.prepare('DELETE FROM ai_renders WHERE user_id = ?').run(auth.user.id);
-    audit(auth.user.id, 'data.clear', '清空衣橱、图鉴和穿着记录', req);
+    DB.prepare('DELETE FROM ai_jobs WHERE user_id = ?').run(auth.user.id);
+    audit(auth.user.id, 'data.clear', '清空衣橱、图鉴、穿着记录和 AI 试穿历史', req);
     return sendJson(req, res, 200, { state });
   }
 
@@ -2030,11 +2244,54 @@ async function handleApi(req, res, url) {
     return sendJson(req, res, 200, aiStatus(auth.user.id));
   }
 
+  // U1：虚拟模特试穿历史（最近 12 条）。成图可用的 done 才返回；running/error 也返回，失败可见。
+  // 只返回本账号；不返回 image / data URI，成图由 /api/ai/renders/<renderKey> 取。
+  if (m === 'GET' && p === '/api/ai/jobs') {
+    const rows = DB.prepare(
+      `SELECT j.* FROM ai_jobs j
+         LEFT JOIN ai_renders r ON r.user_id = j.user_id AND r.cache_key = j.render_key
+        WHERE j.user_id = ? AND j.kind = 'tryon'
+          AND (j.status <> 'done' OR (j.render_key <> '' AND r.cache_key IS NOT NULL))
+        ORDER BY j.created_at DESC, j.id DESC
+        LIMIT 12`,
+    ).all(auth.user.id);
+    return sendJson(req, res, 200, { jobs: rows.map(publicAiJob) });
+  }
+
   const aiJobMatch = p.match(/^\/api\/ai\/jobs\/([A-Za-z0-9_-]{16,80})$/);
   if (m === 'GET' && aiJobMatch) {
     const j = getAiJob(auth.user.id, aiJobMatch[1]);
-    if (!j) throw bad('这个 AI 结果已经过期或不存在，请重新试一次', 404);
-    return sendJson(req, res, 200, j);
+    if (j) return sendJson(req, res, 200, j);
+    // 内存已过期/服务重启后，从 ai_jobs 里恢复（done 只给短地址，不再回 big image）。
+    const row = aiJobRow(auth.user.id, aiJobMatch[1]);
+    if (!row) throw bad('这个 AI 结果已经过期或不存在，请重新试一次', 404);
+    const view = publicAiJob(row);
+    if (row.status === 'done') {
+      let outfit = null;
+      if (row.attached_outfit_id) {
+        outfit = readState(auth.user.id).outfits.find((o) => o.id === row.attached_outfit_id) || null;
+      }
+      return sendJson(req, res, 200, {
+        ...view,
+        status: 'done',
+        image: '',
+        attachedOutfitId: row.attached_outfit_id || '',
+        outfitId: row.outfit_id || '',
+        remaining: aiStatus(auth.user.id).remaining,
+        ...(outfit ? { outfit } : {}),
+      });
+    }
+    if (row.status === 'error') {
+      // 兼容旧轮询（读 message）和任务历史（读 error）。
+      return sendJson(req, res, 200, {
+        ...view,
+        status: 'error',
+        error: row.error || '',
+        message: row.error || '',
+        statusCode: Number(row.status_code) || 0,
+      });
+    }
+    return sendJson(req, res, 200, { ...view, status: row.status || 'running' });
   }
 
   if (m === 'GET' && p === '/api/ai/config') {
@@ -2153,6 +2410,31 @@ async function handleApi(req, res, url) {
     if (modelId && !virtualModel) throw bad('没有这个虚拟模特，换一个试试');
     const person = typeof body.person === 'string' ? body.person : '';
     const ids = Array.isArray(body.itemIds) ? body.itemIds.map((x) => cleanText(x, 100)).filter(Boolean).slice(0, 8) : [];
+    // U1：只有带 jobId 的虚拟模特试穿才写入 ai_jobs（用户照片试穿仍只走内存 AI_JOBS，不落库）。
+    // outfitId / autoSave / outfitDraft 只在会持久化时解析；旧客户端不传时行为不变。
+    if (jobId && virtualModel) {
+      let outfitDraft = '';
+      if (body.autoSave === true && body.outfitDraft && typeof body.outfitDraft === 'object' && !Array.isArray(body.outfitDraft)) {
+        try {
+          const draft = sanitizeOutfit(body.outfitDraft);
+          // 封面字段只能由服务端在成图后写入：丢弃客户端 draft 里的 renderKey/renderModel/renderAt。
+          draft.renderKey = '';
+          draft.renderModel = '';
+          draft.renderAt = 0;
+          outfitDraft = JSON.stringify(draft);
+        } catch (err) {
+          // 无效 draft 视为不可用：不影响 AI 成图，只是不自动保存图鉴。
+          console.warn('[ai-jobs] invalid outfitDraft ignored', String(err?.message || err).slice(0, 120));
+        }
+      }
+      insertAiJob(auth.user.id, jobId, {
+        itemIds: ids,
+        modelId: virtualModel.id,
+        outfitId: cleanText(body.outfitId, 100),
+        autoSave: body.autoSave === true,
+        outfitDraft,
+      });
+    }
     if (!virtualModel && !/^data:image\/(jpeg|jpg|png|webp);base64,/.test(person)) throw bad('先上传一张你的全身照');
     if (!virtualModel && person.length > 4_000_000) throw bad('人像照片太大了', 413);
     if (!ids.length) throw bad('先选一套要试穿的衣服');
@@ -2179,7 +2461,10 @@ async function handleApi(req, res, url) {
       const cached = DB.prepare('SELECT image FROM ai_renders WHERE user_id = ? AND cache_key = ?')
         .get(auth.user.id, renderKey);
       if (cached && body.force !== true) {
-        const payload = { image: omitImage ? '' : cached.image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel.id, cached: true };
+        // 缓存命中也是任务完成：同样按任务记录挂图鉴封面。
+        const jobRow = jobId ? aiJobRow(auth.user.id, jobId) : null;
+        const attach = jobRow ? attachTryonOutfit(auth.user.id, jobRow, renderKey, virtualModel.id, req) : null;
+        const payload = { image: omitImage ? '' : cached.image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel.id, cached: true, ...(attach || {}) };
         if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
         return sendJson(req, res, 200, payload);
       }
@@ -2216,7 +2501,9 @@ async function handleApi(req, res, url) {
         pruneAiRenders(auth.user.id);
       }
       audit(auth.user.id, 'ai.tryon', `${ids.length} 件${virtualModel ? ` · 虚拟模特 ${virtualModel.name}` : ''}`, req);
-      const payload = { image: omitImage && virtualModel ? '' : image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '' };
+      const jobRow = jobId ? aiJobRow(auth.user.id, jobId) : null;
+      const attach = jobRow ? attachTryonOutfit(auth.user.id, jobRow, renderKey, virtualModel.id, req) : null;
+      const payload = { image: omitImage && virtualModel ? '' : image, remaining: aiStatus(auth.user.id).remaining, renderKey, modelId: virtualModel ? virtualModel.id : '', ...(attach || {}) };
       if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
       reservation = null; // AI 成功返回：保留预占的额度
       return sendJson(req, res, 200, payload);

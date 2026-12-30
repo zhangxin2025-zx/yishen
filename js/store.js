@@ -134,8 +134,7 @@ async function pollAiJob(jobId) {
   return null;
 }
 
-async function aiPostWithRecovery(path, body) {
-  const jobId = makeJobId();
+async function aiPostWithRecovery(path, body, jobId = makeJobId()) {
   try {
     return await apiRequest(path, { method: 'POST', body: { ...body, jobId } });
   } catch (err) {
@@ -158,6 +157,37 @@ export const aiCutout = (image, name = '') => aiPostWithRecovery('/api/ai/cutout
 export const aiTryon = (person, itemIds, garments = [], { modelId = '', force = false } = {}) =>
   // 虚拟模特的成图由 /api/ai/renders/<key> 短地址加载，不再让几 MB 的 data URI 跟着 JSON 回来。
   aiPostWithRecovery('/api/ai/tryon', { person, itemIds, garments, modelId, force: !!force, omitImage: true });
+
+// v0.10：AI 试穿改成后台任务。提交请求先返回 jobId，调用方不必等它结束；
+// 页面离开/刷新后可以用 jobId 或 GET /api/ai/jobs 找回服务端结果。
+export function startAiTryon(person, itemIds, garments = [], {
+  modelId = '', force = false, outfitId = '', autoSave = false, outfitDraft = null,
+} = {}) {
+  const jobId = makeJobId();
+  const promise = aiPostWithRecovery('/api/ai/tryon', {
+    person,
+    itemIds,
+    garments,
+    modelId,
+    force: !!force,
+    omitImage: true,
+    jobId,
+    outfitId,
+    autoSave: !!autoSave,
+    outfitDraft: autoSave ? outfitDraft : null,
+  }, jobId).then(
+    (res) => ({ ok: true, res }),
+    (err) => ({ ok: false, err }),
+  );
+  return { jobId, promise };
+}
+
+export const getAiJob = (jobId) =>
+  apiRequest('/api/ai/jobs/' + encodeURIComponent(jobId), { timeoutMs: 15000 });
+export const listAiJobs = async () => {
+  const r = await apiRequest('/api/ai/jobs', { timeoutMs: 15000 });
+  return Array.isArray(r?.jobs) ? r.jobs : [];
+};
 
 export const getMyAiConfig = () => apiRequest('/api/ai/config');
 export const saveMyAiConfig = (config) => apiRequest('/api/ai/config', { method: 'PUT', body: config });

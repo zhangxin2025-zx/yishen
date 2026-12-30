@@ -1,4 +1,4 @@
-// 一身 · 电子衣橱 PWA —— v0.9 账号版（列表缩略图）
+// 一身 · 电子衣橱 PWA —— v0.10 账号版（AI 后台任务 · 最近生成）
 // 数据在服务端按账号隔离，浏览器只保留当前登录态。
 
 import {
@@ -9,7 +9,8 @@ import {
   patchMeta, importData, clearData,
   updateProfile, changePassword, listSessions, revokeSession, revokeOtherSessions,
   deleteAccount, getSecurityAudit, getAdminOverview, setUserDisabled,
-  getAiStatus, aiRecognize, aiCutout, aiTryon, getMyAiConfig, saveMyAiConfig, removeMyAiConfig, saveAdminAi,
+  getAiStatus, aiRecognize, aiCutout, startAiTryon, getAiJob, listAiJobs,
+  getMyAiConfig, saveMyAiConfig, removeMyAiConfig, saveAdminAi,
 } from './js/store.js';
 import {
   CATS, CAT_LABEL, WARMTHS, WARMTH_LABEL, COLORS, SCENES, DEFAULT_TEMP,
@@ -58,6 +59,9 @@ const state = {
     aiBusy: '',
     aiFilled: false,
     tryon: null,
+    aiServerJobs: [],
+    aiLocalJobs: [],
+    aiDoneUnseen: 0,
     temp: DEFAULT_TEMP,
     scene: '日常',
     requirement: '',
@@ -79,6 +83,12 @@ let sampleBusy = false;
 let avatarView = null;
 let avatarImportSeq = 0;
 let modalReturnFocus = null;
+// AI 试穿后台任务：内存里跟踪正在进行的请求，localStorage 只存任务元数据（不存照片/结果）。
+const AI_PENDING_KEY = 'yishen.ai.pending.v1';
+const aiJobRunners = new Map();
+const aiRecentBlobUrls = new Map();
+let aiJobsAuthId = '';
+const aiWait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ---------- 小工具 ---------- */
 
@@ -391,6 +401,8 @@ function dropAuth() {
   state.ui.bootError = '';
   state.ui.offline = false;
   state.ui.syncing = false;
+  resetAiJobsUi();
+  aiJobsAuthId = '';
   aiEnriching.clear();
   setCsrfToken('');
 }
@@ -494,6 +506,7 @@ async function loadAdminData() {
 
 function afterRouteEnter() {
   if (!state.auth) return;
+  ensureAiJobsStarted();
   if (state.route === 'settings') void loadSettingsData();
   else if (state.route === 'admin') void loadAdminData();
 }
@@ -508,6 +521,8 @@ function render(opts = {}) {
     window.scrollTo(0, 0);
     return;
   }
+  // 试衣页（含快速叠穿）直接可见「最近生成」；看到列表就清掉未读红点。
+  if (state.route === 'avatar' && !state.ui.screen) state.ui.aiDoneUnseen = 0;
   disposeAvatarView();
   const winY = window.scrollY;
   const oldScreen = document.querySelector('.screen');
@@ -563,7 +578,7 @@ function renderTabbar() {
   return `<nav class="tabbar" aria-label="主导航">${tabs
     .map(
       ([id, label, ic]) =>
-        `<a href="#/${id}" class="tab ${state.route === id ? 'is-active' : ''}">${icon(ic, 22)}<span>${label}</span></a>`,
+        `<a href="#/${id}" class="tab ${state.route === id ? 'is-active' : ''}">${icon(ic, 22)}<span>${label}</span>${id === 'avatar' && state.ui.aiDoneUnseen ? `<span class="tab-badge" aria-label="有新的 AI 生成结果">${state.ui.aiDoneUnseen > 9 ? '9+' : state.ui.aiDoneUnseen}</span>` : ''}</a>`,
     )
     .join('')}</nav>`;
 }
@@ -1912,8 +1927,9 @@ function renderAvatar() {
     </div>
     <button type="button" class="avatar-reset-all" data-action="avatar-reset-all" aria-label="重置整套试衣" title="重置整套">${icon('refresh', 19)}</button>
   </header>`;
+  const recent = renderRecentAiJobsHtml();
   if (!avatarReadyItems().length) {
-    return `${head}<div class="empty avatar-empty-state"><div class="empty-icon">${icon('hanger', 36)}</div><h3>还没有可以试穿的单品</h3><p>先到衣橱里添加带照片的衣服。</p><a class="btn btn-primary btn-lg" href="#/closet">${icon('hanger', 18)} 去衣橱添加</a></div>`;
+    return `${head}<div class="empty avatar-empty-state"><div class="empty-icon">${icon('hanger', 36)}</div><h3>还没有可以试穿的单品</h3><p>先到衣橱里添加带照片的衣服。</p><a class="btn btn-primary btn-lg" href="#/closet">${icon('hanger', 18)} 去衣橱添加</a></div>${recent}`;
   }
   const av = state.ui.avatar;
   const hasLayer = avatarHasLayer();
@@ -1922,11 +1938,13 @@ function renderAvatar() {
     return `${head}
       ${switchHtml}
       ${avatarAiHeroHtml()}
+      ${recent}
       ${avatarPickerHtml()}
       <p class="avatar-ai-foot">想要边选边拖位置？可切到“快速叠穿”看人台预览。真正出片请用上面的 AI 真人试衣。</p>`;
   }
   return `${head}
     ${switchHtml}
+    ${recent}
     <section class="avatar-card" aria-label="快速叠穿预览">
       <div class="avatar-stage" id="avatarDrop">
         <div id="avatarCanvas" class="avatar-mannequin" role="img" aria-label="风格化虚拟人台，穿着暖白色圆领短袖 T 恤和深色直筒长裤"></div>
@@ -2156,17 +2174,18 @@ function renderTryon() {
             ? `<div class="tryon-person"><img src="${esc(t.person)}" alt="你的人像"><label class="btn btn-outline btn-sm">换一张照片<input id="tryonPhoto" type="file" accept="image/*" hidden></label></div>`
             : `<label class="photo-empty tryon-upload">${icon('user', 30)}<span>点这里选一张你的全身照</span><input id="tryonPhoto" type="file" accept="image/*" hidden></label>`)
           : `<div class="tryon-model-preview"><img src="${esc(model.asset)}" alt="${esc(model.name)}"><div><b>${esc(model.name)}</b><p>${esc(model.note)} · ${esc(model.tagline)}</p><small>AI 虚拟模特，仅作穿搭参考</small></div></div>`}
+        ${t.error && !t.busy ? `<p class="tryon-error" role="alert">${esc(t.error)}</p>` : ''}
         ${t.result
           ? `<div class="tryon-result"><img src="${esc(t.result)}" alt="AI 真人上身图"></div>
              <div class="tryon-result-actions">
                ${t.renderKey ? `<button type="button" class="btn btn-primary btn-block" data-action="tryon-save" ${t.saving || t.savedId ? 'disabled' : ''}>${t.savedId ? '已存进图鉴' : '存进图鉴'}</button>` : ''}
                <button type="button" class="btn btn-outline btn-block" data-action="download-image">保存图片</button>
-               <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" data-force="1" ${t.busy ? 'disabled' : ''}>${t.busy ? 'AI 正在生成…' : '换一张'}</button>
+               <button type="button" class="btn btn-outline btn-block" data-action="tryon-run" data-force="1" ${t.busy ? 'disabled' : ''}>${t.busy ? '后台生成中…' : '换一张'}</button>
              </div>`
-          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? 'AI 正在生成，可能要几十秒…' : '生成真人上身图'}</button>`}
+          : `<button type="button" class="btn btn-primary btn-lg btn-block" data-action="tryon-run" ${t.busy || (own && !t.person) ? 'disabled' : ''}>${t.busy ? '已转到后台，正在生成…' : '生成真人上身图'}</button>`}
         ${own && t.result ? '<p class="tiny-note center tryon-identity-note">这张是按你的照片重绘的示意，人物可能和本人有差异。</p>' : ''}
-        ${t.busy ? '<p class="hint center">正在生成，别离开这个页面…</p>' : ''}
-        <p class="tryon-privacy">${own ? '你的照片只用于本次生成，不会保存在衣橱数据里；生成时会发送给 AI 模型服务。' : '虚拟模特由 AI 生成，仅作穿搭参考；同一套搭配同一个模特会复用缓存，不重复扣额度。'}</p>
+        ${t.busy ? '<p class="hint center tryon-bg-hint">已转到后台生成，可以离开这个页面；好了会在底部「试衣」提示。</p>' : ''}
+        <p class="tryon-privacy">${own ? '你的照片只用于本次生成，不会保存在衣橱数据或历史里；成图仅保留到本次刷新前，生成时会发送给 AI 模型服务。' : '虚拟模特由 AI 生成，仅作穿搭参考；有当前搭配时会自动挂成图鉴封面。同一套搭配同一个模特会复用缓存，不重复扣额度。'}</p>
         <p class="tiny-note center">${quotaText}</p>
       </div>
     </section>`;
@@ -2332,7 +2351,7 @@ function openTryon() {
   state.ui.tryon = {
     itemIds: [...r.itemIds], person: '', result: '', busy: false,
     modelId: state.ui.renderModel || DEFAULT_VIRTUAL_MODEL, useOwnPhoto: false,
-    renderKey: '', outfitId: r.savedId || '', savedId: '', saving: false,
+    renderKey: '', outfitId: r.savedId || '', savedId: '', saving: false, jobId: '', error: '',
   };
   state.ui.screen = 'tryon';
   render({ newScreen: true });
@@ -2357,7 +2376,7 @@ function openTryonFromAvatar() {
   state.ui.tryon = {
     itemIds: ids, person: '', result: '', busy: false,
     modelId: state.ui.renderModel || DEFAULT_VIRTUAL_MODEL, useOwnPhoto: false,
-    renderKey: '', outfitId: sameSet && r.savedId ? r.savedId : '', savedId: '', saving: false,
+    renderKey: '', outfitId: sameSet && r.savedId ? r.savedId : '', savedId: '', saving: false, jobId: '', error: '',
   };
   state.ui.screen = 'tryon';
   render({ newScreen: true });
@@ -2372,7 +2391,7 @@ function openTryonForOutfit(outfitId) {
     itemIds: [...o.itemIds], person: '', result: '', busy: false,
     modelId: o.renderModel || state.ui.renderModel || recommendedModelForProfile(state.meta.bodyProfile) || DEFAULT_VIRTUAL_MODEL,
     useOwnPhoto: false,
-    renderKey: '', outfitId: o.id, savedId: '', saving: false,
+    renderKey: '', outfitId: o.id, savedId: '', saving: false, jobId: '', error: '',
   };
   state.ui.screen = 'tryon';
   render({ newScreen: true });
@@ -2381,6 +2400,7 @@ function openTryonForOutfit(outfitId) {
 function setTryonModel(id) {
   const t = state.ui.tryon;
   if (!t) return;
+  if (t.busy) { toast('这张还在后台生成，等好了再换模特'); return; }
   if (id === 'own') {
     t.useOwnPhoto = true;
   } else {
@@ -2399,6 +2419,7 @@ function setTryonModel(id) {
 
 async function handleTryonPhoto(file) {
   if (!state.ui.tryon) return;
+  if (state.ui.tryon.busy) { toast('这张还在后台生成，等好了再换照片'); return; }
   toast('正在读照片…');
   const data = await shrinkImage(file, 1200, 0.85);
   if (!state.ui.tryon) return;
@@ -2496,45 +2517,663 @@ async function makeThumbDataUri(photo, maxDim = 240, quality = 0.72) {
   return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png');
 }
 
+/* ---------- AI 试穿后台任务（v0.10） ---------- */
+
+// 只在本地存任务元数据（id、单品、时间的；不存本人照片和成图），用来刷新后找回正在跑的任务。
+function readAiPending() {
+  try {
+    const raw = localStorage.getItem(AI_PENDING_KEY);
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? list.filter((x) => x && x.jobId && x.userId) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeAiPending(list) {
+  try { localStorage.setItem(AI_PENDING_KEY, JSON.stringify(list.slice(-40))); } catch {}
+}
+
+function rememberAiPending(entry) {
+  const list = readAiPending().filter((x) => x.jobId !== entry.jobId);
+  list.push(entry);
+  writeAiPending(list);
+}
+
+function forgetAiPending(jobId) {
+  const list = readAiPending();
+  const next = list.filter((x) => x.jobId !== jobId);
+  if (next.length !== list.length) writeAiPending(next);
+}
+
+function normalizeAiJob(job) {
+  if (!job || typeof job !== 'object' || !job.id) return null;
+  const status = job.status === 'done' || job.status === 'error' ? job.status : 'running';
+  return {
+    id: String(job.id),
+    status,
+    itemIds: Array.isArray(job.itemIds) ? job.itemIds.map(String) : [],
+    modelId: String(job.modelId || ''),
+    outfitId: String(job.outfitId || ''),
+    attachedOutfitId: String(job.attachedOutfitId || ''),
+    cached: !!job.cached,
+    error: String(job.error || job.message || ''),
+    statusCode: Number(job.statusCode) || 0,
+    createdAt: Number(job.createdAt) || 0,
+    updatedAt: Number(job.updatedAt) || 0,
+    renderKey: typeof job.renderKey === 'string' ? job.renderKey : '',
+    own: !!job.own,
+    local: !!job.local,
+    image: typeof job.image === 'string' && (job.own || job.local) ? job.image : '',
+  };
+}
+
+function upsertAiLocalJob(entry) {
+  const job = normalizeAiJob(entry);
+  if (!job) return;
+  const i = state.ui.aiLocalJobs.findIndex((x) => x.id === job.id);
+  if (i >= 0) state.ui.aiLocalJobs[i] = { ...state.ui.aiLocalJobs[i], ...job };
+  else state.ui.aiLocalJobs.push(job);
+  if (state.ui.aiLocalJobs.length > 30) state.ui.aiLocalJobs = state.ui.aiLocalJobs.slice(-30);
+}
+
+// 服务端历史（虚拟模特，跨刷新/设备）+ 本地任务（用我的照片、正在进行的任务）合并成最近 12 条。
+function recentAiJobs() {
+  const byId = new Map();
+  for (const raw of state.ui.aiServerJobs) {
+    const job = normalizeAiJob(raw);
+    if (job) byId.set(job.id, job);
+  }
+  for (const raw of state.ui.aiLocalJobs) {
+    const local = normalizeAiJob(raw);
+    if (!local) continue;
+    const server = byId.get(local.id);
+    if (!server) { byId.set(local.id, local); continue; }
+    const localFinal = local.status === 'done' || local.status === 'error';
+    const serverFinal = server.status === 'done' || server.status === 'error';
+    const pick = localFinal || !serverFinal ? { ...server, ...local } : { ...local, ...server };
+    for (const key of ['attachedOutfitId', 'renderKey', 'outfitId', 'modelId', 'error']) {
+      if (!pick[key] && server[key]) pick[key] = server[key];
+    }
+    pick.own = local.own || server.own;
+    pick.image = local.image || server.image;
+    pick.local = local.local || server.local;
+    byId.set(local.id, pick);
+  }
+  return [...byId.values()]
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0) || String(b.id).localeCompare(String(a.id)))
+    .slice(0, 12);
+}
+
+function releaseAiRecentBlob(jobId) {
+  const url = aiRecentBlobUrls.get(jobId);
+  if (!url) return;
+  try { URL.revokeObjectURL(url); } catch {}
+  aiRecentBlobUrls.delete(jobId);
+}
+
+// 用我的照片的结果只在当前页面内存里，不写服务端数据库，也不把 data URI 塞进 DOM。
+function aiRecentImageSrc(job) {
+  if (job.renderKey) return `/api/ai/renders/${encodeURIComponent(job.renderKey)}?v=${job.updatedAt || job.createdAt || 0}`;
+  if (!job.image) return '';
+  let url = aiRecentBlobUrls.get(job.id);
+  if (!url) {
+    try {
+      url = dataUriToBlobUrl(job.image);
+      aiRecentBlobUrls.set(job.id, url);
+    } catch {
+      return '';
+    }
+  }
+  return url;
+}
+
+function resetAiJobsUi({ userId = '', dropPending = false } = {}) {
+  aiJobRunners.clear();
+  for (const url of aiRecentBlobUrls.values()) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+  aiRecentBlobUrls.clear();
+  state.ui.aiServerJobs = [];
+  state.ui.aiLocalJobs = [];
+  state.ui.aiDoneUnseen = 0;
+  if (dropPending && userId) {
+    writeAiPending(readAiPending().filter((x) => x.userId !== userId));
+  }
+}
+
+function updateAiBadgeDom() {
+  const link = document.querySelector('.tabbar a[href="#/avatar"]');
+  if (!link) return;
+  let badge = link.querySelector('.tab-badge');
+  const n = state.ui.aiDoneUnseen || 0;
+  if (!n) {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement('span');
+    badge.className = 'tab-badge';
+    badge.setAttribute('aria-label', '有新的 AI 生成结果');
+    link.appendChild(badge);
+  }
+  badge.textContent = n > 9 ? '9+' : String(n);
+}
+
+async function refreshAiJobs({ renderIfChanged = true } = {}) {
+  if (!state.auth) return;
+  const uid = state.auth.id;
+  try {
+    const jobs = await listAiJobs();
+    if (!state.auth || state.auth.id !== uid) return;
+    const before = JSON.stringify(state.ui.aiServerJobs || []);
+    const next = jobs.map(normalizeAiJob).filter(Boolean).map((j) => ({ ...j, own: false, local: false }));
+    state.ui.aiServerJobs = next;
+    const changed = before !== JSON.stringify(next);
+    if (!changed) return;
+    if (renderIfChanged && state.route === 'avatar' && !state.ui.screen) render();
+    else updateAiBadgeDom();
+  } catch (err) {
+    // 旧版服务端或离线时不影响页面；正在跑的任务仍由本页的请求/轮询负责。
+    if (!(err instanceof ApiError) || err.status !== 404) console.warn('load ai jobs', err);
+  }
+}
+
+function refreshAiUiAfterChange({ inPlace = false } = {}) {
+  const visibleTryon = inPlace && state.ui.screen === 'tryon' && !state.ui.modal;
+  const visibleAvatar = state.route === 'avatar' && !state.ui.screen && !state.ui.modal;
+  if (visibleTryon || visibleAvatar) {
+    render();
+    return;
+  }
+  if (!state.ui.screen && !state.ui.modal && ['today', 'calendar', 'looks'].includes(state.route)) {
+    render({ resetScroll: false });
+    return;
+  }
+  updateAiBadgeDom();
+}
+
+function markAiResultAttached(outfitId, outfit = null) {
+  const r = state.ui.result;
+  if (!r || !outfitId) return;
+  if (r.autoSaveId !== outfitId && r.savedId !== outfitId) return;
+  r.savedId = outfitId;
+  if (outfit) {
+    if (outfit.renderKey) r.renderKey = outfit.renderKey;
+    if (outfit.renderModel) r.renderModel = outfit.renderModel;
+    r.renderAt = outfit.renderAt || Date.now();
+  }
+}
+
+function applyAttachedOutfit(outfit) {
+  if (!outfit || !outfit.id) return;
+  const i = state.outfits.findIndex((o) => o.id === outfit.id);
+  if (i >= 0) state.outfits[i] = outfit;
+  else state.outfits.unshift(outfit);
+  markAiResultAttached(outfit.id, outfit);
+  saveStateCache();
+}
+
+async function reloadAiAttachedOutfit(outfitId) {
+  if (!state.auth || !outfitId) return;
+  try {
+    const uid = state.auth.id;
+    const st = await getState();
+    if (!state.auth || state.auth.id !== uid || !st || st.__notModified) return;
+    useServerState(st, { version: st.version });
+    const outfit = state.outfits.find((o) => o.id === outfitId);
+    if (outfit) markAiResultAttached(outfitId, outfit);
+    if (state.route === 'avatar' || state.ui.screen === 'tryon') render();
+  } catch (err) {
+    console.warn('reload attached outfit', err);
+  }
+}
+
+function finishAiJob(runner, res) {
+  if (!runner || aiJobRunners.get(runner.jobId) !== runner) return;
+  aiJobRunners.delete(runner.jobId);
+  forgetAiPending(runner.jobId);
+  if (!state.auth || state.auth.id !== runner.userId) return;
+
+  const own = !!runner.own;
+  const renderKey = String(res?.renderKey || '');
+  const image = own ? String(res?.image || '') : '';
+  const outfit = res?.outfit && res.outfit.id ? res.outfit : null;
+  const attachedId = String(res?.attachedOutfitId || outfit?.id || '');
+  const now = Date.now();
+  const localJob = {
+    id: runner.jobId,
+    status: 'done',
+    itemIds: [...(runner.itemIds || [])],
+    modelId: String(res?.modelId || runner.modelId || ''),
+    outfitId: String(res?.outfitId || runner.outfitId || outfit?.id || ''),
+    attachedOutfitId: attachedId,
+    cached: !!res?.cached,
+    error: '',
+    statusCode: 0,
+    createdAt: runner.createdAt || now,
+    updatedAt: Number(res?.updatedAt) || now,
+    renderKey,
+    own,
+    local: own,
+    image,
+  };
+  upsertAiLocalJob(localJob);
+  if (res?.remaining != null) state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: res.remaining };
+
+  if (outfit) applyAttachedOutfit(outfit);
+  if (attachedId) markAiResultAttached(attachedId, outfit);
+  if (attachedId && !outfit) void reloadAiAttachedOutfit(attachedId);
+
+  const t = state.ui.tryon;
+  let inPlace = false;
+  if (t && t.jobId === runner.jobId) {
+    let nextResult = '';
+    if (renderKey) nextResult = `/api/ai/renders/${renderKey}?v=${now}`;
+    else if (image) nextResult = dataUriToBlobUrl(image);
+    else if (res?.image) nextResult = dataUriToBlobUrl(res.image);
+    releaseTryonResult(t);
+    t.result = nextResult;
+    t.renderKey = renderKey;
+    t.busy = false;
+    t.jobId = '';
+    t.error = '';
+    if (!own && (res?.modelId || runner.modelId)) t.modelId = res.modelId || runner.modelId;
+    if (attachedId) {
+      t.outfitId = attachedId;
+      t.savedId = attachedId;
+    }
+    inPlace = state.ui.tryon === t;
+  }
+
+  const avatarVisible = state.route === 'avatar' && !state.ui.screen;
+  if (!inPlace && !avatarVisible) {
+    state.ui.aiDoneUnseen = (state.ui.aiDoneUnseen || 0) + 1;
+    toast('AI 上身图好了，去「试衣」查看');
+  } else if (inPlace) {
+    toast(res?.cached ? '这套已经生成过，直接用了上次的上身图' : (attachedId ? '真人上身图好了，已挂到搭配封面' : '真人上身图好了'));
+  } else {
+    toast('AI 上身图好了');
+  }
+  refreshAiUiAfterChange({ inPlace });
+  void refreshAiJobs({ renderIfChanged: false });
+}
+
+function finishAiJobError(runner, err) {
+  if (!runner || aiJobRunners.get(runner.jobId) !== runner) return;
+  aiJobRunners.delete(runner.jobId);
+  forgetAiPending(runner.jobId);
+  if (!state.auth || state.auth.id !== runner.userId) return;
+
+  const status = err instanceof ApiError ? Number(err.status) || 0 : 0;
+  const raw = err instanceof ApiError && err.message ? err.message : 'AI 生成失败，稍后再试';
+  const network = status === 0 || status >= 500;
+  const message = network
+    ? '网络不太稳定，结果可能还在后台生成；稍后到「试衣」里的最近生成看看'
+    : raw;
+  const now = Date.now();
+  upsertAiLocalJob({
+    id: runner.jobId,
+    status: 'error',
+    itemIds: [...(runner.itemIds || [])],
+    modelId: runner.modelId || '',
+    outfitId: runner.outfitId || '',
+    attachedOutfitId: '',
+    cached: false,
+    error: message,
+    statusCode: status,
+    createdAt: runner.createdAt || now,
+    updatedAt: now,
+    renderKey: '',
+    own: !!runner.own,
+    local: true,
+    image: '',
+  });
+
+  const t = state.ui.tryon;
+  let inPlace = false;
+  if (t && t.jobId === runner.jobId) {
+    t.busy = false;
+    t.jobId = '';
+    t.error = message;
+    inPlace = state.ui.tryon === t;
+  }
+  const avatarVisible = state.route === 'avatar' && !state.ui.screen;
+  if (!inPlace && !avatarVisible) {
+    state.ui.aiDoneUnseen = (state.ui.aiDoneUnseen || 0) + 1;
+    toast('AI 生成没有成功，去「试衣」看看');
+  } else {
+    toast(`生成失败：${message}`);
+  }
+  refreshAiUiAfterChange({ inPlace });
+  void refreshAiJobs({ renderIfChanged: false });
+}
+
+function trackAiJob({ jobId, promise, own, itemIds, modelId, outfitId, t, createdAt }) {
+  const userId = state.auth?.id || '';
+  const runner = {
+    jobId,
+    userId,
+    t,
+    own: !!own,
+    itemIds: [...(itemIds || [])],
+    modelId: modelId || '',
+    outfitId: outfitId || '',
+    createdAt: createdAt || Date.now(),
+  };
+  aiJobRunners.set(jobId, runner);
+  rememberAiPending({
+    jobId,
+    userId,
+    own: runner.own,
+    itemIds: runner.itemIds,
+    modelId: runner.modelId,
+    outfitId: runner.outfitId,
+    createdAt: runner.createdAt,
+  });
+  upsertAiLocalJob({
+    id: jobId,
+    status: 'running',
+    itemIds: runner.itemIds,
+    modelId: runner.modelId,
+    outfitId: runner.outfitId,
+    attachedOutfitId: '',
+    cached: false,
+    error: '',
+    statusCode: 0,
+    createdAt: runner.createdAt,
+    updatedAt: runner.createdAt,
+    renderKey: '',
+    own: runner.own,
+    local: true,
+    image: '',
+  });
+  // 用户可能在图片转换期间已经离开试衣页；让试衣间的“最近生成”立刻出现进行中任务。
+  if (state.route === 'avatar' && !state.ui.screen && !state.ui.modal) render();
+  promise.then((outcome) => {
+    if (aiJobRunners.get(jobId) !== runner) return;
+    if (outcome?.ok) finishAiJob(runner, outcome.res || {});
+    else finishAiJobError(runner, outcome?.err || new ApiError(0, 'AI 生成失败'));
+  });
+}
+
+async function pollAiJobForRunner(runner) {
+  const started = Date.now();
+  let missingSince = 0;
+  while (aiJobRunners.get(runner.jobId) === runner) {
+    if (Date.now() - started > 6 * 60 * 1000) {
+      finishAiJobError(runner, new ApiError(504, '生成时间有点久，稍后到「试衣」里的最近生成看看'));
+      return;
+    }
+    await aiWait(1500);
+    if (aiJobRunners.get(runner.jobId) !== runner) return;
+    let job;
+    try {
+      job = await getAiJob(runner.jobId);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) {
+        if (!missingSince) missingSince = Date.now();
+        if (Date.now() - missingSince > 20000) {
+          finishAiJobError(runner, new ApiError(404, '找不到这次生成任务，可能服务刚重启过'));
+          return;
+        }
+        continue;
+      }
+      if (err instanceof ApiError && (err.status === 0 || err.status >= 500)) continue;
+      finishAiJobError(runner, err);
+      return;
+    }
+    if (aiJobRunners.get(runner.jobId) !== runner) return;
+    if (job.status === 'done') {
+      finishAiJob(runner, job);
+      return;
+    }
+    if (job.status === 'error') {
+      finishAiJobError(runner, new ApiError(job.statusCode || 502, job.message || job.error || 'AI 生成失败'));
+      return;
+    }
+  }
+}
+
+async function resumePendingAiJobs() {
+  const uid = state.auth?.id;
+  if (!uid) return;
+  const now = Date.now();
+  const pending = readAiPending().filter((p) => p.userId === uid && (p.createdAt || 0) > now - 24 * 3600 * 1000);
+  let added = false;
+  for (const p of pending) {
+    if (aiJobRunners.has(p.jobId)) continue;
+    const runner = {
+      jobId: p.jobId,
+      userId: uid,
+      t: null,
+      own: !!p.own,
+      itemIds: Array.isArray(p.itemIds) ? p.itemIds : [],
+      modelId: p.modelId || '',
+      outfitId: p.outfitId || '',
+      createdAt: p.createdAt || now,
+      resumed: true,
+    };
+    aiJobRunners.set(p.jobId, runner);
+    upsertAiLocalJob({
+      id: p.jobId,
+      status: 'running',
+      itemIds: runner.itemIds,
+      modelId: runner.modelId,
+      outfitId: runner.outfitId,
+      attachedOutfitId: '',
+      cached: false,
+      error: '',
+      statusCode: 0,
+      createdAt: runner.createdAt,
+      updatedAt: now,
+      renderKey: '',
+      own: runner.own,
+      local: true,
+      image: '',
+    });
+    added = true;
+    void pollAiJobForRunner(runner);
+  }
+  if (added) {
+    if (state.route === 'avatar' && !state.ui.screen) render();
+    else updateAiBadgeDom();
+  }
+}
+
+function ensureAiJobsStarted() {
+  if (!state.auth) return;
+  const uid = state.auth.id;
+  if (aiJobsAuthId === uid) return;
+  aiJobsAuthId = uid;
+  state.ui.aiServerJobs = [];
+  state.ui.aiLocalJobs = [];
+  state.ui.aiDoneUnseen = 0;
+  void resumePendingAiJobs().then(() => refreshAiJobs());
+}
+
+function openRecentAiJob(id) {
+  const job = recentAiJobs().find((x) => x.id === id);
+  if (!job) return;
+  if (job.status === 'running') {
+    toast('还在后台生成，好了会在「试衣」提示');
+    return;
+  }
+  if (job.status === 'error') {
+    toast(job.error || '这次生成失败了');
+    return;
+  }
+  if (!job.renderKey && !job.image) {
+    toast('这张图已经找不到了');
+    return;
+  }
+  releaseTryonResult(state.ui.tryon);
+  let result = '';
+  if (job.renderKey) {
+    result = `/api/ai/renders/${encodeURIComponent(job.renderKey)}?v=${job.updatedAt || Date.now()}`;
+  } else {
+    try { result = dataUriToBlobUrl(job.image); } catch { toast('这张图已经找不到了'); return; }
+  }
+  state.ui.tryon = {
+    itemIds: [...job.itemIds],
+    person: '',
+    result,
+    busy: false,
+    modelId: job.modelId || state.ui.renderModel || DEFAULT_VIRTUAL_MODEL,
+    useOwnPhoto: !!job.own || !job.modelId,
+    renderKey: job.renderKey || '',
+    outfitId: job.attachedOutfitId || job.outfitId || '',
+    savedId: job.attachedOutfitId || '',
+    saving: false,
+    jobId: '',
+    error: '',
+    fromHistory: true,
+  };
+  state.ui.result = null;
+  state.ui.screen = 'tryon';
+  render({ newScreen: true });
+}
+
+function aiJobItemNames(job) {
+  return itemsByIds(job.itemIds).map((it) => it.name).filter(Boolean).slice(0, 3).join('、') || '这套搭配';
+}
+
+function aiJobTime(job) {
+  const ts = job.updatedAt || job.createdAt;
+  if (!ts) return '';
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function renderRecentAiJobsHtml() {
+  const jobs = recentAiJobs();
+  const cards = jobs.map((job) => {
+    const names = aiJobItemNames(job);
+    const time = aiJobTime(job);
+    const image = job.status === 'done' ? aiRecentImageSrc(job) : '';
+    if (job.status === 'done' && image) {
+      const tags = [
+        job.attachedOutfitId ? '已挂到图鉴封面' : '',
+        job.own ? '仅本次，不归档' : '',
+        job.cached ? '命中缓存' : '',
+      ].filter(Boolean);
+      return `<button type="button" class="recent-ai-card" data-action="open-ai-job" data-id="${esc(job.id)}" aria-label="查看 ${esc(names)} 的 AI 上身图">
+        <span class="recent-ai-thumb"><img src="${esc(image)}" alt="" loading="lazy"></span>
+        <span class="recent-ai-body">
+          <span class="recent-ai-names">${esc(names)}</span>
+          <span class="recent-ai-meta">${esc(time)}${tags.length ? ` · ${esc(tags.join(' · '))}` : ''}</span>
+        </span>
+      </button>`;
+    }
+    if (job.status === 'running') {
+      return `<div class="recent-ai-card is-static is-running" role="status">
+        <span class="recent-ai-thumb recent-ai-thumb-state"><span class="recent-ai-spinner" aria-hidden="true"></span></span>
+        <span class="recent-ai-body">
+          <span class="recent-ai-names">${esc(names)}</span>
+          <span class="recent-ai-meta">后台生成中… ${esc(time)}</span>
+        </span>
+      </div>`;
+    }
+    return `<div class="recent-ai-card is-static is-error" role="status">
+      <span class="recent-ai-thumb recent-ai-thumb-state">${icon('image', 24)}</span>
+      <span class="recent-ai-body">
+        <span class="recent-ai-names">${esc(names)}</span>
+        <span class="recent-ai-meta">生成失败：${esc((job.error || '稍后再试').slice(0, 70))}</span>
+      </span>
+    </div>`;
+  }).join('');
+  return `<section class="recent-ai" aria-label="最近生成">
+    <div class="recent-ai-head">
+      <div>
+        <h2>最近生成</h2>
+        <p>生成转到后台，可以离开；虚拟模特会留在历史里，用我的照片只保留到刷新前。</p>
+      </div>
+      ${jobs.length ? `<span class="recent-ai-count">${jobs.length}</span>` : ''}
+    </div>
+    ${jobs.length ? `<div class="recent-ai-list">${cards}</div>` : '<p class="recent-ai-empty">还没有生成记录。选好单品生成真人上身图，好了会在这里和底部「试衣」提示。</p>'}
+  </section>`;
+}
+
 async function runTryon(force = false) {
   const t = state.ui.tryon;
   if (!t || t.busy) return;
   if (!aiAvailable()) { toast('AI 模型还没有配置'); t.busy = false; render(); return; }
   if (t.useOwnPhoto && !t.person) { toast('先上传一张你的全身照'); return; }
   if (!t.useOwnPhoto && !t.modelId) t.modelId = state.ui.renderModel || DEFAULT_VIRTUAL_MODEL;
+  const itemIds = [...t.itemIds];
+  const own = !!t.useOwnPhoto;
+  const modelId = own ? '' : (t.modelId || state.ui.renderModel || DEFAULT_VIRTUAL_MODEL);
+  // 在开始转换图片前就把搭配上下文拍下来：用户点完生成立刻离开时，
+  // state.ui.result 可能已被清掉，但任务仍应知道该给哪套搭配挂封面。
+  const resultSnapshot = state.ui.result;
+  const sameSet = !!resultSnapshot && Array.isArray(resultSnapshot.itemIds)
+    && [...resultSnapshot.itemIds].sort().join('|') === [...itemIds].sort().join('|');
+  let outfitId = t.outfitId || '';
+  if (!outfitId && sameSet && resultSnapshot.savedId) outfitId = resultSnapshot.savedId;
+  let autoSave = false;
+  let outfitDraft = null;
+  if (!own && modelId && !outfitId && sameSet && !resultSnapshot.savedId) {
+    if (!resultSnapshot.autoSaveId) resultSnapshot.autoSaveId = newId();
+    outfitDraft = {
+      id: resultSnapshot.autoSaveId,
+      itemIds: [...itemIds],
+      temp: resultSnapshot.temp ?? state.ui.temp ?? DEFAULT_TEMP,
+      scene: resultSnapshot.scene ?? state.ui.scene ?? '',
+      createdAt: Date.now(),
+      wornDates: [],
+      signature: resultSnapshot.signature || '',
+    };
+    autoSave = true;
+  }
   t.busy = true;
+  t.error = '';
   render();
   try {
     // 把这一套里的所有单品图都转换/带上，包括鞋子和配饰，避免试穿时漏掉鞋子。
     const garments = [];
-    for (const id of t.itemIds) {
+    for (const id of itemIds) {
       const it = state.items.find((x) => x.id === id);
       if (!it || !it.photo) continue;
       try { garments.push(await toRasterPicture(it.photo, { minSide: 384 })); } catch (e) { console.warn('skip garment', e); }
       if (garments.length >= 8) break;
     }
-    if (!garments.length) { toast('这套里没有可以试穿的单品照片'); t.busy = false; render(); return; }
-    const person = t.useOwnPhoto ? await toRasterPicture(t.person, { minSide: 384 }) : '';
-    const r = await aiTryon(person, t.itemIds, garments, {
-      modelId: t.useOwnPhoto ? '' : t.modelId,
+    if (!garments.length) {
+      toast('这套里没有可以试穿的单品照片');
+      t.busy = false;
+      if (state.ui.tryon === t && state.ui.screen === 'tryon') render();
+      return;
+    }
+    const person = own ? await toRasterPicture(t.person, { minSide: 384 }) : '';
+
+    const startedAt = Date.now();
+    const { jobId, promise } = startAiTryon(person, itemIds, garments, {
+      modelId,
       force: !!force,
+      outfitId,
+      autoSave,
+      outfitDraft,
     });
-    if (state.ui.tryon !== t) return;
-    state.ui.aiStatus = { ...(state.ui.aiStatus || {}), remaining: r.remaining };
-    // 虚拟模特走已有缓存短地址；只有“用我的照片”才需要把这一张临时图转成 blob 地址。
-    const nextResult = r.renderKey
-      ? `/api/ai/renders/${r.renderKey}?v=${Date.now()}`
-      : (r.image ? dataUriToBlobUrl(r.image) : '');
-    releaseTryonResult(t);
-    t.result = nextResult;
-    t.renderKey = r.renderKey || '';
-    t.savedId = '';
-    // 虚拟模特会返回 modelId；用户自己的照片没有 renderKey，不进入图鉴缓存。
-    if (!t.useOwnPhoto && r.modelId) t.modelId = r.modelId;
-    toast(r.cached ? '这套已经生成过，直接用了上次的上身图' : '真人上身图好了');
-  } finally {
+    t.jobId = jobId;
+    trackAiJob({
+      jobId,
+      promise,
+      own,
+      itemIds,
+      modelId,
+      outfitId,
+      t,
+      createdAt: startedAt,
+    });
+    // 提交后立刻返回：后续结果由 trackAiJob 在后台处理，用户可切去别的页面。
+    if (state.ui.tryon === t && state.ui.screen === 'tryon') render();
+  } catch (err) {
+    console.warn('tryon submit', err);
+    const message = err instanceof ApiError ? err.message : '生成前准备图片失败了，再试一次？';
+    toast(message);
     t.busy = false;
-    if (state.ui.screen === 'tryon') render();
+    t.jobId = '';
+    t.error = message;
+    if (state.ui.tryon === t && state.ui.screen === 'tryon') render();
   }
 }
 
@@ -2823,7 +3462,7 @@ function renderMe() {
     </section>
 
     <section class="card me-card about">
-      <p class="about-title">一身 <span>v0.9</span></p>
+      <p class="about-title">一身 <span>v0.10</span></p>
       <p class="hint">按温度、厚薄、场合从你的衣橱里挑一套；可以批量录入、生成真人上身图，也可以把图鉴套装排进穿搭日历。没有配置 AI 时，手动填类别和厚薄也能正常用。<br><br>照片和数据保存在你的账号里，换手机登录同一个账号也能看到；别的账号看不到你的衣橱。身材档案完全可选、不做评分，也可以随时清除。记得保管好密码，偶尔「导出备份」。</p>
     </section>
 
@@ -3025,6 +3664,14 @@ window.addEventListener('hashchange', () => {
   state.ui.aiBusy = '';
   render({ resetScroll: true });
   if (state.auth) afterRouteEnter();
+});
+
+// 切回页面时补一次服务端任务列表；刷新/断网后还没找回的任务也在这里继续等。
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !state.auth) return;
+  ensureAiJobsStarted();
+  void refreshAiJobs();
+  void resumePendingAiJobs();
 });
 
 async function handleAction(action, el) {
@@ -3296,6 +3943,9 @@ async function handleAction(action, el) {
       break;
     case 'open-tryon-avatar':
       openTryonFromAvatar();
+      break;
+    case 'open-ai-job':
+      openRecentAiJob(el.dataset.id || '');
       break;
     case 'tryon-model':
       setTryonModel(el.dataset.model || '');
@@ -3745,8 +4395,10 @@ async function saveResult() {
   if (r.saving) return null; // 防连点：同一套搭配只能保存一次
   r.saving = true;
   try {
+    // 这次结果可能正由后台任务自动存进图鉴；用同一个 id，手动保存和自动保存不会各建一套。
+    const id = r.autoSaveId || newId();
     const outfit = {
-      id: newId(),
+      id,
       itemIds: [...r.itemIds],
       temp: r.temp,
       scene: r.scene,
@@ -4056,6 +4708,8 @@ function clearAllData() {
       state.ui.edit = null;
       state.ui.outfitView = null;
       state.ui.swap = null;
+      resetAiJobsUi({ userId: state.auth?.id || '', dropPending: true });
+      aiJobsAuthId = state.auth?.id || '';
       if (location.hash.startsWith('#/looks/')) history.replaceState(null, '', '#/looks');
       toast('清空了');
       return true;
@@ -4091,6 +4745,7 @@ async function refreshSession() {
     }
     setCsrfToken(me.csrfToken);
     state.auth = me.user;
+    ensureAiJobsStarted();
     const wasOffline = state.ui.offline;
     const res = await loadAccountState({ version, silent: true });
     state.ui.offline = false;

@@ -1,6 +1,6 @@
 {
   "name": "yishen-wardrobe",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "description": "一身 · 账号版电子衣橱 PWA",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node tests/logic.test.mjs && node tests/overlay-layout.test.mjs && node tests/assets.test.mjs && node tests/security.test.mjs",
+    "test": "node tests/logic.test.mjs && node tests/overlay-layout.test.mjs && node tests/assets.test.mjs && node tests/security.test.mjs && node tests/media.test.mjs && node tests/ai-jobs.test.mjs",
     "test:api": "node tests/security.test.mjs",
     "smoke": "node tests/smoke.mjs"
   }
