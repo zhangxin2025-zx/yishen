@@ -45,6 +45,8 @@ const state = {
     authMode: 'login',
     authBusy: false,
     authLoginEmail: '',
+    // 登录/注册/重置报错后保留已填的昵称、恢复码和密码；只放在内存里，不写 localStorage。
+    authDraft: { name: '', code: '', password: '', confirm: '' },
     authError: '',
     authNotice: '',
     bootError: '',
@@ -225,6 +227,54 @@ function restoreModalFocus() {
   const sel = `[data-action="${escAttr(saved.action)}"]${saved.id ? `[data-id="${escAttr(saved.id)}"]` : ''}${saved.cat ? `[data-cat="${escAttr(saved.cat)}"]` : ''}`;
   const el = document.querySelector(sel);
   if (el instanceof HTMLElement && !el.disabled) el.focus({ preventScroll: true });
+}
+
+/* ---------- 全屏 .screen 的焦点管理（与弹层一致：移入、Tab 循环、Esc 退出） ---------- */
+
+function screenFocusables(box) {
+  if (!box) return [];
+  const sel = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+  return [...box.querySelectorAll(sel)].filter((el) => !el.hidden && el.getAttribute('aria-hidden') !== 'true' && el.getClientRects().length > 0);
+}
+
+function rememberScreenFocus() {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLElement) || !el.closest || !el.closest('.screen')) return null;
+  return {
+    id: el.id || '',
+    action: el.dataset?.action || '',
+    dataId: el.dataset?.id || '',
+    cat: el.dataset?.cat || '',
+  };
+}
+
+function restoreScreenFocus(snap) {
+  if (!snap) return false;
+  const escAttr = (v) => String(v).replace(/["\\]/g, '\\$&');
+  let el = snap.id ? document.getElementById(snap.id) : null;
+  if (!el && snap.action) {
+    el = document.querySelector(`.screen [data-action="${escAttr(snap.action)}"]${snap.dataId ? `[data-id="${escAttr(snap.dataId)}"]` : ''}${snap.cat ? `[data-cat="${escAttr(snap.cat)}"]` : ''}`);
+  }
+  if (el instanceof HTMLElement && !el.disabled && el.getClientRects().length > 0) {
+    el.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
+}
+
+function focusScreenFirst() {
+  requestAnimationFrame(() => {
+    if (state.ui.modal) return;
+    const scr = document.querySelector('.screen');
+    if (!scr) return;
+    if (scr.contains(document.activeElement)) return;
+    const first = screenFocusables(scr)[0];
+    if (first) first.focus({ preventScroll: true });
+    else {
+      if (!scr.hasAttribute('tabindex')) scr.setAttribute('tabindex', '-1');
+      scr.focus({ preventScroll: true });
+    }
+  });
 }
 
 function focusModal() {
@@ -436,6 +486,7 @@ function dropAuth() {
   state.ui.authBusy = false;
   state.ui.authError = '';
   state.ui.authMode = 'login';
+  state.ui.authDraft = { name: '', code: '', password: '', confirm: '' };
   state.ui.authNotice = '';
   state.ui.recovery = null;
   state.ui.recoveryCode = '';
@@ -485,6 +536,9 @@ async function submitAuth() {
   const code = (document.getElementById('authRecoveryCode')?.value || '').trim();
   const again = document.getElementById('authPassword2')?.value || '';
   const name = (document.getElementById('authName')?.value || '').trim();
+  // 先把输入框里的值收进内存草稿：校验/接口失败后 render() 会重建表单，
+  // 没有草稿的话密码、恢复码、确认密码和昵称都会被清空。草稿不落 localStorage。
+  state.ui.authDraft = { name, code, password, confirm: again };
   state.ui.authLoginEmail = email;
   state.ui.authNotice = '';
   if (!email || !password || (reset && !code)) {
@@ -507,6 +561,7 @@ async function submitAuth() {
       state.ui.authBusy = false;
       state.ui.authMode = 'login';
       state.ui.authLoginEmail = email;
+      state.ui.authDraft = { name: '', code: '', password: '', confirm: '' };
       state.ui.authNotice = '密码已重置，请用新密码登录。原恢复码已使用，登录后请到「设置 → 账号恢复码」重新生成。';
       state.ui.authError = '';
       render({ resetScroll: true });
@@ -521,6 +576,7 @@ async function submitAuth() {
     state.ui.authBusy = false;
     state.ui.authMode = 'login';
     state.ui.authLoginEmail = '';
+    state.ui.authDraft = { name: '', code: '', password: '', confirm: '' };
     await loadAccountState();
     state.ui.settingsLoaded = false;
     state.route = routeFromHash();
@@ -601,6 +657,7 @@ function render(opts = {}) {
   const winY = window.scrollY;
   const oldScreen = document.querySelector('.screen');
   const oldScreenTop = oldScreen ? oldScreen.scrollTop : 0;
+  const focusSnapshot = rememberScreenFocus();
 
   const hasModal = !!state.ui.modal;
   document.documentElement.classList.toggle('locked', !!(state.ui.screen || hasModal));
@@ -632,11 +689,27 @@ function render(opts = {}) {
   const netBanner = state.ui.offline
     ? `<div class="net-banner" role="status"><span>${state.ui.syncing ? '正在重新连接…' : '网络较慢，当前显示上次同步的数据'}</span><button type="button" class="net-retry" data-action="retry-sync" ${state.ui.syncing ? 'disabled' : ''}>${state.ui.syncing ? '稍等' : '重试'}</button></div>`
     : '';
-  app.innerHTML = `<main class="page">${updateBannerHtml()}${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}${hasModal ? renderModal() : ''}`;
+  // 衣橱页有悬浮「添加单品」按钮，给 main 留出底部安全空间（样式见 .page.has-fab）。
+  app.innerHTML = `<main class="page${state.route === 'closet' ? ' has-fab' : ''}">${updateBannerHtml()}${netBanner}${html}</main>${state.ui.screen ? '' : renderTabbar()}${screenHtml}${hasModal ? renderModal() : ''}`;
 
   window.scrollTo(0, opts.resetScroll ? 0 : winY);
   const newScreen = document.querySelector('.screen');
   if (newScreen) newScreen.scrollTop = opts.newScreen ? 0 : oldScreenTop;
+  // 全屏 .screen 打开时，背景页面（main / tabbar）不可交互、对读屏隐藏；
+  // 弹层盖在 .screen 上时，.screen 也一并让位给弹层。
+  const modalEl = app.querySelector('.modal');
+  if (newScreen || hasModal) {
+    for (const el of [app.querySelector('main.page'), app.querySelector('.tabbar')]) {
+      if (!el) continue;
+      el.inert = true;
+      el.setAttribute('aria-hidden', 'true');
+    }
+  }
+  if (newScreen && modalEl) {
+    newScreen.inert = true;
+    newScreen.setAttribute('aria-hidden', 'true');
+  }
+  if (newScreen && !hasModal && !restoreScreenFocus(focusSnapshot)) focusScreenFirst();
   if (state.route === 'avatar') void mountAvatarView();
 }
 
@@ -693,22 +766,22 @@ function renderAuth() {
         ${state.ui.authNotice ? `<p class="form-notice" role="status">${esc(state.ui.authNotice)}</p>` : ''}
         <form id="authForm" class="auth-form" novalidate>
           ${mode === 'register'
-            ? `<label class="field-label">昵称（可选）<input id="authName" class="text-input" maxlength="30" autocomplete="nickname" placeholder="怎么称呼你"></label>`
+            ? `<label class="field-label">昵称（可选）<input id="authName" class="text-input" maxlength="30" autocomplete="nickname" placeholder="怎么称呼你" value="${esc(state.ui.authDraft?.name || '')}"></label>`
             : ''}
           <label class="field-label">邮箱
             <input id="authEmail" class="text-input" type="email" inputmode="email" autocomplete="email" value="${esc(state.ui.authLoginEmail)}" placeholder="you@example.com">
           </label>
           ${reset
             ? `<label class="field-label">恢复码
-                <input id="authRecoveryCode" class="text-input recovery-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX">
+                <input id="authRecoveryCode" class="text-input recovery-input" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX" value="${esc(state.ui.authDraft?.code || '')}">
               </label>`
             : ''}
           <label class="field-label">${reset ? '新密码' : '密码'}
-            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" placeholder="${mode === 'login' ? '输入密码' : '至少 8 位，含字母和数字'}">
+            <input id="authPassword" class="text-input" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" placeholder="${mode === 'login' ? '输入密码' : '至少 8 位，含字母和数字'}" value="${esc(state.ui.authDraft?.password || '')}">
           </label>
           ${reset
             ? `<label class="field-label">再输一次新密码
-                <input id="authPassword2" class="text-input" type="password" autocomplete="new-password" placeholder="确认新密码">
+                <input id="authPassword2" class="text-input" type="password" autocomplete="new-password" placeholder="确认新密码" value="${esc(state.ui.authDraft?.confirm || '')}">
               </label>`
             : ''}
           ${state.ui.authError ? `<p class="form-error" role="alert">${esc(state.ui.authError)}</p>` : ''}
@@ -937,6 +1010,7 @@ function renderAdmin() {
   const aiNewUserLimitText = aiNewUserLimit > 0
     ? `新注册 24 小时内最多 ${aiNewUserLimit} 次`
     : '新注册 24 小时内默认不单独限制（仍受全站总量约束）';
+  const isSuperAdmin = Boolean(state.auth.isSuper);
   return `
     <header class="page-head">
       <p class="kicker">ADMIN</p>
@@ -951,17 +1025,18 @@ function renderAdmin() {
     </div>
     <section class="card me-card">
       <div class="card-top"><span class="kicker">${icon('sparkle', 15)} 官方模型</span><span class="hint">Key …${esc(ai.keyHint || '无')}</span></div>
+      ${isSuperAdmin ? '' : '<p class="hint">官方模型设置只有超级管理员可以修改；这里展示当前配置和用量，输入框已锁定。</p>'}
       <details class="ai-config">
         <summary>官方模型设置（所有用户共用）</summary>
-        <label class="field-label">Base URL（百炼 workspace / Token Plan 根地址、完整的 .../compatible-mode/v1；也支持 OpenAI 兼容 .../v1）<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}"></label>
-        <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key"></label>
-        <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}"></label>
-        <label class="field-label">抠图 / 上身模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}"></label>
-        <label class="field-label">全站每日总次数<input id="adminAiLimit" class="text-input" type="number" min="1" max="500" value="${aiDailyLimit}"></label>
-        <button type="button" class="btn btn-outline btn-block" data-action="save-official-ai">保存官方模型</button>
+        <label class="field-label">Base URL（百炼 workspace / Token Plan 根地址、完整的 .../compatible-mode/v1；也支持 OpenAI 兼容 .../v1）<input id="adminAiBaseUrl" class="text-input" value="${esc(ai.baseUrl || '')}" ${isSuperAdmin ? '' : 'disabled'}></label>
+        <label class="field-label">API Key<input id="adminAiKey" class="text-input" type="password" autocomplete="off" placeholder="留空表示保持原来的 Key" ${isSuperAdmin ? '' : 'disabled'}></label>
+        <label class="field-label">识别模型<input id="adminAiVision" class="text-input" value="${esc(ai.visionModel || '')}" ${isSuperAdmin ? '' : 'disabled'}></label>
+        <label class="field-label">抠图 / 上身模型<input id="adminAiImage" class="text-input" value="${esc(ai.imageModel || '')}" ${isSuperAdmin ? '' : 'disabled'}></label>
+        <label class="field-label">全站每日总次数<input id="adminAiLimit" class="text-input" type="number" min="1" max="500" value="${aiDailyLimit}" ${isSuperAdmin ? '' : 'disabled'}></label>
+        <button type="button" class="btn btn-outline btn-block" data-action="save-official-ai" ${isSuperAdmin ? '' : 'disabled'}>保存官方模型</button>
       </details>
       <p class="hint admin-ai-usage">全站今日已用 <b>${aiGlobalUsed}</b> / ${aiDailyLimit} 次。</p>
-      <p class="hint">全站每日总次数（全站每日共 ${aiDailyLimit} 次）；${aiUserLimitText}；${aiNewUserLimitText}。管理员不单独收紧，但仍计入全站总量。只有管理员能改。</p>
+      <p class="hint">全站每日总次数（全站每日共 ${aiDailyLimit} 次）；${aiUserLimitText}；${aiNewUserLimitText}。管理员不单独收紧，但仍计入全站总量。只有超级管理员能改。</p>
     </section>
     <section class="card me-card">
       <div class="card-top"><span class="kicker">${icon('users', 15)} 用户</span><a class="link-btn" href="#/settings">设置</a></div>
@@ -970,7 +1045,7 @@ function renderAdmin() {
           <b>${esc(u.email)}</b>${u.isSuper ? '<span class="mini-badge">超级管理员</span>' : u.role === 'admin' ? '<span class="mini-badge">管理员</span>' : ''}${u.disabled ? '<span class="mini-badge is-warn">已停用</span>' : ''}
           <span class="hint">${esc(u.name)} · ${u.itemCount} 件 · ${u.outfitCount} 套 · ${shortDate(u.createdAt)} 加入${u.lastLoginAt ? ` · 最近登录 ${timeAgo(u.lastLoginAt)}` : ''}</span>
         </div>
-        ${u.id === state.auth.id ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-action="admin-toggle-user" data-id="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? '恢复' : '停用'}</button>`}
+        ${u.id === state.auth.id || (u.role === 'admin' && (!isSuperAdmin || u.isSuper)) ? '' : `<button type="button" class="btn btn-ghost btn-sm" data-action="admin-toggle-user" data-id="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? '恢复' : '停用'}</button>`}
       </div>`).join('')}
     </section>
     <section class="card me-card">
@@ -1093,9 +1168,12 @@ function updateRequirementMentions() {
   box.hidden = false;
   if (!list.length) {
     box.innerHTML = '<p class="req-mention-empty">没有匹配的单品，可以直接写名称或编号。</p>';
+    box.scrollIntoView?.({ block: 'nearest' });
     return;
   }
   box.innerHTML = `<span class="req-mention-tip">选一件写进要求</span>${list.map((it) => `<button type="button" class="req-mention-item" data-action="req-mention" data-id="${esc(it.id)}"><span class="req-mention-code">No.${esc(it.code)}</span><span class="req-mention-name">${esc(it.name || CAT_LABEL[it.category] || '单品')}</span></button>`).join('')}`;
+  // @ 联想出现在输入框下方，可能落在首屏外；把候选滚进视口（320/390 小屏也能直接点）。
+  box.scrollIntoView?.({ block: 'nearest' });
 }
 
 function openRequirementMentions() {
@@ -1493,6 +1571,12 @@ function aiTryonQuotaText(ai) {
   return `今天还能用 ${ai?.remaining ?? '—'} 次${limitText ? `（${limitText}）` : ''}`;
 }
 
+// 自配 Key：没有官方每日次数，不要显示「还剩 0 次 / 上限 0 次」。
+function aiOwnKeyQuotaText(ai) {
+  if (ai && ai.official === false && ai.ownConfigured) return '使用自己的模型，不占官方额度';
+  return '';
+}
+
 // 名称里已经带颜色时，不再把颜色拼一遍（避免「米色米色单排三扣羊毛大衣」）。
 function taobaoSearchQuery(e) {
   const name = String(e?.name || '').trim();
@@ -1648,6 +1732,7 @@ function renderBatch() {
   const b = state.ui.batch;
   if (!b) return '';
   const ai = aiAvailable();
+  const ownKeyText = aiOwnKeyQuotaText(state.ui.aiStatus);
   const entries = b.entries;
   const done = entries.filter((e) => e.status === 'done').length;
   const remaining = entries.length - done;
@@ -1662,7 +1747,7 @@ function renderBatch() {
       </header>
       <div class="screen-body">
         <p class="hint">一次最多 9 张，每张照片当作一件单品。${ai ? 'AI 会逐张识别并抠图，失败的那张可以单独重试。' : '当前没有配置 AI：给每张选好类别和厚薄，再一起放进衣橱。'}</p>
-        ${ai ? `<p class="batch-quota">${icon('sparkle', 14)} 识别和抠图会消耗今日额度${state.ui.aiStatus?.remaining != null ? `，还剩 ${state.ui.aiStatus.remaining} 次` : ''}${aiLimitPhrase(state.ui.aiStatus) ? `（${aiLimitPhrase(state.ui.aiStatus)}）` : ''}${state.ui.aiStatus?.tokenPlan ? '（应用内上限，套餐用量以百炼控制台为准）' : ''}。</p>` : ''}
+        ${ai ? `<p class="batch-quota">${icon('sparkle', 14)} ${ownKeyText ? `识别和抠图${ownKeyText}。` : `识别和抠图会消耗今日额度${state.ui.aiStatus?.remaining != null ? `，还剩 ${state.ui.aiStatus.remaining} 次` : ''}${aiLimitPhrase(state.ui.aiStatus) ? `（${aiLimitPhrase(state.ui.aiStatus)}）` : ''}${state.ui.aiStatus?.tokenPlan ? '（应用内上限，套餐用量以百炼控制台为准）' : ''}。`}</p>` : ''}
         ${!entries.length
           ? `<label class="photo-empty batch-upload">${icon('image', 30)}<span>选 1–9 张衣物照片</span><small>可以一次多选，之后还能再加</small><input id="batchPhotos" type="file" accept="image/*" multiple hidden></label>`
           : `<div class="batch-list">${entries.map((e, i) => renderBatchEntry(e, i, ai, b)).join('')}</div>`}
@@ -2176,13 +2261,12 @@ function renderAvatar() {
     return `${head}
       ${switchHtml}
       ${avatarAiHeroHtml()}
-      ${recent}
       ${avatarPickerHtml()}
+      ${recent}
       <p class="avatar-ai-foot">想要边选边拖位置？可切到“快速叠穿”看人台预览。真正出片请用上面的 AI 上身。</p>`;
   }
   return `${head}
     ${switchHtml}
-    ${recent}
     <section class="avatar-card" aria-label="快速叠穿预览">
       <div class="avatar-stage" id="avatarDrop">
         <div id="avatarCanvas" class="avatar-mannequin" role="img" aria-label="风格化虚拟人台，穿着暖白色圆领短袖 T 恤和深色直筒长裤"></div>
@@ -2193,7 +2277,8 @@ function renderAvatar() {
       <p class="avatar-hint" id="avatarHint" ${hasLayer ? '' : 'hidden'}>拖动衣服微调 · 双击回正</p>
       <div id="avatarAiRow">${avatarAiRowHtml()}</div>
     </section>
-    ${avatarPickerHtml()}`;
+    ${avatarPickerHtml()}
+    ${recent}`;
 }
 
 function disposeAvatarView() {
@@ -2830,11 +2915,23 @@ function recentAiJobs() {
     if (!local) continue;
     const server = byId.get(local.id);
     if (!server) { byId.set(local.id, local); continue; }
-    const localFinal = local.status === 'done' || local.status === 'error';
-    const serverFinal = server.status === 'done' || server.status === 'error';
-    const pick = localFinal || !serverFinal ? { ...server, ...local } : { ...local, ...server };
-    for (const key of ['attachedOutfitId', 'renderKey', 'outfitId', 'modelId', 'error']) {
+    // 合并优先级：done > error > 本地未知（running）。本地先记了 error（例如传输中断），
+    // 之后服务端已经 done 时必须以 done 为准，不能被本地 error 永久压住。
+    let pick;
+    if (server.status === 'done') pick = { ...local, ...server };
+    else if (local.status === 'done') pick = { ...server, ...local };
+    else if (server.status === 'error') pick = { ...local, ...server };
+    else if (local.status === 'error') pick = { ...server, ...local };
+    else pick = { ...local, ...server };
+    for (const key of ['attachedOutfitId', 'renderKey', 'outfitId', 'modelId']) {
       if (!pick[key] && server[key]) pick[key] = server[key];
+    }
+    if (pick.status === 'error') {
+      if (!pick.error && server.error) pick.error = server.error;
+      if (!pick.statusCode && server.statusCode) pick.statusCode = server.statusCode;
+    } else if (pick.status === 'done') {
+      pick.error = '';
+      pick.statusCode = 0;
     }
     pick.own = local.own || server.own;
     pick.image = local.image || server.image;
@@ -3052,7 +3149,9 @@ function finishAiJobError(runner, err) {
 
   const status = err instanceof ApiError ? Number(err.status) || 0 : 0;
   const raw = err instanceof ApiError && err.message ? err.message : 'AI 生成失败，稍后再试';
-  const network = status === 0 || status >= 500;
+  // 只有连不上/超时这类传输失败（status 0）才提示“可能还在后台生成”。
+  // 服务端明确返回 500/502/503 是终态错误，应原样展示服务端文案。
+  const network = status === 0;
   const message = network
     ? '网络不太稳定，结果可能还在后台生成；稍后到「试衣」里的最近生成看看'
     : raw;
@@ -3279,6 +3378,46 @@ function openRecentAiJob(id) {
   render({ newScreen: true });
 }
 
+// 失败卡片重试：把上次的单品和模特带回试衣页，由用户确认后再点「生成 AI 上身图」。
+// 用我的照片的任务不保存人物照片，无法完整恢复时明确提示，不静默失败。
+function retryRecentAiJob(id) {
+  const job = recentAiJobs().find((x) => x.id === id);
+  if (!job) return;
+  if (job.status !== 'error') { openRecentAiJob(id); return; }
+  if (!aiAvailable()) { toast('AI 模型还没有配置'); return; }
+  const itemIds = Array.isArray(job.itemIds) ? job.itemIds : [];
+  const known = new Set(state.items.map((it) => it.id));
+  if (!itemIds.length || itemIds.some((x) => !known.has(x))) {
+    toast('这次任务没有留下可用的单品，回试衣间重新选一套吧');
+    return;
+  }
+  const own = !!job.own && !job.modelId;
+  const modelId = job.modelId || '';
+  if (!own && !VIRTUAL_MODELS.some((m) => m.id === modelId)) {
+    toast('这次任务没有记录可用的模特，回试衣间重新选一个吧');
+    return;
+  }
+  releaseTryonResult(state.ui.tryon);
+  state.ui.tryon = {
+    itemIds: [...itemIds],
+    person: '',
+    result: '',
+    busy: false,
+    modelId: own ? '' : modelId,
+    useOwnPhoto: own,
+    renderKey: '',
+    outfitId: job.outfitId && state.outfits.some((o) => o.id === job.outfitId) ? job.outfitId : '',
+    savedId: '',
+    saving: false,
+    jobId: '',
+    error: '',
+    retryOf: job.id,
+  };
+  state.ui.screen = 'tryon';
+  render({ newScreen: true });
+  toast(own ? '已带入上次的单品，重新选择照片后再生成' : '已带入上次的单品和模特，点「生成 AI 上身图」重试');
+}
+
 function aiJobItemNames(job) {
   return itemsByIds(job.itemIds).map((it) => it.name).filter(Boolean).slice(0, 3).join('、') || '这套搭配';
 }
@@ -3302,7 +3441,7 @@ function renderRecentAiJobsHtml() {
         job.own ? '仅本次，不归档' : '',
         job.cached ? '命中缓存' : '',
       ].filter(Boolean);
-      return `<button type="button" class="recent-ai-card" data-action="open-ai-job" data-id="${esc(job.id)}" aria-label="查看 ${esc(names)} 的 AI 上身图">
+      return `<button type="button" class="recent-ai-card" data-action="open-ai-job" data-id="${esc(job.id)}">
         <span class="recent-ai-thumb"><img src="${esc(image)}" alt="" loading="lazy"></span>
         <span class="recent-ai-body">
           <span class="recent-ai-names">${esc(names)}</span>
@@ -3319,13 +3458,14 @@ function renderRecentAiJobsHtml() {
         </span>
       </div>`;
     }
-    return `<div class="recent-ai-card is-static is-error" role="status">
+    const errTags = [job.own ? '仅本次，不归档' : ''].filter(Boolean);
+    return `<button type="button" class="recent-ai-card is-error" data-action="retry-ai-job" data-id="${esc(job.id)}">
       <span class="recent-ai-thumb recent-ai-thumb-state">${icon('image', 24)}</span>
       <span class="recent-ai-body">
         <span class="recent-ai-names">${esc(names)}</span>
-        <span class="recent-ai-meta">生成失败：${esc((job.error || '稍后再试').slice(0, 70))}</span>
+        <span class="recent-ai-meta">生成失败：${esc((job.error || '稍后再试').slice(0, 70))}${errTags.length ? ` · ${esc(errTags.join(' · '))}` : ''} · 点一下重试</span>
       </span>
-    </div>`;
+    </button>`;
   }).join('');
   return `<section class="recent-ai" aria-label="最近生成">
     <div class="recent-ai-head">
@@ -3850,28 +3990,57 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (!state.ui.modal) return;
-  if (e.key === 'Escape') {
-    e.preventDefault();
-    if (!state.ui.modal.busy) closeModal();
+  if (state.ui.modal) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (!state.ui.modal.busy) closeModal();
+      return;
+    }
+    if (e.key === 'Enter' && e.target?.id === 'modalPassword') {
+      e.preventDefault();
+      void confirmModal();
+      return;
+    }
+    if (e.key !== 'Tab') return;
+    const box = document.querySelector('.modal');
+    if (!box) return;
+    const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled])')];
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
     return;
   }
-  if (e.key === 'Enter' && e.target?.id === 'modalPassword') {
+  // 全屏 .screen 复用弹层的键盘约定：Esc 关闭，Tab / Shift+Tab 在屏内循环。
+  if (!state.ui.screen) return;
+  if (e.key === 'Escape') {
     e.preventDefault();
-    void confirmModal();
+    closeScreen();
     return;
   }
   if (e.key !== 'Tab') return;
-  const box = document.querySelector('.modal');
-  if (!box) return;
-  const focusable = [...box.querySelectorAll('button:not([disabled]), input:not([disabled])')];
+  const screenEl = document.querySelector('.screen');
+  if (!screenEl) return;
+  const focusable = screenFocusables(screenEl);
   if (!focusable.length) return;
   const first = focusable[0];
   const last = focusable[focusable.length - 1];
-  if (e.shiftKey && document.activeElement === first) {
+  const active = document.activeElement;
+  if (!screenEl.contains(active)) {
+    e.preventDefault();
+    first.focus();
+    return;
+  }
+  if (e.shiftKey && active === first) {
     e.preventDefault();
     last.focus();
-  } else if (!e.shiftKey && document.activeElement === last) {
+  } else if (!e.shiftKey && active === last) {
     e.preventDefault();
     first.focus();
   }
@@ -3940,6 +4109,8 @@ async function handleAction(action, el) {
       const emailEl = document.getElementById('authEmail');
       if (emailEl) state.ui.authLoginEmail = emailEl.value.trim();
       state.ui.authMode = ['register', 'reset'].includes(el.dataset.mode) ? el.dataset.mode : 'login';
+      // 切换登录/注册/重置模式时清空敏感草稿，只保留邮箱。
+      state.ui.authDraft = { name: '', code: '', password: '', confirm: '' };
       state.ui.authError = '';
       state.ui.authNotice = '';
       render();
@@ -4253,6 +4424,9 @@ async function handleAction(action, el) {
       break;
     case 'open-ai-job':
       openRecentAiJob(el.dataset.id || '');
+      break;
+    case 'retry-ai-job':
+      retryRecentAiJob(el.dataset.id || '');
       break;
     case 'tryon-model':
       setTryonModel(el.dataset.model || '');

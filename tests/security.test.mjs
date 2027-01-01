@@ -1809,3 +1809,90 @@ test('v0.14 P0 SSRF：测试放行开关只在 NODE_ENV=test 生效；生产未�
     }
   }
 });
+
+test('v0.14 P1 管理员停用/恢复权限边界：普通 admin 不能动管理员，超级管理员账号任何 admin 都不能停用', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0', YISHEN_ADMIN_EMAIL: 'super-admin@example.test' });
+  t.after(() => srv.close());
+  const PASS = 'Admin-boundary-12345';
+  const reg = async (name, xff, email) => {
+    const c = new Client(name, xff, srv.base);
+    assert.equal((await c.register(email, PASS, name)).status, 201, `${email} register`);
+    return c;
+  };
+
+  const superAdmin = await reg('superAdmin', '198.51.100.240', 'super-admin@example.test');
+  const superAdmin2 = await reg('superAdmin2', '198.51.100.241', 'super-admin-2@example.test');
+  const normalAdmin = await reg('normalAdmin', '198.51.100.242', 'normal-admin@example.test');
+  const normalAdmin2 = await reg('normalAdmin2', '198.51.100.243', 'normal-admin-2@example.test');
+  const ordinary = await reg('ordinary', '198.51.100.244', 'ordinary-user@example.test');
+
+  // 用 DB 补齐角色：YISHEN_ADMIN_EMAIL 只会让一个注册账号成为 admin，超管标记与其余管理员在测试里直接设置。
+  const db = new DatabaseSync(srv.dbFile);
+  db.prepare("UPDATE users SET role = 'admin', is_super = 1 WHERE email IN (?, ?)").run('super-admin@example.test', 'super-admin-2@example.test');
+  db.prepare("UPDATE users SET role = 'admin' WHERE email IN (?, ?)").run('normal-admin@example.test', 'normal-admin-2@example.test');
+  db.close();
+
+  const disable = (c, id, disabled) => c.request('POST', `/api/admin/users/${id}/disable`, { disabled });
+  const disabledInDb = (id) => {
+    const d = new DatabaseSync(srv.dbFile);
+    try { return Boolean(d.prepare('SELECT disabled FROM users WHERE id = ?').get(id)?.disabled); } finally { d.close(); }
+  };
+
+  // 1) 普通 admin 停用/恢复超级管理员 -> 403，目标保持启用且会话不被踢。
+  let r = await disable(normalAdmin, superAdmin.user.id, true);
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+  assert.match(r.data.message, /超级管理员/);
+  assert.equal(disabledInDb(superAdmin.user.id), false, 'super admin must stay enabled');
+  assert.equal((await superAdmin.request('GET', '/api/auth/me')).status, 200, 'failed disable must not revoke super admin session');
+  r = await disable(normalAdmin, superAdmin.user.id, false);
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+
+  // 2) 普通 admin 停用/恢复另一个普通管理员 -> 403（仅超级管理员可操作管理员账号）。
+  r = await disable(normalAdmin, normalAdmin2.user.id, true);
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+  assert.match(r.data.message, /只有超级管理员/);
+  assert.equal(disabledInDb(normalAdmin2.user.id), false);
+  r = await disable(normalAdmin, normalAdmin2.user.id, false);
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+
+  // 3) 超级管理员也不能停用/恢复超级管理员账号（另一个超管也不行）。
+  r = await disable(superAdmin, superAdmin2.user.id, true);
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+  assert.match(r.data.message, /不能停用或恢复超级管理员账号/);
+  assert.equal(disabledInDb(superAdmin2.user.id), false);
+  r = await disable(superAdmin, superAdmin2.user.id, false);
+  assert.equal(r.status, 403, JSON.stringify(r.data));
+
+  // 4) 已有的 self 限制保留：任何管理员都不能停用自己。
+  r = await disable(normalAdmin, normalAdmin.user.id, true);
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.match(r.data.message, /不能停用自己/);
+  r = await disable(superAdmin, superAdmin.user.id, true);
+  assert.equal(r.status, 400, JSON.stringify(r.data));
+  assert.match(r.data.message, /不能停用自己/);
+
+  // 5) 超级管理员可以停用/恢复普通管理员。
+  r = await disable(superAdmin, normalAdmin.user.id, true);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(disabledInDb(normalAdmin.user.id), true);
+  assert.equal((await normalAdmin.request('GET', '/api/auth/me')).status, 401, 'disabled admin session revoked');
+  assert.equal((await normalAdmin.login('normal-admin@example.test', PASS)).status, 403, 'disabled admin cannot login');
+  r = await disable(superAdmin, normalAdmin.user.id, false);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(disabledInDb(normalAdmin.user.id), false);
+  assert.equal((await normalAdmin.login('normal-admin@example.test', PASS)).status, 200, 'enabled admin can login again');
+
+  // 6) 普通 admin 仍可停用/恢复普通用户（不受新边界影响）。
+  r = await disable(normalAdmin, ordinary.user.id, true);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(disabledInDb(ordinary.user.id), true);
+  assert.equal((await ordinary.request('GET', '/api/auth/me')).status, 401);
+  assert.equal((await ordinary.login('ordinary-user@example.test', PASS)).status, 403);
+  r = await disable(normalAdmin, ordinary.user.id, false);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(disabledInDb(ordinary.user.id), false);
+  assert.equal((await ordinary.login('ordinary-user@example.test', PASS)).status, 200);
+
+  // 7) 普通用户没有管理员权限（既有边界）。
+  assert.equal((await ordinary.request('POST', `/api/admin/users/${superAdmin.user.id}/disable`, { disabled: true })).status, 403);
+});

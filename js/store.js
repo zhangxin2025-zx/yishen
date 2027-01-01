@@ -152,6 +152,12 @@ async function aiPostWithRecovery(path, body, jobId = makeJobId()) {
         renderKey: recovered.renderKey || '',
         modelId: recovered.modelId || '',
         cached: !!recovered.cached,
+        // 服务端在 done 时还会带回挂封面/自动存图鉴的结果；恢复通道必须原样透传，
+        // 否则 POST 超时后前端就拿不到 outfit 和挂载关系了。
+        attachedOutfitId: recovered.attachedOutfitId || '',
+        outfitId: recovered.outfitId || '',
+        ...(recovered.outfit && recovered.outfit.id ? { outfit: recovered.outfit } : {}),
+        updatedAt: Number(recovered.updatedAt) || 0,
       };
     }
     throw err;

@@ -874,3 +874,188 @@ test('U1-8 无搭配上下文只记历史不改图鉴；outfitId 失效时回退
   assert.equal(st.outfits.some((o) => o.id === 'should-not-create'), false);
   assert.equal(st.outfits.find((o) => o.id === 'keep-outfit')?.renderKey, r.data.renderKey);
 });
+
+/* ==================== 9. 成图缓存清理保护图鉴封面 ==================== */
+
+test('U1-9 成图清理：图鉴引用的旧封面永不删，未被引用旧图仍按 40 条裁剪', async (t) => {
+  const mock = await startMockAi();
+  const srv = await startServer({ env: aiEnv(mock) });
+  t.after(async () => { await srv.close(); await stopMock(mock); });
+
+  const A = await newUser(srv, 'u1-prune@example.test', 'Prune');
+  await addItem(A, 'it-new');
+
+  // 预置 41 张不同 key 的成图：seed-0 最旧且被图鉴引用，seed-1 次旧且未被引用。
+  const base = Date.now() - 60_000;
+  const keys = Array.from({ length: 41 }, (_, i) => crypto.createHash('sha256').update(`prune-${i}`).digest('hex'));
+  const referencedKey = keys[0];
+  const unreferencedOldKey = keys[1];
+  const outfit = {
+    ...mkOutfit('outfit-cover-protect', ['it-new']),
+    renderKey: referencedKey,
+    renderModel: MODEL_ID,
+    renderAt: base,
+  };
+  let r = await A.request('POST', '/api/outfits', { outfit });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.outfit.renderKey, referencedKey, 'outfit keeps the old cover reference');
+  withDb(srv.dbFile, (db) => {
+    const ins = db.prepare('INSERT INTO ai_renders (user_id, cache_key, image, thumb, model_id, item_ids, created_at) VALUES (?,?,?,?,?,?,?)');
+    keys.forEach((key, i) => ins.run(A.user.id, key, IMG, '', MODEL_ID, '["it-new"]', base + i * 1000));
+  });
+  const oldCover = await fetch(srv.base + `/api/ai/renders/${referencedKey}`, { headers: { cookie: A.cookie } });
+  assert.equal(oldCover.status, 200, 'seeded referenced cover is readable before prune');
+
+  // 再生成一张新成图，触发 pruneAiRenders。
+  r = await A.request('POST', '/api/ai/tryon', { modelId: MODEL_ID, itemIds: ['it-new'], garments: [IMG], omitImage: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const newKey = r.data.renderKey;
+  assert.ok(newKey && newKey !== referencedKey);
+  assert.equal(keys.includes(newKey), false);
+
+  // 被引用的最旧 key 仍可 GET；未引用的旧 key 被删。
+  const kept = await fetch(srv.base + `/api/ai/renders/${referencedKey}`, { headers: { cookie: A.cookie } });
+  assert.equal(kept.status, 200, 'outfit-referenced old render must survive pruning');
+  assert.match(kept.headers.get('content-type') || '', /^image\/png/);
+  const dropped = await A.request('GET', `/api/ai/renders/${unreferencedOldKey}`);
+  assert.equal(dropped.status, 404, 'unreferenced oldest render beyond the 40 limit should be pruned');
+  assert.equal((await A.request('GET', `/api/ai/renders/${newKey}`)).status, 200);
+
+  withDb(srv.dbFile, (db) => {
+    const rows = db.prepare('SELECT cache_key FROM ai_renders WHERE user_id = ?').all(A.user.id);
+    const set = new Set(rows.map((x) => x.cache_key));
+    assert.equal(rows.length, 41, '1 referenced + latest 40 unreferenced');
+    assert.ok(set.has(referencedKey), 'referenced key kept');
+    assert.ok(!set.has(unreferencedOldKey), 'oldest unreferenced key dropped');
+    assert.ok(set.has(newKey), 'new render kept');
+  });
+
+  // 图鉴引用没有被改动，封面仍指向旧 key。
+  const st = (await A.request('GET', '/api/state')).data;
+  const cover = st.outfits.find((o) => o.id === 'outfit-cover-protect');
+  assert.ok(cover);
+  assert.equal(cover.renderKey, referencedKey);
+});
+
+test('U1-10 缓存命中不扣额度且刷新 created_at，常用旧图不会被 40 条上限裁掉', async (t) => {
+  const mock = await startMockAi();
+  const srv = await startServer({ env: aiEnv(mock) });
+  t.after(async () => { await srv.close(); await stopMock(mock); });
+
+  const A = await newUser(srv, 'u1-touch@example.test', 'Touch');
+  await addItem(A, 'it1');
+  const body = { modelId: MODEL_ID, itemIds: ['it1'], garments: [IMG], omitImage: true };
+  let r = await A.request('POST', '/api/ai/tryon', body);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.cached, undefined, 'first call generates a new render');
+  const renderKey = r.data.renderKey;
+  assert.ok(renderKey);
+  const callsAfterFirst = mock.state.calls.length;
+  assert.ok(callsAfterFirst >= 1, 'first call should hit the mock AI');
+  let used = (await A.request('GET', '/api/ai/status')).data.used;
+  assert.equal(used, 1, 'first generation consumes one quota');
+
+  const oldTs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  withDb(srv.dbFile, (db) => {
+    db.prepare('UPDATE ai_renders SET created_at = ? WHERE user_id = ? AND cache_key = ?').run(oldTs, A.user.id, renderKey);
+  });
+
+  r = await A.request('POST', '/api/ai/tryon', body);
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.cached, true, 'same model+items hits the render cache');
+  assert.equal(r.data.renderKey, renderKey);
+  assert.equal(r.data.image, '', 'omitImage still hides inline image on a cache hit');
+
+  assert.equal(mock.state.calls.length, callsAfterFirst, 'cache hit must not call the model again');
+  used = (await A.request('GET', '/api/ai/status')).data.used;
+  assert.equal(used, 1, 'cache hit must not consume quota');
+  withDb(srv.dbFile, (db) => {
+    const row = db.prepare('SELECT created_at FROM ai_renders WHERE user_id = ? AND cache_key = ?').get(A.user.id, renderKey);
+    assert.ok(row);
+    assert.ok(row.created_at > oldTs, `cache hit should touch created_at (old=${oldTs}, now=${row.created_at})`);
+    assert.ok(row.created_at <= Date.now() + 1000, 'touch uses current time');
+  });
+});
+
+/* ==================== 10. /api/data/clear 清空内存 AI 任务 + 在途代际防护 ==================== */
+
+test('U1-11 清空数据：删掉内存 AI 任务（含用户照片临时成图），在途试穿完成后不回写', async (t) => {
+  const mock = await startMockAi();
+  const srv = await startServer({ env: aiEnv(mock) });
+  t.after(async () => { await srv.close(); await stopMock(mock); });
+
+  const A = await newUser(srv, 'u1-clear-mem-a@example.test', 'ClearA');
+  const B = await newUser(srv, 'u1-clear-mem-b@example.test', 'ClearB');
+  await addItem(A, 'a-it1');
+  await addItem(B, 'b-it1');
+  await addOutfit(A, 'a-outfit', ['a-it1']);
+
+  // 1) 用户照片试穿：只存内存，不落 ai_jobs / ai_renders。
+  const personJob = mkJobId('person-clear');
+  let r = await A.request('POST', '/api/ai/tryon', { jobId: personJob, person: IMG, itemIds: ['a-it1'], garments: [IMG], omitImage: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const job = await A.request('GET', `/api/ai/jobs/${personJob}`);
+  assert.equal(job.status, 200);
+  assert.match(job.data.image, /^data:image\/png;base64,/);
+
+  // 2) 虚拟模特试穿：内存 + DB 都有。
+  const modelJob = mkJobId('model-clear');
+  r = await A.request('POST', '/api/ai/tryon', tryonBody(modelJob, { itemIds: ['a-it1'], outfitId: 'a-outfit' }));
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  const renderKey = r.data.renderKey;
+  assert.equal((await A.request('GET', `/api/ai/jobs/${modelJob}`)).status, 200);
+
+  // 3) B 的临时任务不应被 A 的清空影响。
+  const bJob = mkJobId('person-b');
+  r = await B.request('POST', '/api/ai/tryon', { jobId: bJob, person: IMG, itemIds: ['b-it1'], garments: [IMG], omitImage: true });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+
+  // A 清空：内存 jobId 全部失效，DB 也清空。
+  r = await A.request('POST', '/api/data/clear', {});
+  assert.equal(r.status, 200);
+  assert.equal((await A.request('GET', `/api/ai/jobs/${personJob}`)).status, 404, 'person-photo temp result must be gone after clear');
+  assert.equal((await A.request('GET', `/api/ai/jobs/${modelJob}`)).status, 404, 'model job memory must be gone after clear');
+  assert.equal((await A.request('GET', `/api/ai/renders/${renderKey}`)).status, 404);
+  withDb(srv.dbFile, (db) => {
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM ai_jobs WHERE user_id = ?').get(A.user.id).c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM ai_renders WHERE user_id = ?').get(A.user.id).c, 0);
+  });
+  assert.equal((await B.request('GET', `/api/ai/jobs/${bJob}`)).status, 200, 'other users memory jobs must survive');
+
+  // 4) 在途试穿：清空后完成也不回写成图/任务/封面，额度退回。
+  const C = await newUser(srv, 'u1-clear-inflight@example.test', 'ClearC');
+  await addItem(C, 'c-it1');
+  const callsBefore = mock.state.calls.length;
+  mock.state.delayMs = 700;
+  const inflightJob = mkJobId('inflight');
+  const pending = C.request('POST', '/api/ai/tryon', tryonBody(inflightJob, {
+    itemIds: ['c-it1'],
+    autoSave: true,
+    outfitDraft: mkOutfit('inflight-draft', ['c-it1']),
+  }));
+  // 等任务真正进入 AI 调用再清空。
+  let inFlight = false;
+  for (let i = 0; i < 80 && !inFlight; i++) {
+    await sleep(25);
+    inFlight = mock.state.calls.length > callsBefore;
+  }
+  assert.ok(inFlight, 'tryon should reach the mock AI before clear');
+  r = await C.request('POST', '/api/data/clear', {});
+  assert.equal(r.status, 200);
+  assert.equal((await C.request('GET', `/api/ai/jobs/${inflightJob}`)).status, 404, 'in-flight job memory is removed immediately');
+  const done = await pending;
+  mock.state.delayMs = 0;
+  assert.equal(done.status, 409, JSON.stringify(done.data));
+  assert.match(done.data.message, /数据已清空/);
+
+  // 在途结果没有回写。
+  assert.equal((await C.request('GET', `/api/ai/jobs/${inflightJob}`)).status, 404);
+  assert.deepEqual((await C.request('GET', '/api/ai/jobs')).data.jobs, []);
+  assert.equal((await C.request('GET', '/api/ai/status')).data.used, 0, 'discarded in-flight result refunds quota');
+  const stC = (await C.request('GET', '/api/state')).data;
+  assert.deepEqual(stC.outfits, [], 'stale in-flight tryon must not recreate an outfit after clear');
+  withDb(srv.dbFile, (db) => {
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM ai_jobs WHERE user_id = ?').get(C.user.id).c, 0);
+    assert.equal(db.prepare('SELECT COUNT(*) AS c FROM ai_renders WHERE user_id = ?').get(C.user.id).c, 0);
+  });
+});

@@ -1,4 +1,4 @@
-# 一身 · 今天穿什么（v0.13.1 安全加固 · 发布自动备份 · 否定词修复 · 叠穿外套遮挡 · AI 后台任务）
+# 一身 · 今天穿什么（v0.14 安全加固 · 发布自动备份 · AI 恢复与无障碍优化）
 
 电子衣橱 PWA。v0.2 从「本地单机」改成了有账号、有服务端隔离的版本：
 
@@ -11,9 +11,24 @@
 - 批量添加 1–9 张、可选且私有的身材档案、周穿搭日历（v0.5）
 
 > ⚠️ GitHub Pages `https://zhangxin2025-zx.github.io/yishen/` 仍是 **v0.1 纯静态版**（没有账号）。
-> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.13.1 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
+> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.14 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
 
 ![v0.2：登录 / 今天 / 设置 / 管理后台](screenshots/v0.2/overview.png)
+
+### v0.14 AI 恢复、焦点与无障碍、数据一致性
+
+- **长耗时 AI 任务恢复不再丢状态**：虚拟模特试穿超过 15 秒转到 GET 恢复通道后，恢复结果会透传 `attachedOutfitId/outfitId/outfit/updatedAt`，页面继续走自动挂图鉴封面/自动存图鉴的同一套逻辑；不再出现“服务端已保存、页面仍显示存进图鉴”。
+- **失败状态不再误报**：只有传输失败（status 0）才提示“可能还在后台生成”；服务端 500/502/503 的明确错误原样展示。最近生成合并优先级改为 `done > error > running`，本地 error 不再永久压住服务端已完成的成图。失败卡片可点，带入上次单品和模特，由用户确认后再生成（不自动扣额度）。
+- **登录/注册/重置报错保留输入**：弱密码、两次密码不一致等错误后保留昵称、恢复码、密码和确认密码（仅在内存，不写 localStorage）；切换模式/成功后清空。
+- **试衣间信息顺序**：AI 上身与快速叠穿都把「最近生成」移到主操作之后，多次生成后选品区和人台不再被历史挤出首屏。
+- **全屏可访问性**：打开编辑/试衣/图鉴等全屏 `.screen` 后焦点移入屏内，Tab/Shift+Tab 在屏内循环，Esc 关闭，背景 `main/tabbar` 使用 `inert` + `aria-hidden`；关闭后焦点回到触发控件。
+- **@ 候选可见**：输入 `@` 或点「@ 选单品」后，候选面板自动滚入视口，320px 小屏不再被底部导航遮挡。
+- **对比度与触控**：`--muted` 调深到 `#6b6051`，`--accent` 调到 `#a34325`，小字元信息提升到 11px；移动端分类 tab、模式切换、chips、日历操作、图标按钮等主控件统一 ≥44px。衣橱页给 FAB 留出底部空间，最后一件的元信息不再被压住；重置页返回按钮去掉浏览器默认样式。
+- **试衣弹层窄屏布局**：≤420px 时虚拟模特改成 2 列网格，3 个虚拟模特 + 「用我的照片」都能通过纵向滚动看到；衣物清单换行，不再有隐藏的横向滚动卡片。320px 下验证无裁切/无横向溢出。
+- **图鉴封面不再被缓存裁掉**：`pruneAiRenders` 永不删除被 `state.outfits[].renderKey` 引用的成图（且不占最近 40 条名额）；其余成图仍按最近 40 条保留。试穿命中缓存会刷新 `created_at`，常用旧图不会被裁；图鉴封面不再随机 404。
+- **清空数据与 AI 任务隔离**：`/api/data/clear` 清掉该用户在内存 `AI_JOBS` 的所有任务（包括「用我的照片」临时成图），并递增清理代际；在途试穿完成后若代际已变，丢弃结果、退回本次预占额度、不写回缓存/图鉴/任务，返回 409。内存清空后旧 jobId 立即 404。
+- **管理员权限边界**：停用/恢复账号接口增加角色校验——普通管理员不能停用管理员，任何管理员都不能停用超级管理员；普通管理员的管理后台里，官方模型输入框和保存按钮锁定为只读，并提示只有超级管理员可修改；管理员行不再显示无权操作的停用按钮。`admin` 角色仍可查看全站用量和审计。
+- **测试**：新增 `tests/p1-v014.mjs`（38 项）、`tests/p1-a11y-v14.mjs`（140 项）；`tests/p1-touch.mjs` 扩到 12 项；`tests/security.test.mjs` 30 项、`tests/ai-jobs.test.mjs` 11 项、`tests/net-safety.test.mjs` 9 项、`tests/release.test.mjs` 11 项。
 
 ### v0.13.1 安全加固与发布可靠性
 
@@ -212,7 +227,7 @@ node server.mjs
 - **静态文件白名单**：`server.mjs`、`data/`、`.git/`、`tests/` 等通过 HTTP 拿不到
 - **请求体上限** 30 MB；照片 data URL 上限约 2 MB；每人最多 2000 件单品
 
-已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、临时邮箱黑名单、AI 额度、单品编号、管理员引导、登录失败双维度限流、示例批量移除与幂等更新、管理员全站用量），`tests/media.test.mjs`（原图/缩略图独立存储、鉴权读取、越权/未登录、启动迁移与补图、去重、共享、清理与删账号级联），`tests/ai-jobs.test.mjs`（AI 任务持久化、自动挂封面/自动建图鉴、重启恢复、失败可见、清理与隔离，自己起临时 server + 本地 mock AI，不消耗真实额度），`tests/recovery.test.mjs`（恢复码生成/重生成、一次性、错误码统一、等时校验、会话全失效、审计、双维度限流、停用账号、清空保留、删账号级联与旧库自动建表，9 条，自己起临时 server，不调用 AI），`tests/render-thumbs.test.mjs`（成图缩略图列迁移、w 参数、懒生成回写、入库预生成与失败降级，2 条，自己起临时 server + 本地 helper stub），以及 `tests/build.test.mjs` / `tests/release.test.mjs`（构建号一致注入、release 软链原子切换与回滚路径）。
+已有 API 的自动化测试见 `tests/security.test.mjs`（含越权、枚举、限流、改密、停用、删除账号、身材档案校验、日历排期/已穿联动与级联清理，以及注册限流、弱密码、临时邮箱黑名单、AI 额度、单品编号、管理员引导、登录失败双维度限流、示例批量移除与幂等更新、管理员全站用量、v0.13.1 路径穿越/SSRF/当前密码二次验证限流、v0.14 管理员权限边界，30 条），`tests/net-safety.test.mjs`（私网/IPv4-mapped/CGNAT/链路本地等地址分类、DNS 固定 IP、重定向、跨域去 Authorization、响应大小/超时限制，9 条，纯本机 mock），`tests/media.test.mjs`（原图/缩略图独立存储、鉴权读取、越权/未登录、启动迁移与补图、去重、共享、清理与删账号级联），`tests/ai-jobs.test.mjs`（AI 任务持久化、自动挂封面/自动建图鉴、重启恢复、失败可见、清理与隔离、图鉴引用成图保留、缓存 touch、清空代际，11 条，自己起临时 server + 本地 mock AI，不消耗真实额度），`tests/recovery.test.mjs`（恢复码生成/重生成、一次性、错误码统一、等时校验、会话全失效、审计、双维度限流、停用账号、清空保留、删账号级联与旧库自动建表，9 条，自己起临时 server，不调用 AI），`tests/render-thumbs.test.mjs`（成图缩略图列迁移、w 参数、懒生成回写、入库预生成与失败降级，2 条，自己起临时 server + 本地 helper stub），以及 `tests/build.test.mjs` / `tests/release.test.mjs`（构建号一致注入、release 软链原子切换、发布前 SQLite 备份、失败回滚与旧 release 清理，11 条）。
 还有浏览器冒烟 `tests/smoke.mjs`（注册 → 添加 → 设置 → 后台 → 退出登录 → 第二个账号隔离）。
 P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据：
 
@@ -228,20 +243,23 @@ P1 的浏览器测试会自己起临时 server 和 Chrome，不碰真实数据�
 - `tests/p1-mention.mjs`：需求框输入 `@` 弹出最多 6 个候选、按名称过滤、点选插入「N号」并收起、「@ 选单品」按钮插入、推荐结果识别编号、衣橱 `No.` 加粗（7 项，不调真实 AI）
 - `tests/p1-build.mjs`：页面 meta / SW 缓存 / health 构建号一致；服务端构建变化时提示「有新版本可用 / 点击刷新」，不自动打断当前页面（5 项）
 - `tests/p1-v013.mjs`：成图缩略图 URL、示例插画更新不重复、额度文案、旧标签页会话核对、60 秒定时核对、重置提醒、401 控制台静默（35 项，本地假 AI，不调真实模型）
+- `tests/p1-v014.mjs`：15 秒恢复通道保留自动封面状态、500/503 终态错误、本地 error 与服务端 done 合并、登录/注册/重置表单保留、最近生成顺序、@ 候选滚入视口、失败卡片重试、自配 Key 批量文案、全屏焦点/键盘/背景 inert（38 项，本地 mock，不调真实模型）
+- `tests/p1-a11y-v14.mjs`：关键配色对比度、11px 元信息、44px 热区、衣橱 FAB 留白、重置返回按钮样式、320/390 无横向溢出、试衣模特与衣物卡片不裁切（140 项，不调真实 AI）
 - `tests/p1-overlay-sleeves.mjs`：毛衣/卫衣与长大衣/西装/牛仔/风衣/羽绒服/开衫叠穿时的袖部裁剪、肩部覆盖、底模遮罩、拖动/回正/取消外套（34 项，不调真实 AI）
-- `tests/p1-touch.mjs`：320px 下衣橱「批量」「添加」与「@ 选单品」热区 ≥44px、无横向溢出（6 项）
+- `tests/p1-touch.mjs`：320px 下衣橱「批量」「添加」、分类 chips、试衣 tab/模式/重置等热区 ≥44px、FAB 留白、无横向溢出（12 项）
 
 ```bash
 node tests/logic.test.mjs        # 31 条搭配逻辑单测（场景/温标硬约束、放宽提示、版型偏好、否定词/并列否定）
 node tests/overlay-layout.test.mjs  # 17 条试衣图层锚点 / 缩放 / 基础装 / 外套遮挡与底模肩部遮罩规则
 node tests/assets.test.mjs       # 离线资源、人台/虚拟模特素材、示例衣橱与档案推荐（5 条）
 node tests/build.test.mjs        # 构建号来自 build.json，页面 meta / SW / health 一致（3 条，自己起临时 server）
-node tests/security.test.mjs     # API/隔离/会话/审计/档案/日历/注册限流/弱密码/临时邮箱/AI 额度/编号/管理员/登录限流/示例移除与幂等更新（23 条，自己起临时 server）
+node tests/net-safety.test.mjs   # AI 出口 SSRF 防护：IP 分类/DNS 固定/重定向/大小与超时（9 条，本机 mock）
+node tests/security.test.mjs     # API/隔离/会话/审计/注册限流/弱密码/临时邮箱/AI 额度/登录限流/示例更新/路径穿越/SSRF/二次验证/管理员权限（30 条，自己起临时 server）
 node tests/media.test.mjs        # 原图/缩略图独立存储/鉴权/迁移与补图/去重/共享与清理（21 条，自己起临时 server，不调 AI）
-node tests/ai-jobs.test.mjs      # AI 任务持久化/自动挂封面/重启恢复/失败/清理与隔离（8 条，自己起临时 server + mock AI）
+node tests/ai-jobs.test.mjs      # AI 任务持久化/自动挂封面/重启恢复/失败/清理与隔离/封面保留/缓存 touch/清空代际（11 条，自己起临时 server + mock AI）
 node tests/recovery.test.mjs     # 恢复码生成/重生成/一次性/会话失效/限流/审计/级联（9 条，自己起临时 server，不调 AI）
 node tests/render-thumbs.test.mjs # 成图 thumb 列迁移、w=360 缩略图/懒生成/失败回退（2 条，自己起临时 server + helper stub）
-node tests/release.test.mjs      # release 原子切换、build.json 写入、从 release 启动后的 health/SW/index（1 条，本地临时 git 仓库）
+node tests/release.test.mjs      # release 原子切换、build.json、health/SW/index、WAL 备份、失败回滚、旧 release 清理（11 条，本地临时 git 仓库 + 假 systemctl/curl）
 node tests/p1-ui.mjs             # 无 AI 浏览器：批量/档案/日历/换一套与换一件/缩略图（自己起临时 server + Chrome）
 node tests/p1-batch-ai.mjs       # 批量 AI 失败重试/抠图降级 + 原图 URL（本地 mock，不耗额度）
 node tests/p1-avatar-ai.mjs      # 试衣间 AI 优先模式与选择保留（本地 mock，不触发真实生成）
@@ -254,8 +272,10 @@ node tests/p1-recovery.mjs       # 设置页生成恢复码、登录页忘记密
 node tests/p1-mention.mjs        # 需求框 @ 选单品联想、插入编号、推荐识别、衣橱 No. 加粗（自己起临时 server + Chrome）
 node tests/p1-build.mjs          # 构建号一致与「有新版本可用 / 点击刷新」提示（自己起临时 server + Chrome）
 node tests/p1-v013.mjs           # 成图缩略图、示例更新、额度文案、旧标签页会话、重置提醒（自己起临时 server + Chrome）
+node tests/p1-v014.mjs           # AI 恢复/失败态、表单保留、最近生成顺序、@ 滚动、失败重试、焦点管理（自己起临时 server + Chrome）
+node tests/p1-a11y-v14.mjs       # 对比度、44px 热区、FAB 留白、窄屏模特/衣物、重置返回按钮（自己起临时 server + Chrome）
 node tests/p1-overlay-sleeves.mjs # 叠穿外套遮挡内层袖子与裸肩（自己起临时 server + Chrome）
-node tests/p1-touch.mjs          # 320px 热区与横向溢出（自己起临时 server + Chrome）
+node tests/p1-touch.mjs          # 320px 热区、FAB 留白与横向溢出（自己起临时 server + Chrome）
 node tests/p1-reset-cache.mjs    # /reset 清旧缓存但保留登录态（自己起临时 server + Chrome）
 node tests/p1-boot-cache.mjs     # 启动缓存 / 断网打开 / 恢复同步（自己起临时 server + Chrome）
 # 先起 server.mjs，再：
@@ -267,7 +287,7 @@ BASE_URL=http://127.0.0.1:5173/ node tests/smoke.mjs
 - 邮箱验证 / 通过邮件找回密码或发送恢复码（v0.11 已提供不依赖邮件的一次性恢复码自助重置）和 2FA、更多登录方式
 - 生产部署：v0.2 要放能跑 Node 且磁盘持久的托管；GitHub Pages 只有静态，不能做账号 API
 - HTTPS 反向代理（转发 `X-Forwarded-Proto: https`，Cookie 的 Secure 和 HSTS 才会生效）
-- 数据备份 / 恢复演练、监控与日志轮转、审计保留期
+- 自动备份与发布回滚已做（v0.13.1）；仍缺定期恢复演练、异地备份、监控与日志轮转、审计保留期
 - 隐私政策、用户协议、数据导出删除流程（部分已实现）、备案/主体等（公开运营前）
 - 生产部署与 HTTPS 入口（手机同 Wi-Fi 走 http 时不是 PWA，Cookie/密码也是明文；仅建议本地开发）
 - 用户自己的 API Key 目前是服务端数据库明文存储，正式对外前应改成密文

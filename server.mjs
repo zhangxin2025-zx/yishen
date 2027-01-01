@@ -287,6 +287,28 @@ function aiJobIdFromBody(body) {
   return /^[A-Za-z0-9_-]{16,80}$/.test(id) ? id : '';
 }
 
+// v0.14：用户清空数据时递增「清空代际」，并清掉该用户在内存 AI_JOBS 里的全部任务
+// （含「用我的照片」的临时成图）。在途 AI 任务完成时若代际已变，就丢弃结果，
+// 不再回写 ai_renders / ai_jobs / 图鉴封面，避免清空后被旧任务「复活」。
+const AI_CLEAR_EPOCH = new Map();
+function aiClearEpoch(userId) {
+  return AI_CLEAR_EPOCH.get(userId) || 0;
+}
+function bumpAiClearEpoch(userId) {
+  AI_CLEAR_EPOCH.set(userId, aiClearEpoch(userId) + 1);
+}
+function clearAiJobsForUser(userId) {
+  const prefix = userId + ':';
+  for (const key of [...AI_JOBS.keys()]) {
+    if (key.startsWith(prefix)) AI_JOBS.delete(key);
+  }
+}
+// 任务是否仍属于当前代际；清空后旧任务不能再往内存 / ai_jobs 写状态。
+function aiJobStillCurrent(job) {
+  if (!job) return false;
+  return job.epoch === undefined || aiClearEpoch(job.userId) === job.epoch;
+}
+
 // 每个账号最多保留最近 30 条试穿任务元数据；成图本体仍由 ai_renders 的 40 条缓存上限管理。
 const AI_JOB_KEEP = 30;
 function aiJobRow(userId, id) {
@@ -421,13 +443,35 @@ function virtualModelPicture(model) {
   }
 }
 function pruneAiRenders(userId) {
-  DB.prepare(
-    `DELETE FROM ai_renders
-      WHERE user_id = ?
-        AND cache_key NOT IN (
-          SELECT cache_key FROM ai_renders WHERE user_id = ? ORDER BY created_at DESC LIMIT ${RENDER_KEEP}
-        )`,
-  ).run(userId, userId);
+  // 图鉴封面引用的成图永不删除：超过缓存上限也要保证卡片封面不 404。
+  // 其余未被引用的成图仍按 created_at 只保留最近 RENDER_KEEP 条。
+  let state = null;
+  try { state = readState(userId); } catch { state = null; }
+  const referenced = new Set();
+  for (const outfit of (Array.isArray(state?.outfits) ? state.outfits : [])) {
+    const key = typeof outfit?.renderKey === 'string' ? outfit.renderKey : '';
+    if (key) referenced.add(key);
+  }
+  const rows = DB.prepare(
+    'SELECT cache_key FROM ai_renders WHERE user_id = ? ORDER BY created_at DESC, rowid DESC',
+  ).all(userId);
+  const remove = [];
+  let keptUnreferenced = 0;
+  for (const row of rows) {
+    if (referenced.has(row.cache_key)) continue; // 被图鉴引用：不删除，也不占最近 40 条名额
+    if (keptUnreferenced < RENDER_KEEP) { keptUnreferenced += 1; continue; }
+    remove.push(row.cache_key);
+  }
+  if (!remove.length) return;
+  const del = DB.prepare('DELETE FROM ai_renders WHERE user_id = ? AND cache_key = ?');
+  DB.exec('BEGIN IMMEDIATE');
+  try {
+    for (const key of remove) del.run(userId, key);
+    DB.exec('COMMIT');
+  } catch (err) {
+    DB.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 const CAT_IDS = new Set(CATS.map((c) => c.id));
@@ -2533,6 +2577,10 @@ async function handleApi(req, res, url) {
   }
 
   if (m === 'POST' && p === '/api/data/clear') {
+    // 先递增代际并清掉该用户的内存 AI 任务：清空后不能凭 jobId 再读回 15 分钟内的临时成图，
+    // 在途任务完成时也会因代际不一致而不再回写。
+    bumpAiClearEpoch(auth.user.id);
+    clearAiJobsForUser(auth.user.id);
     const state = emptyState();
     writeState(auth.user.id, state);
     DB.prepare('DELETE FROM ai_renders WHERE user_id = ?').run(auth.user.id);
@@ -2667,9 +2715,12 @@ async function handleApi(req, res, url) {
 
   if (m === 'POST' && p === '/api/ai/cutout') {
     const aiCfg = aiConfigFor(auth.user.id);
+    const aiEpoch = aiClearEpoch(auth.user.id);
     const body = await readBody(req);
+    // 读请求体期间用户清空了数据：本次操作取消，避免把旧任务重新写回内存。
+    if (aiEpoch !== aiClearEpoch(auth.user.id)) throw bad('数据已清空，请重新操作', 409);
     const jobId = aiJobIdFromBody(body);
-    if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
+    if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId, epoch: aiEpoch }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
     const image = typeof body.image === 'string' ? body.image : '';
     if (!/^data:image\/(jpeg|jpg|png|webp);base64,/.test(image)) throw bad('先上传一张衣服照片');
     if (image.length > 4_000_000) throw bad('这张照片太大了', 413);
@@ -2691,7 +2742,8 @@ async function handleApi(req, res, url) {
       }
       audit(auth.user.id, 'ai.cutout', '官方模型抠图', req);
       const payload = { image: outImage, remaining: aiStatus(auth.user.id).remaining };
-      if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
+      // 清空发生在 AI 调用期间：结果仍可返回，但不再写回内存任务。
+      if (req.aiJob && aiJobStillCurrent(req.aiJob)) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'done', ...payload });
       reservation = null; // AI 成功返回：保留预占的额度
       return sendJson(req, res, 200, payload);
     } catch (err) {
@@ -2702,11 +2754,14 @@ async function handleApi(req, res, url) {
 
   if (m === 'POST' && p === '/api/ai/tryon') {
     const aiCfg = aiConfigFor(auth.user.id);
+    const aiEpoch = aiClearEpoch(auth.user.id);
     const body = await readBody(req);
+    // 读请求体期间用户清空了数据：本次试穿直接取消，不建任务、不调模型。
+    if (aiEpoch !== aiClearEpoch(auth.user.id)) throw bad('数据已清空，请重新试穿', 409);
     // 新客户端只用短地址取虚拟模特的成图；默认仍返回 image，兼容旧客户端和现有接口测试。
     const omitImage = body.omitImage === true;
     const jobId = aiJobIdFromBody(body);
-    if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
+    if (jobId) { req.aiJob = { userId: auth.user.id, id: jobId, epoch: aiEpoch }; putAiJob(auth.user.id, jobId, { status: 'running' }); }
     const modelId = cleanText(body.modelId, 40);
     const virtualModel = modelId ? VIRTUAL_MODELS.find((m) => m.id === modelId) : null;
     if (modelId && !virtualModel) throw bad('没有这个虚拟模特，换一个试试');
@@ -2763,6 +2818,9 @@ async function handleApi(req, res, url) {
       const cached = DB.prepare('SELECT image FROM ai_renders WHERE user_id = ? AND cache_key = ?')
         .get(auth.user.id, renderKey);
       if (cached && body.force !== true) {
+        // 命中缓存不调模型、不扣额度；刷新 created_at 让常用旧图排到前面，避免被 40 条上限裁掉。
+        DB.prepare('UPDATE ai_renders SET created_at = ? WHERE user_id = ? AND cache_key = ?')
+          .run(now(), auth.user.id, renderKey);
         // 缓存命中也是任务完成：同样按任务记录挂图鉴封面。
         const jobRow = jobId ? aiJobRow(auth.user.id, jobId) : null;
         const attach = jobRow ? attachTryonOutfit(auth.user.id, jobRow, renderKey, virtualModel.id, req) : null;
@@ -2793,9 +2851,14 @@ async function handleApi(req, res, url) {
       const b64 = data?.data?.[0]?.b64_json;
       if (!b64) throw bad('AI 试穿没有返回图片，再试一次', 502);
       const image = `data:image/png;base64,${b64}`;
+      // 清空代际校验：AI 调用期间用户清空了数据，就丢弃这次成图，不回写缓存 / 封面 / 任务；
+      // 下面的 catch 会退回本次预占的额度。
+      if (aiEpoch !== aiClearEpoch(auth.user.id)) throw bad('数据已清空，本次试穿结果已丢弃，请重新试穿', 409);
       if (virtualModel) {
         // 入库时尽量预生成 360px WebP 缩略图；失败/helper 不可用不阻断成图入库（thumb 留空，读取时再懒生成）。
         const thumb = await makeRenderThumb(resolveThumbPython(), image);
+        // 生成缩略图期间也可能发生清空，入库前再校验一次。
+        if (aiEpoch !== aiClearEpoch(auth.user.id)) throw bad('数据已清空，本次试穿结果已丢弃，请重新试穿', 409);
         DB.prepare(
           `INSERT INTO ai_renders (user_id, cache_key, image, thumb, model_id, item_ids, created_at)
            VALUES (?,?,?,?,?,?,?)
@@ -2848,8 +2911,11 @@ async function handleApi(req, res, url) {
     const id = decodeURIComponent(disableMatch[1]);
     const body = await readBody(req);
     if (id === auth.user.id) throw bad('不能停用自己的账号');
-    const target = DB.prepare('SELECT id,email,name,role,disabled FROM users WHERE id = ?').get(id);
+    const target = DB.prepare('SELECT id,email,name,role,is_super,disabled FROM users WHERE id = ?').get(id);
     if (!target) throw bad('找不到这个用户', 404);
+    // 权限边界：超级管理员账号任何管理员都不能停用/恢复；管理员账号只有超级管理员能停用/恢复。
+    if (target.is_super) throw bad('不能停用或恢复超级管理员账号', 403);
+    if (target.role === 'admin' && !auth.user.isSuper) throw bad('只有超级管理员可以停用或恢复管理员账号', 403);
     const disabled = Boolean(body.disabled);
     DB.prepare('UPDATE users SET disabled = ? WHERE id = ?').run(disabled ? 1 : 0, id);
     if (disabled) DB.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
@@ -3012,7 +3078,10 @@ const server = http.createServer(async (req, res) => {
         try { res.setHeader(name, value); } catch {}
       }
     }
-    if (req.aiJob) putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'error', statusCode: status, message });
+    // 用户清空数据后的旧任务不再写回错误状态，避免凭旧 jobId 又能读到内存任务。
+    if (req.aiJob && aiJobStillCurrent(req.aiJob)) {
+      putAiJob(req.aiJob.userId, req.aiJob.id, { status: 'error', statusCode: status, message });
+    }
     if (url.pathname.startsWith('/api/')) {
       sendJson(req, res, status, { message });
     } else {
