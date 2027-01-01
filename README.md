@@ -1,4 +1,4 @@
-# 一身 · 今天穿什么（v0.13 否定词修复 · 叠穿外套遮挡 · 成图缩略图 · 账号恢复码 · AI 后台任务）
+# 一身 · 今天穿什么（v0.13.1 安全加固 · 发布自动备份 · 否定词修复 · 叠穿外套遮挡 · AI 后台任务）
 
 电子衣橱 PWA。v0.2 从「本地单机」改成了有账号、有服务端隔离的版本：
 
@@ -11,9 +11,18 @@
 - 批量添加 1–9 张、可选且私有的身材档案、周穿搭日历（v0.5）
 
 > ⚠️ GitHub Pages `https://zhangxin2025-zx.github.io/yishen/` 仍是 **v0.1 纯静态版**（没有账号）。
-> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.13 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
+> 带账号、AI、新版试衣间、批量录入、身材档案和穿搭日历的 v0.2–v0.13.1 运行在独立 Node 服务端；GitHub Pages 不承载新版入口，也不要把新版推到 `gh-pages` 分支。
 
 ![v0.2：登录 / 今天 / 设置 / 管理后台](screenshots/v0.2/overview.png)
+
+### v0.13.1 安全加固与发布可靠性
+
+- **静态文件路径穿越修复**：此前 `/js/..%2fserver.mjs` 这类编码路径能绕过白名单读到源码、`package.json`、README、`.git`，默认 `data/` 布局下甚至能读到 SQLite。现在静态请求先做多层解码、拒绝 NUL/反斜杠/`.`/`..` 段和未规范化路径，再检查精确白名单、ROOT 前缀以及 `realpath` 归属（`js/` 内的符号链接也不能指向库外）；正常 `app.js`、`js/`、`assets/`、`icons/`、`screenshots/` 不受影响。
+- **用户自配 AI 地址的 SSRF 防护**：新增 [js/net-safety.js](js/net-safety.js)。用户自己的 Base URL 只允许 `https://` + 公网地址；调用时会解析 DNS、拒绝环回/私网/CGNAT/链路本地/IPv4-mapped IPv6/NAT64 等地址，并把连接固定到已校验的 IP（保留 Host 与 TLS SNI，防 DNS rebinding）；重定向逐跳重新校验，跨域跳转会移除 `Authorization`。原生图像接口返回的临时图片 URL 也按不可信输入处理：只允许 `https + 公网`，限制大小与超时。官方/管理员配置仍允许本机 `http` mock，便于本地测试与自托管。测试专用放行必须同时满足 `NODE_ENV=test` 与 `YISHEN_AI_ALLOW_PRIVATE_TEST=1`，生产不会生效。
+- **当前密码二次验证限流**：改密、生成恢复码、删除账号的当前密码错误改为独立的 `user+IP` 失败桶（10 次/10 分钟）；超限返回 429 + `Retry-After` 与剩余秒数，失败写 `auth.reauth_failed` 审计（不记密码），成功清桶且不影响其他 IP。
+- **发布自动备份与回滚**：`tools/deploy-release.sh` 在切换 release 前用 `node:sqlite` 在线备份数据库（WAL 已提交数据会进入备份），做 `PRAGMA integrity_check` 后固化为单文件；备份失败中止发布。`restart` 失败、health 超时/构建号不符、脚本被 INT/TERM/HUP 中断都会自动切回旧 release 并重启旧服务。health 成功后清理旧 release（默认保留 current + 上次 + 最近 5 个，`--release-keep` 可调）；`--no-restart` 不清理。
+- **备份默认值**：数据库 `YISHEN_DB_PATH` / `YISHEN_DB` / `/var/lib/yishen/yishen.sqlite`；备份目录 `/var/backups/yishen`；默认保留 14 份（`--backup-dir`、`--backup-keep`、`--no-backup` 可覆盖）。health 默认最多等 60 秒（`--health-timeout`）。恢复时停服务、备份当前库、把备份文件替换为 `YISHEN_DB` 指向的文件并 `chown yishen:yishen`、`chmod 600`，确认旧 `-wal`/`-shm` 已移走后启动；备份与原库同机，不是异地容灾。
+- **部署前置检查**：`--allow-non-root` 仅用于测试/演练（配合假 `systemctl`），生产仍要求 root；首次发布没有旧 release 时 health 失败无法自动回滚；发布脚本不含并发锁，生产发布请串行执行。
 
 ### v0.13 否定词、叠穿遮挡、成图缩略图与体验修补
 
@@ -35,7 +44,7 @@
 - **E4 构建号统一**：`build.json` 是页面版本、Service Worker 缓存名和 `/api/health` 的唯一来源。服务端启动时把版本注入 `<meta name="app-version">`、把构建号注入 `<meta name="build">` 和 `sw.js` 的 `CACHE`；health 只返回 `{ok, time, build}`，不暴露页面版本号（延续 S6 的约束），构建号本身是 git 短号 + 发布时间。
 - **有新版本时提示刷新**：页面在加载、重新可见以及每 5 分钟检查 `/api/health` 的 `build`；发现服务端构建号变化后在顶部显示「有新版本可用 / 点击刷新」。Service Worker 接管新版本时也不再直接 reload，避免打断正在填写的单品或 AI 任务；用户点击刷新后才重新加载。
 - **原子发布**：新增 [tools/deploy-release.sh](tools/deploy-release.sh) 和 [tools/yishen.service](tools/yishen.service)。发布脚本把 git ref clone 成不可变 release（`/opt/yishen-releases/<build>`），写入本次 `build.json`，再用 rename 原子替换 `/opt/yishen-current` 软链，重启服务并核对 health 里的 build；健康检查失败会回滚旧软链。生产 unit 的 WorkingDirectory / ExecStart 指向 `/opt/yishen-current`，不再在服务目录里 `git reset --hard`。
-- **发布命令（生产机 root）**：`tools/deploy-release.sh`（默认从 `origin main` clone，发布到 `/opt/yishen-releases`，软链 `/opt/yishen-current`）。发布前仍应备份 `/var/lib/yishen/yishen.sqlite`；数据库迁移不是 release 切换的一部分。
+- **发布命令（生产机 root）**：`tools/deploy-release.sh`（默认从 `origin main` clone，发布到 `/opt/yishen-releases`，软链 `/opt/yishen-current`）。v0.13.1 起脚本会在切换前自动在线备份 SQLite 并校验，health 成功后才清理旧 release；每次重启都会在监听前执行自动迁移（`ALTER`、旧照片/缩略图补图等），所以数据库备份和回滚必须成对考虑。
 - **仍然没做**：P7「用我的照片」的人脸保持（仍是重绘示意，界面明确提示）；邮箱验证 / 通过邮件找回；隧道稳定性。
 
 ### v0.11 账号恢复码、AI 上身命名统一与 @ 选单品

@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { execFile } from 'node:child_process';
 import { CATS, CAT_LABEL, COLORS, SCENES } from './js/logic.js';
 import { VIRTUAL_MODELS, BODY_SHAPE_IDS, BODY_FIT_IDS } from './js/virtual-models.js';
+import { safeFetch, NetSafetyError, validateBaseUrl } from './js/net-safety.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 5173);
@@ -623,6 +624,25 @@ function aiRefund(userId, reservation) {
   }
 }
 
+// AI 调用的网络策略：
+// - 用户自配模型走不可信出口：只允许 https + 公网地址；DNS 解析、重定向、原生图片 URL 下载都会拦截私网。
+// - 官方/管理员配置（环境变量或管理员后台）是可信来源：允许 http 和本机 mock，本地开发/自动化测试可用。
+// - YISHEN_AI_ALLOW_PRIVATE_TEST=1 仅在 NODE_ENV=test 的测试进程放行自配模型的本地 mock。
+//   两个条件必须同时满足；生产 unit 即使误设该变量（未设 NODE_ENV=test）也不会放行。
+function aiSafetyOptions(cfg, maxBytes = 24 * 1024 * 1024, { imageDownload = false } = {}) {
+  const own = Boolean(cfg?.own);
+  // 结果图 URL 来自上游响应，按不可信输入处理：无论官方还是自配模型，都不允许指向本机/内网或 http。
+  if (imageDownload) {
+    return { allowPrivate: false, requireHttps: true, maxBytes, maxRedirects: 3 };
+  }
+  const testAllowPrivate = own
+    && process.env.NODE_ENV === 'test'
+    && process.env.YISHEN_AI_ALLOW_PRIVATE_TEST === '1';
+  return own
+    ? { allowPrivate: testAllowPrivate, requireHttps: !testAllowPrivate, maxBytes, maxRedirects: 3 }
+    : { allowPrivate: true, requireHttps: false, maxBytes, maxRedirects: 3 };
+}
+
 async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
   // 百炼控制台给的是 .../compatible-mode/v1；也有人只填 workspace 根地址。两种都认。
   const base = cfg.baseUrl.replace(/\/+$/, '');
@@ -630,15 +650,20 @@ async function aiCall(cfg, pathname, payload, timeoutMs = 180000) {
   const pathToCall = pathname.startsWith(suffix) && (base.endsWith(suffix) || base.endsWith('/v1'))
     ? pathname.slice(suffix.length)
     : pathname;
-  const res = await fetch(base + pathToCall, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  let res;
+  try {
+    res = await safeFetch(base + pathToCall, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${cfg.apiKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }, { ...aiSafetyOptions(cfg), timeoutMs });
+  } catch (err) {
+    if (err instanceof NetSafetyError) throw bad(err.message, err.status || 400);
+    throw bad('AI 服务连接失败，请检查网络或 Base URL 后再试', 502);
+  }
   let data = null;
-  try { data = await res.json(); } catch {}
-  if (!res.ok) {
+  try { data = JSON.parse(res.body.toString('utf8')); } catch {}
+  if (res.status < 200 || res.status >= 300) {
     const msg = String(data?.error?.message || data?.message || '').slice(0, 200);
     console.warn('[ai]', res.status, msg);
     if (/arrearage|overdue payment|account is in good standing|access denied/i.test(msg)) {
@@ -687,13 +712,24 @@ async function aiImageCall(cfg, { prompt, images, size = '', promptExtend = fals
     const got = item?.image ? String(item.image) : '';
     if (!got) throw bad('AI 没有返回图片，再试一次', 502);
     if (got.startsWith('data:image/')) {
-      const b64 = got.split(',', 1)[1] || '';
+      const comma = got.indexOf(',');
+      const b64 = comma >= 0 ? got.slice(comma + 1) : '';
       if (!b64) throw bad('AI 返回的图片格式不对，再试一次', 502);
       return { data: [{ b64_json: b64 }] };
     }
-    const imgRes = await fetch(got, { signal: AbortSignal.timeout(120000) });
-    if (!imgRes.ok) throw bad('AI 生成的图片下载失败，再试一次', 502);
-    const buf = Buffer.from(await imgRes.arrayBuffer());
+    // 原生接口返回的是临时图片 URL，属于上游可控输入：同样要做 DNS/私网/重定向校验并限制大小。
+    let imgRes;
+    try {
+      imgRes = await safeFetch(got, { method: 'GET', headers: {} }, {
+        ...aiSafetyOptions(cfg, 12 * 1024 * 1024, { imageDownload: true }),
+        timeoutMs: 120000,
+      });
+    } catch (err) {
+      if (err instanceof NetSafetyError) throw bad(`AI 返回的图片地址不安全，已拒绝下载：${err.message}`, 502);
+      throw bad('AI 生成的图片下载失败，再试一次', 502);
+    }
+    if (imgRes.status < 200 || imgRes.status >= 300) throw bad('AI 生成的图片下载失败，再试一次', 502);
+    const buf = imgRes.body;
     if (!buf.length || buf.length > 12 * 1024 * 1024) throw bad('AI 生成的图片太大或为空，再试一次', 502);
     return { data: [{ b64_json: buf.toString('base64') }] };
   }
@@ -874,18 +910,16 @@ function requireAdmin(req) {
   return auth;
 }
 
-// 用户/管理员可填第三方 Base URL：至少挡住明显的本机和内网目标，避免服务端被当成 SSRF 跳板。
-function validatedAiBaseUrl(raw) {
-  let u;
-  try { u = new URL(String(raw || '').trim()); } catch { throw bad('Base URL 格式不对'); }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') throw bad('Base URL 要用 https://');
-  const h = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  const privateHost = h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')
-    || h === '0.0.0.0' || h === '::1' || h === '::'
-    || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h) || /^169\.254\./.test(h)
-    || /^172\.(1[6-9]|2\d|3[01])\./.test(h) || /^fe80:/i.test(h) || /^f[cd][0-9a-f]{2}:/i.test(h);
-  if (privateHost) throw bad('Base URL 不能用本机或内网地址');
-  return u.toString().replace(/\/+$/, '');
+// 用户/管理员可填第三方 Base URL。
+// - 用户自配：仅允许 https，拒绝字面私网/本地主机名；真正调用前还会做 DNS 解析、重定向与下载校验。
+// - 官方/管理员配置：允许 http 与本机 mock（本地开发和自托管场景）。
+function validatedAiBaseUrl(raw, { official = false } = {}) {
+  try {
+    return validateBaseUrl(raw, { official });
+  } catch (err) {
+    if (err instanceof NetSafetyError) throw bad(err.message, (err.status || 400));
+    throw err;
+  }
 }
 
 /** 所有写操作都要带上会话里的 CSRF 头。 */
@@ -1878,6 +1912,26 @@ function recordLoginFailure(key) {
   }
 }
 
+// v0.14：当前密码二次验证（改密 / 生成恢复码 / 删除账号）独立失败桶：同一 user+IP 10 分钟最多 10 次失败。
+// 只统计当前密码校验失败；成功立即清桶；429 自带 Retry-After 与剩余秒数；审计只记场景，不记密码。
+const REAUTH_FAIL_LIMIT = 10;
+const reauthFailureKey = (userId, ip) => loginFailureKey('reauth-user-ip', String(userId) + '\x00' + String(ip));
+const reauthThrottleMessage = (seconds) => `当前密码验证失败次数太多，请 ${Math.max(1, Math.ceil(Number(seconds) || 0))} 秒后再试`;
+function requireCurrentPassword({ req, body, fresh, scene, field = 'currentPassword', wrongMessage = '当前密码不对' }) {
+  const key = reauthFailureKey(fresh.id, clientIp(req));
+  const lockSeconds = loginFailureBlock(key, REAUTH_FAIL_LIMIT);
+  if (lockSeconds > 0) {
+    throw bad(reauthThrottleMessage(lockSeconds), 429, { 'Retry-After': String(lockSeconds) });
+  }
+  if (!verifyPassword(String(body?.[field] || ''), fresh.password_hash)) {
+    recordLoginFailure(key);
+    audit(fresh.id, 'auth.reauth_failed', `${scene}：当前密码不对`, req);
+    throw bad(wrongMessage, 401);
+  }
+  loginFailureBuckets.delete(key);
+  return true;
+}
+
 // S5/U4 恢复码重置失败限流：沿用上面的固定窗口桶结构，但用独立 key 前缀，
 // 只按「邮箱+IP」累计（10 分钟 10 次失败）；不按邮箱全局锁定，避免用错误恢复码把受害者锁在门外。
 // 只统计真正失败的尝试，成功不延长窗口；被 429 拒绝的尝试不计数。
@@ -2148,7 +2202,7 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/auth/recovery') {
     const body = await readBody(req);
     const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
-    if (!verifyPassword(String(body.currentPassword || ''), fresh.password_hash)) throw bad('当前密码不对', 401);
+    requireCurrentPassword({ req, body, fresh, scene: 'recovery_create' });
     const code = generateRecoveryCode();
     const t = now();
     DB.prepare(
@@ -2162,7 +2216,7 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/auth/password') {
     const body = await readBody(req);
     const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
-    if (!verifyPassword(String(body.currentPassword || ''), fresh.password_hash)) throw bad('当前密码不对', 401);
+    requireCurrentPassword({ req, body, fresh, scene: 'password_change' });
     const next = checkPassword(body.newPassword);
     DB.prepare('UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?').run(hashPassword(next), now(), fresh.id);
     const r = DB.prepare('DELETE FROM sessions WHERE user_id = ? AND id <> ?').run(fresh.id, auth.sessionId);
@@ -2207,7 +2261,7 @@ async function handleApi(req, res, url) {
   if (m === 'POST' && p === '/api/auth/delete-account') {
     const body = await readBody(req);
     const fresh = DB.prepare('SELECT * FROM users WHERE id = ?').get(auth.user.id);
-    if (!verifyPassword(String(body.password || ''), fresh.password_hash)) throw bad('密码不对', 401);
+    requireCurrentPassword({ req, body, fresh, scene: 'delete_account', field: 'password', wrongMessage: '密码不对' });
     DB.exec('BEGIN IMMEDIATE');
     try {
       DB.prepare('DELETE FROM audit_logs WHERE user_id = ?').run(fresh.id);
@@ -2773,7 +2827,7 @@ async function handleApi(req, res, url) {
     const superAuth = requireAdmin(req);
     if (!superAuth.user.isSuper) throw bad('只有超级管理员可以修改官方模型', 403);
     const body = await readBody(req);
-    const baseUrl = validatedAiBaseUrl(body.baseUrl ?? AI_CONFIG.baseUrl);
+    const baseUrl = validatedAiBaseUrl(body.baseUrl ?? AI_CONFIG.baseUrl, { official: true });
     const apiKey = cleanText(body.apiKey ?? AI_CONFIG.apiKey, 500);
     const visionModel = cleanText(body.visionModel ?? AI_CONFIG.visionModel, 80) || AI_CONFIG.visionModel;
     const imageModel = cleanText(body.imageModel ?? AI_CONFIG.imageModel, 80) || AI_CONFIG.imageModel;
@@ -2808,9 +2862,60 @@ async function handleApi(req, res, url) {
 
 /* ---------- 静态文件 ---------- */
 
+// 只暴露明确的静态文件和目录；server.mjs / package.json / README / .git / data 等永不进入白名单。
+const STATIC_EXACT = new Set(['/index.html', '/app.js', '/styles.css', '/manifest.webmanifest', '/sw.js', '/.nojekyll']);
+const STATIC_DIRS = ['/js/', '/assets/', '/icons/', '/screenshots/'];
 function isAllowedStatic(rel) {
-  if (rel === '/index.html' || rel === '/app.js' || rel === '/styles.css' || rel === '/manifest.webmanifest' || rel === '/sw.js' || rel === '/.nojekyll') return true;
-  return rel.startsWith('/js/') || rel.startsWith('/assets/') || rel.startsWith('/icons/') || rel.startsWith('/screenshots/');
+  if (STATIC_EXACT.has(rel)) return true;
+  return STATIC_DIRS.some((dir) => rel.startsWith(dir));
+}
+
+// 静态路径解码与规范化：多层解码后仍拒绝 NUL、反斜杠、`.`/`..` 段和未规范化的重复斜杠。
+// 先做完这些检查，再进入白名单与 realpath 校验，避免 /js/..%2fserver.mjs 这类白名单绕过。
+function decodeStaticPath(rawPathname) {
+  let cur = String(rawPathname || '');
+  if (!cur.startsWith('/')) return { error: 400 };
+  for (let i = 0; i < 8; i += 1) {
+    if (cur.includes('\u0000') || cur.includes('\\')) return { error: 400 };
+    let decoded;
+    try { decoded = decodeURIComponent(cur); } catch { return { error: 400 }; }
+    if (decoded.includes('\u0000') || decoded.includes('\\')) return { error: 400 };
+    const segments = decoded.split('/');
+    if (segments.some((seg) => seg === '..' || seg === '.')) return { error: 400 };
+    if (decoded === cur) break;
+    cur = decoded;
+    if (i === 7) return { error: 400 }; // 异常多层编码，直接拒绝
+  }
+  if (!cur.startsWith('/')) return { error: 400 };
+  if (path.posix.normalize(cur) !== cur) return { error: 400 };
+  if (cur.endsWith('/')) cur += 'index.html';
+  if (!isAllowedStatic(cur)) return { error: 404 };
+  return { rel: cur };
+}
+
+// 返回 null 表示通过；否则返回应回复的 HTTP 状态码。realpath 必须仍在 ROOT 内，
+// 且仍位于该文件所属的静态白名单根目录下（防止 js/ 里的符号链接指向 data/ 或 server.mjs）。
+async function resolveStaticFile(rel) {
+  const base = path.resolve(ROOT);
+  const candidate = path.resolve(base, `.${rel}`);
+  if (candidate !== base && !candidate.startsWith(base + path.sep)) return 403;
+  let real;
+  try { real = await fs.promises.realpath(candidate); } catch { return 404; }
+  if (!real.startsWith(base + path.sep)) return 403;
+  const top = rel.split('/')[1] || '';
+  const allowedRoot = STATIC_DIRS.includes(`/${top}/`) ? path.join(base, top) : '';
+  if (allowedRoot) {
+    if (real !== allowedRoot && !real.startsWith(allowedRoot + path.sep)) return 403;
+  } else if (real !== candidate) {
+    return 403;
+  }
+  try {
+    const st = await fs.promises.stat(real);
+    if (!st.isFile()) return 404;
+  } catch {
+    return 404;
+  }
+  return { file: real };
 }
 
 // 构建号只在服务端注入，避免页面 meta、SW 缓存名、/api/health 三处各写一份。
@@ -2827,40 +2932,38 @@ function injectBuildMeta(rel, data) {
   return data;
 }
 
-function serveStatic(req, res, url) {
+function sendStaticError(req, res, status) {
+  const text = status === 404 ? '404 not found' : status === 405 ? 'method not allowed' : 'bad path';
+  res.writeHead(status, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(text);
+}
+
+async function serveStatic(req, res, url) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    res.writeHead(405, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('method not allowed');
+    sendStaticError(req, res, 405);
     return;
   }
-  let rel = decodeURIComponent(url.pathname);
-  if (rel.endsWith('/')) rel += 'index.html';
-  if (!isAllowedStatic(rel)) {
-    res.writeHead(404, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('404 not found');
+  const decoded = decodeStaticPath(url.pathname);
+  if (decoded.error) {
+    sendStaticError(req, res, decoded.error);
     return;
   }
-  const file = path.normalize(path.join(ROOT, rel));
-  if (!file.startsWith(ROOT + path.sep)) {
-    res.writeHead(403, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('forbidden');
+  const rel = decoded.rel;
+  const resolved = await resolveStaticFile(rel);
+  if (resolved.status) {
+    sendStaticError(req, res, resolved.status);
     return;
   }
-  fs.readFile(file, (err, data) => {
-    if (err) {
-      res.writeHead(404, { ...commonHeaders(req), 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('404 not found');
-      return;
-    }
-    const body = injectBuildMeta(rel, data);
-    res.writeHead(200, {
-      ...commonHeaders(req),
-      'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
-      'Content-Length': body.length,
-    });
-    res.end(req.method === 'HEAD' ? undefined : body);
+  let data;
+  try { data = await fs.promises.readFile(resolved.file); } catch { sendStaticError(req, res, 404); return; }
+  const body = injectBuildMeta(rel, data);
+  res.writeHead(200, {
+    ...commonHeaders(req),
+    'Content-Type': MIME[path.extname(resolved.file).toLowerCase()] || 'application/octet-stream',
+    'Cache-Control': 'no-cache',
+    'Content-Length': body.length,
   });
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -2893,7 +2996,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url);
     } else {
-      serveStatic(req, res, url);
+      await serveStatic(req, res, url);
     }
   } catch (err) {
     if (res.headersSent) {

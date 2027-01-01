@@ -9,6 +9,12 @@ User=yishen
 Group=yishen
 WorkingDirectory=/opt/yishen-current
 EnvironmentFile=/etc/yishen.env
+# 默认值与 tools/deploy-release.sh 保持一致；注意 systemd 的 EnvironmentFile 会覆盖这里的同名项，
+# 若 /etc/yishen.env 里也写了 YISHEN_DB 或 HOST，以 EnvironmentFile 为准。
+Environment=YISHEN_DB=/var/lib/yishen/yishen.sqlite
+Environment=HOST=127.0.0.1
+# 服务新建的 SQLite/WAL、上传与缩略图等文件仅 owner 可读写。
+UMask=0077
 ExecStart=/opt/node24/bin/node /opt/yishen-current/server.mjs
 Restart=always
 RestartSec=2

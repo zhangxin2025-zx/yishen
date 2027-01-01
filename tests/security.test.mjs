@@ -30,6 +30,9 @@ function cleanEnv() {
     YISHEN_REG_LIMIT_PER_HOUR: '',
     YISHEN_ADMIN_EMAIL: '',
     YISHEN_REMBG_PYTHON: '/nonexistent/yishen-test-rembg-python',
+    // 生产默认禁止自配模型访问本机/内网；只有明确开启测试开关才放行本机 mock。
+    YISHEN_AI_ALLOW_PRIVATE_TEST: '',
+    NODE_ENV: '',
   };
 }
 
@@ -718,6 +721,10 @@ test('C AI 额度：全局 9/天 + 普通 2/天 + 新号 1/天 硬上限；并�
     YISHEN_AI_DAILY_LIMIT: '9',
     YISHEN_AI_USER_DAILY_LIMIT: '2',
     YISHEN_AI_NEW_USER_DAILY_LIMIT: '1',
+    // 自配 Key 的本地 mock 走 http://127.0.0.1 验证「不占官方额度」；这是测试进程专用放行，
+    // 必须同时满足 NODE_ENV=test；生产即使误设该变量也不会放行，用户自配 Base URL 仍只允许 https + 公网地址。
+    NODE_ENV: 'test',
+    YISHEN_AI_ALLOW_PRIVATE_TEST: '1',
   });
   t.after(async () => {
     await srv.close();
@@ -1376,4 +1383,429 @@ test('v0.13 示例衣橱刷新幂等：按 isSample + code upsert，只换插画
   assert.equal(third.data.state.items.length, before.items.length);
   assert.equal(third.data.state.items.find((x) => x.code === 1).photo, `/api/photos/${sha(PNG_B)}`);
   assert.equal(third.data.state.items.find((x) => x.code === 1).name, '我改过的名字');
+});
+
+/* ==================== v0.14 P0：静态路径穿越 / AI SSRF / 当前密码二次验证限流 ==================== */
+
+// 用原始 http.request 发送请求，path 原样透传给服务端（fetch/URL 会先做规范化，测不到编码绕过）。
+function rawHttpRequest(base, rawPath, method = 'GET') {
+  return new Promise((resolve, reject) => {
+    const u = new URL(base);
+    const req = http.request(
+      { hostname: u.hostname, port: u.port, path: rawPath, method },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({
+          status: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('v0.14 P0 静态路径穿越：单/双编码、%2e%2e、反斜杠、NUL、.git 与 data DB 均不能绕过白名单；正常资源仍 200', async (t) => {
+  const srv = await startServer();
+  t.after(() => srv.close());
+
+  const attacks = [
+    // 白名单前缀 + 编码后的 .. / 斜杠
+    '/js/..%2fserver.mjs',
+    '/js/%2e%2e/server.mjs',
+    '/js/%2e%2e%2fserver.mjs',
+    '/js/..%2fpackage.json',
+    '/js/..%2f..%2fREADME.md',
+    '/js/..%2f..%2fetc%2fpasswd',
+    '/js/..%2fdata%2fyishen.sqlite',
+    '/js/..%2fdata%2fyishen.sqlite-wal',
+    '/js/..%2fdata%2fyishen.sqlite.bak-v0.12-20261230-113040',
+    '/js/..%2f.git%2fconfig',
+    '/js/%2e%2e%2fdata%2fyishen.sqlite',
+    '/js%2f..%2fserver.mjs',
+    '/assets/..%2fserver.mjs',
+    '/screenshots/..%2fdata%2fyishen.sqlite',
+    // 双编码（%252e）也不能绕过
+    '/js/%252e%252e%252fserver.mjs',
+    '/js/%252e%252e%2fdata%2fyishen.sqlite',
+    '/js/..%252fserver.mjs',
+    '/js/%25252e%25252e%25252fserver.mjs',
+    '/js/%2525252e%2525252e%2525252fserver.mjs',
+    '/js/%E0%A4%A',
+    // 反斜杠 / NUL / 点段
+    '/js/..%5cserver.mjs',
+    '/js/%2e%2e%5cserver.mjs',
+    '/js/..\\server.mjs',
+    '/js/%00',
+    '/js/app.js%00.png',
+    '/js/./app.js',
+    '/js/%2e/app.js',
+    '/js//app.js',
+    // 直接访问非静态文件
+    '/server.mjs',
+    '/package.json',
+    '/README.md',
+    '/build.json',
+    '/.git/config',
+    '/data/yishen.sqlite',
+    '/data/yishen.sqlite-wal',
+    '/tests/security.test.mjs',
+    '/js/../server.mjs',
+  ];
+  for (const pathname of attacks) {
+    const r = await rawHttpRequest(srv.base, pathname);
+    assert.notEqual(r.status, 200, `${pathname} 不应返回 200`);
+    assert.ok([400, 403, 404].includes(r.status), `${pathname} 应被 400/403/404 拒绝，实际 ${r.status}`);
+    assert.ok(!/import http from|yishen-wardrobe|SQLite format 3|root:x:0:0|刷新指南|password_hash/i.test(r.body), `${pathname} 不应泄露文件内容`);
+  }
+  // HEAD 也不能绕过。
+  const head = await rawHttpRequest(srv.base, '/js/..%2fserver.mjs', 'HEAD');
+  assert.notEqual(head.status, 200);
+  assert.equal(head.body, '');
+
+  // 正常静态资源与页面仍可用。
+  for (const [pathname, type] of [
+    ['/', /text\/html/],
+    ['/index.html', /text\/html/],
+    ['/app.js', /javascript/],
+    ['/styles.css', /text\/css/],
+    ['/manifest.webmanifest', /manifest\+json/],
+    ['/sw.js', /javascript/],
+    ['/js/logic.js', /javascript/],
+    ['/js/reset-cache.js', /javascript/],
+    ['/assets/models/alan.webp', /image\/webp/],
+    ['/icons/icon-192.png', /image\/png/],
+    ['/screenshots/qr-phone.png', /image\/png/],
+  ]) {
+    const r = await fetch(srv.base + pathname);
+    assert.equal(r.status, 200, `${pathname} 应正常返回 200`);
+    assert.match(r.headers.get('content-type') || '', type, `${pathname} content-type`);
+  }
+});
+
+// 原生图像接口（Token Plan / 百炼原生协议）mock：返回上游临时图片 URL 或 data URL。
+function startNativeMock() {
+  const state = { calls: [], mode: 'chat', imageUrl: '' };
+  const mockPort = { value: 0 };
+  const server = http.createServer(async (req, res) => {
+    state.calls.push({ method: req.method, url: req.url });
+    if (req.url === '/secret') {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      res.end(Buffer.from(TINY_PNG_B64, 'base64'));
+      return;
+    }
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    if (state.mode === 'native-internal' || state.mode === 'native-data') {
+      const image = state.mode === 'native-internal'
+        ? `https://127.0.0.1:${mockPort.value}/secret`
+        : 'data:image/png;base64,' + TINY_PNG_B64;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ output: { choices: [{ message: { content: [{ image }] } }] } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (/images\/generations/.test(req.url || '')) {
+      res.end(JSON.stringify({ data: [{ b64_json: TINY_PNG_B64 }] }));
+      return;
+    }
+    res.end(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ name: '测试上衣', category: 'top', color: '白色', warmth: 2, occasions: ['日常'] }) } }],
+    }));
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      mockPort.value = server.address().port;
+      resolve({
+        server,
+        state,
+        port: mockPort.value,
+        close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(r); }),
+      });
+    });
+  });
+}
+
+test('v0.14 P0 SSRF：用户自配 Base URL 仅 https+公网；调用时拦截字面内网/mapped/localhost；官方本地 mock 仍可用', async (t) => {
+  const mock = await startMockAi();
+  const srv = await startServer({
+    YISHEN_REG_LIMIT_PER_HOUR: '0',
+    YISHEN_AI_BASE_URL: `http://127.0.0.1:${mock.port}/v1`,
+    YISHEN_AI_KEY: 'test-key-not-real',
+    YISHEN_AI_VISION_MODEL: 'mock-vision',
+    YISHEN_AI_IMAGE_MODEL: 'mock-image',
+    YISHEN_AI_DAILY_LIMIT: '30',
+    YISHEN_AI_USER_DAILY_LIMIT: '30',
+    YISHEN_AI_NEW_USER_DAILY_LIMIT: '30',
+  });
+  t.after(async () => {
+    await srv.close();
+    await new Promise((resolve) => mock.server.close(resolve));
+  });
+
+  const c = new Client('ssrfUser', '198.51.100.201', srv.base);
+  assert.equal((await c.register('ssrf-user@example.test', 'Ssrf-pass-12345', 'ssrf')).status, 201);
+
+  // 保存配置时：用户自配只允许 https 公网地址（字面内网、IPv4-mapped、CGNAT、本地主机名都被拒）。
+  const badBases = [
+    'http://example.com', 'http://93.184.216.34', 'http://127.0.0.1:5173',
+    'https://127.0.0.1', 'https://localhost', 'https://foo.localhost',
+    'https://[::1]', 'https://[::ffff:127.0.0.1]', 'https://[::ffff:7f00:1]',
+    'https://10.0.0.2', 'https://172.16.0.1', 'https://192.168.1.1',
+    'https://169.254.169.254', 'https://100.64.0.1', 'https://[fe80::1]', 'https://[fd00::1]',
+  ];
+  for (const baseUrl of badBases) {
+    const r = await c.request('PUT', '/api/ai/config', {
+      baseUrl, apiKey: 'sk-own-test-not-real', visionModel: 'mock-vision', imageModel: 'mock-image',
+    });
+    assert.equal(r.status, 400, `用户自配 ${baseUrl} 应被 400 拒绝`);
+    assert.ok(r.data?.message, '应有可读错误文案');
+  }
+  // https 公网地址可保存（此时不访问网络）。
+  const saved = await c.request('PUT', '/api/ai/config', {
+    baseUrl: 'https://example.com/v1', apiKey: 'sk-own-test-not-real', visionModel: 'mock-vision', imageModel: 'mock-image',
+  });
+  assert.equal(saved.status, 200);
+  assert.equal((await c.request('DELETE', '/api/ai/config')).status, 200);
+
+  // 绕过保存接口直接写库（历史遗留/被篡改的配置）也不能真正调用：调用时再次校验。
+  const db = new DatabaseSync(srv.dbFile);
+  const IMG = 'data:image/png;base64,' + TINY_PNG_B64;
+  const recognize = () => c.request('POST', '/api/ai/recognize', { image: IMG });
+  const setOwnBase = (baseUrl) => db.prepare('UPDATE ai_user_models SET base_url = ? WHERE user_id = ?').run(baseUrl, c.user.id);
+  db.prepare('INSERT INTO ai_user_models (user_id,base_url,api_key,vision_model,image_model,updated_at) VALUES (?,?,?,?,?,?)')
+    .run(c.user.id, 'https://example.com/v1', 'sk-own-test-not-real', 'mock-vision', 'mock-image', Date.now());
+  const before = mock.state.calls.length;
+  for (const [baseUrl, pattern] of [
+    [`http://127.0.0.1:${mock.port}/v1`, /https:\/\//],
+    [`https://127.0.0.1:${mock.port}/v1`, /不允许访问本机或内网地址/],
+    [`https://[::ffff:127.0.0.1]:${mock.port}/v1`, /不允许访问本机或内网地址/],
+    [`https://localhost:${mock.port}/v1`, /不允许访问本机或内网地址/],
+    ['https://[fd00::1]/v1', /不允许访问本机或内网地址/],
+  ]) {
+    setOwnBase(baseUrl);
+    const r = await recognize();
+    assert.equal(r.status, 400, `DB 中的 ${baseUrl} 调用应被拒绝`);
+    assert.match(r.data.message, pattern, `错误文案应可读：${r.data.message}`);
+  }
+  assert.equal(mock.state.calls.length, before, '被拦截的自配调用不应触达上游 mock');
+  db.close();
+
+  // 删掉自配配置后，官方本地 mock 仍可正常识别（allowPrivate + http 仅对官方配置放行）。
+  assert.equal((await c.request('DELETE', '/api/ai/config')).status, 200);
+  const official = await recognize();
+  assert.equal(official.status, 200, JSON.stringify(official.data));
+  assert.equal(official.data.name, '测试上衣');
+  assert.equal(mock.state.calls.length, before + 1);
+});
+
+test('v0.14 P0 SSRF：原生图像接口返回内网 image URL 被拒且不发起下载；本地官方 mock 的 chat / data URL 仍工作', async (t) => {
+  const mock = await startNativeMock();
+  // x.token-plan.localhost 解析到 127.0.0.1，且主机名含 .token-plan. 命中 Token Plan 判断，走百炼原生图像协议。
+  const srv = await startServer({
+    YISHEN_REG_LIMIT_PER_HOUR: '0',
+    YISHEN_AI_BASE_URL: `http://x.token-plan.localhost:${mock.port}/v1`,
+    YISHEN_AI_KEY: 'test-key-not-real',
+    YISHEN_AI_VISION_MODEL: 'mock-vision',
+    YISHEN_AI_IMAGE_MODEL: 'wan2.7-image',
+    YISHEN_AI_DAILY_LIMIT: '30',
+    YISHEN_AI_USER_DAILY_LIMIT: '30',
+    YISHEN_AI_NEW_USER_DAILY_LIMIT: '30',
+  });
+  t.after(async () => {
+    await srv.close();
+    await mock.close();
+  });
+
+  const c = new Client('nativeUser', '198.51.100.202', srv.base);
+  assert.equal((await c.register('native-user@example.test', 'Native-pass-12345', 'native')).status, 201);
+  const IMG = 'data:image/png;base64,' + TINY_PNG_B64;
+  const cutout = () => c.request('POST', '/api/ai/cutout', { image: IMG, name: '测试上衣' });
+
+  // 官方本地 mock：普通 chat 识别仍工作。
+  const rec = await c.request('POST', '/api/ai/recognize', { image: IMG });
+  assert.equal(rec.status, 200, JSON.stringify(rec.data));
+  assert.equal(rec.data.name, '测试上衣');
+
+  // 原生图像接口返回 https://127.0.0.1 内网图片 URL：拒绝下载，且不产生 GET /secret。
+  mock.state.mode = 'native-internal';
+  const blocked = await cutout();
+  assert.equal(blocked.status, 502, JSON.stringify(blocked.data));
+  assert.match(blocked.data.message, /图片地址不安全/);
+  assert.match(blocked.data.message, /不允许访问本机或内网地址/);
+  assert.equal(mock.state.calls.filter((x) => x.method === 'GET' && x.url === '/secret').length, 0, '内网 image URL 不应被请求');
+
+  // 原生接口返回 data URL 的路径仍正常。
+  mock.state.mode = 'native-data';
+  const ok = await cutout();
+  assert.equal(ok.status, 200, JSON.stringify(ok.data));
+  assert.match(ok.data.image || '', /^data:image\/(png|webp);base64,/);
+});
+
+test('v0.14 P0 SSRF：管理员后台配置官方本地 http mock 仍可用（与用户自配策略区分）', async (t) => {
+  const mock = await startNativeMock();
+  const srv = await startServer({
+    YISHEN_REG_LIMIT_PER_HOUR: '0',
+    YISHEN_ADMIN_EMAIL: 'ssrf-admin@example.test',
+  });
+  t.after(async () => {
+    await srv.close();
+    await mock.close();
+  });
+  const admin = new Client('ssrfAdmin', '198.51.100.203', srv.base);
+  assert.equal((await admin.register('ssrf-admin@example.test', 'Admin-pass-12345', 'admin')).status, 201);
+  const db = new DatabaseSync(srv.dbFile);
+  db.prepare('UPDATE users SET is_super = 1 WHERE email = ?').run('ssrf-admin@example.test');
+  db.close();
+  const saved = await admin.request('POST', '/api/admin/ai', {
+    baseUrl: `http://127.0.0.1:${mock.port}/v1`,
+    apiKey: 'test-key-not-real', visionModel: 'mock-vision', imageModel: 'mock-image', dailyLimit: 10,
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  const IMG = 'data:image/png;base64,' + TINY_PNG_B64;
+  const rec = await admin.request('POST', '/api/ai/recognize', { image: IMG });
+  assert.equal(rec.status, 200, JSON.stringify(rec.data));
+  assert.equal(rec.data.name, '测试上衣');
+});
+
+test('v0.14 P0 当前密码二次验证限流：改密/生成恢复码/删除账号 10 次/10 分钟，user+IP 分桶，429 带 Retry-After 与剩余秒数，失败审计不记密码，成功清桶', async (t) => {
+  const srv = await startServer({ YISHEN_REG_LIMIT_PER_HOUR: '0' });
+  t.after(() => srv.close());
+
+  const PASS = 'Reauth-pass-12345';
+  const WRONG = 'wrong-reauth-secret-999';
+  const register = async (name, xff, email) => {
+    const c = new Client(name, xff, srv.base);
+    assert.equal((await c.register(email, PASS, name)).status, 201);
+    return c;
+  };
+
+  // ---------- 1) 生成恢复码：同一 user+IP 10 次错误后第 11 次 429 ----------
+  const u1 = await register('reauth1', '198.51.100.210', 'reauth1@example.test');
+  for (let i = 1; i <= 10; i += 1) {
+    const r = await u1.request('POST', '/api/auth/recovery', { currentPassword: WRONG });
+    assert.equal(r.status, 401, `恢复码第 ${i} 次错密码应 401`);
+    assert.equal(r.data.message, '当前密码不对');
+  }
+  const locked1 = await u1.request('POST', '/api/auth/recovery', { currentPassword: PASS });
+  assert.equal(locked1.status, 429, '第 11 次即使密码正确也应先被限流');
+  const retry1 = Number(locked1.headers.get('retry-after'));
+  assert.ok(Number.isFinite(retry1) && retry1 > 0 && retry1 <= 600, `Retry-After 应为 1..600 秒，实际 ${locked1.headers.get('retry-after')}`);
+  const msg1 = locked1.data.message.match(/(\d+)\s*秒后再试/);
+  assert.ok(msg1, `429 文案应包含剩余秒数：${locked1.data.message}`);
+  assert.equal(Number(msg1[1]), retry1, '文案剩余秒数应与 Retry-After 一致');
+  assert.equal((await u1.request('GET', '/api/auth/recovery')).data.exists, false, '被限流的请求不应生成恢复码');
+
+  // 失败审计：10 条 auth.reauth_failed，detail 只有场景，不含密码。
+  const audit1 = (await u1.request('GET', '/api/security/audit')).data.audits;
+  const fails1 = audit1.filter((a) => a.action === 'auth.reauth_failed');
+  assert.equal(fails1.length, 10, '每次当前密码错误都应写一条审计');
+  assert.ok(fails1.every((a) => /recovery_create/.test(a.detail)), '审计 detail 应标明场景');
+  const auditJson1 = JSON.stringify(audit1);
+  assert.ok(!auditJson1.includes(WRONG), '审计不能包含错误密码');
+  assert.ok(!auditJson1.includes(PASS), '审计不能包含正确密码');
+
+  // user+IP 分桶：另一个 IP 的同一账号不受影响（登录后生成成功）；成功后该 IP 桶清理。
+  const u1b = new Client('reauth1b', '198.51.100.211', srv.base);
+  assert.equal((await u1b.login('reauth1@example.test', PASS)).status, 200);
+  const ok1 = await u1b.request('POST', '/api/auth/recovery', { currentPassword: PASS });
+  assert.equal(ok1.status, 200, JSON.stringify(ok1.data));
+  assert.ok(ok1.data.code);
+  // 原 IP 仍处于锁定窗口。
+  assert.equal((await u1.request('POST', '/api/auth/recovery', { currentPassword: PASS })).status, 429);
+
+  // 成功清桶：新 IP 上先失败 5 次，再用正确密码成功，之后又能失败 10 次（第 11 次才 429）。
+  const u1c = new Client('reauth1c', '198.51.100.212', srv.base);
+  assert.equal((await u1c.login('reauth1@example.test', PASS)).status, 200);
+  for (let i = 1; i <= 5; i += 1) {
+    assert.equal((await u1c.request('POST', '/api/auth/recovery', { currentPassword: WRONG })).status, 401);
+  }
+  assert.equal((await u1c.request('POST', '/api/auth/recovery', { currentPassword: PASS })).status, 200, '正确密码应成功并清理失败桶');
+  for (let i = 1; i <= 10; i += 1) {
+    assert.equal((await u1c.request('POST', '/api/auth/recovery', { currentPassword: WRONG })).status, 401, `清桶后第 ${i} 次仍应是 401`);
+  }
+  assert.equal((await u1c.request('POST', '/api/auth/recovery', { currentPassword: WRONG })).status, 429, '清桶后第 11 次才应 429');
+
+  // ---------- 2) 改密：独立桶，不受恢复码桶影响 ----------
+  const u2 = await register('reauth2', '198.51.100.213', 'reauth2@example.test');
+  for (let i = 1; i <= 10; i += 1) {
+    const r = await u2.request('POST', '/api/auth/password', { currentPassword: WRONG, newPassword: 'Another-pass-12345' });
+    assert.equal(r.status, 401, `改密第 ${i} 次错密码应 401`);
+    assert.equal(r.data.message, '当前密码不对');
+  }
+  const locked2 = await u2.request('POST', '/api/auth/password', { currentPassword: PASS, newPassword: 'Another-pass-12345' });
+  assert.equal(locked2.status, 429);
+  const retry2 = Number(locked2.headers.get('retry-after'));
+  assert.ok(retry2 > 0 && retry2 <= 600);
+  assert.match(locked2.data.message, new RegExp(`${retry2}\\s*秒后再试`));
+  // 密码没被改掉，原密码仍能登录。
+  assert.equal((await new Client('reauth2-check', '198.51.100.214', srv.base).login('reauth2@example.test', PASS)).status, 200);
+  const audit2 = (await u2.request('GET', '/api/security/audit')).data.audits.filter((a) => a.action === 'auth.reauth_failed');
+  assert.equal(audit2.length, 10);
+  assert.ok(audit2.every((a) => /password_change/.test(a.detail)));
+  assert.ok(!JSON.stringify(audit2).includes(WRONG) && !JSON.stringify(audit2).includes(PASS));
+
+  // 另一 IP 正常改密成功，并清掉该 IP 桶。
+  const u2b = new Client('reauth2b', '198.51.100.215', srv.base);
+  assert.equal((await u2b.login('reauth2@example.test', PASS)).status, 200);
+  const changed = await u2b.request('POST', '/api/auth/password', { currentPassword: PASS, newPassword: 'Another-pass-12345' });
+  assert.equal(changed.status, 200);
+  assert.equal((await new Client('reauth2-old', '198.51.100.216', srv.base).login('reauth2@example.test', PASS)).status, 401);
+  assert.equal((await new Client('reauth2-new', '198.51.100.217', srv.base).login('reauth2@example.test', 'Another-pass-12345')).status, 200);
+
+  // ---------- 3) 删除账号：独立桶，字段是 password ----------
+  const u3 = await register('reauth3', '198.51.100.218', 'reauth3@example.test');
+  for (let i = 1; i <= 10; i += 1) {
+    const r = await u3.request('POST', '/api/auth/delete-account', { password: WRONG });
+    assert.equal(r.status, 401, `删号第 ${i} 次错密码应 401`);
+    assert.equal(r.data.message, '密码不对');
+  }
+  const locked3 = await u3.request('POST', '/api/auth/delete-account', { password: PASS });
+  assert.equal(locked3.status, 429);
+  const retry3 = Number(locked3.headers.get('retry-after'));
+  assert.ok(retry3 > 0 && retry3 <= 600);
+  assert.match(locked3.data.message, new RegExp(`${retry3}\\s*秒后再试`));
+  // 账号没有被删除，原密码仍能登录；审计不记密码。
+  assert.equal((await new Client('reauth3-check', '198.51.100.219', srv.base).login('reauth3@example.test', PASS)).status, 200);
+  const audit3 = (await u3.request('GET', '/api/security/audit')).data.audits.filter((a) => a.action === 'auth.reauth_failed');
+  assert.equal(audit3.length, 10);
+  assert.ok(audit3.every((a) => /delete_account/.test(a.detail)));
+  assert.ok(!JSON.stringify(audit3).includes(WRONG) && !JSON.stringify(audit3).includes(PASS));
+  // 另一 IP 可以正常删除账号。
+  const u3b = new Client('reauth3b', '198.51.100.220', srv.base);
+  assert.equal((await u3b.login('reauth3@example.test', PASS)).status, 200);
+  assert.equal((await u3b.request('POST', '/api/auth/delete-account', { password: PASS })).status, 200);
+  assert.equal((await new Client('reauth3-deleted', '198.51.100.221', srv.base).login('reauth3@example.test', PASS)).status, 401);
+});
+
+test('v0.14 P0 SSRF：测试放行开关只在 NODE_ENV=test 生效；生产未设/误设 NODE_ENV 时一律不放行自配内网', async (t) => {
+  const mock = await startMockAi();
+  t.after(() => new Promise((resolve) => mock.server.close(resolve)));
+  const IMG = 'data:image/png;base64,' + TINY_PNG_B64;
+  for (const [nodeEnv, email, xff] of [['', 'ssrf-noenv@example.test', '198.51.100.231'], ['production', 'ssrf-prod@example.test', '198.51.100.232']]) {
+    const srv = await startServer({
+      YISHEN_REG_LIMIT_PER_HOUR: '0',
+      NODE_ENV: nodeEnv,
+      // 即使误设了测试开关，只要 NODE_ENV 不是 test 也不能放行。
+      YISHEN_AI_ALLOW_PRIVATE_TEST: '1',
+    });
+    try {
+      const c = new Client('ssrfGate', xff, srv.base);
+      assert.equal((await c.register(email, 'Ssrf-gate-12345', 'gate')).status, 201, `NODE_ENV=${JSON.stringify(nodeEnv)} 注册`);
+      const db = new DatabaseSync(srv.dbFile);
+      db.prepare('INSERT INTO ai_user_models (user_id,base_url,api_key,vision_model,image_model,updated_at) VALUES (?,?,?,?,?,?)')
+        .run(c.user.id, `http://127.0.0.1:${mock.port}/v1`, 'sk-own-test-not-real', 'mock-vision', 'mock-image', Date.now());
+      db.close();
+      const before = mock.state.calls.length;
+      const r = await c.request('POST', '/api/ai/recognize', { image: IMG });
+      assert.equal(r.status, 400, `NODE_ENV=${JSON.stringify(nodeEnv)} 时自配 http 内网应被拒绝`);
+      assert.match(r.data.message, /https:\/\//);
+      assert.equal(mock.state.calls.length, before, '放行开关在非 test 环境不应触达上游 mock');
+    } finally {
+      await srv.close();
+    }
+  }
 });
